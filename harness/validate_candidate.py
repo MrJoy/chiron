@@ -7,17 +7,21 @@ No host Git command executes hooks, filters, or replacement objects from an auth
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime as dt
+import errno
 import importlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -348,6 +352,7 @@ def validate(
     timeout: float | None = None,
     lfs_objects: Path | None = None,
     require_lfs: bool = False,
+    disposable_candidate: bool = False,
 ) -> tuple[int, Path]:
     root, task = load(runs, run)
     if not command:
@@ -408,6 +413,11 @@ def validate(
             max_lfs_bytes=16 * 1024**3 if lfs_objects is not None else None,
         )
         result["candidate"] = dataclasses.asdict(materialized)
+        if disposable_candidate and candidate == result_root / "candidate":
+            info = candidate.stat(follow_symlinks=False)
+            result["disposable_candidate"] = {
+                "schema": 1, "device": info.st_dev, "inode": info.st_ino,
+            }
         carried = lane_project_files(root, task, candidate, repository.resolve())
         if carried:
             whose = " and ".join(
@@ -441,6 +451,12 @@ def validate(
     except (OSError, subprocess.SubprocessError, HostGitError) as error:
         result["dependencies"] = {"status": "not-reused", "reason": str(error)}
     env = {name: os.environ[name] for name in ("PATH", "LANG", "TMPDIR") if name in os.environ}
+    # The Nix launcher replaces PATH with Factory's runtime and keeps the operator's own as
+    # FACTORY_OPERATOR_PATH. Appended last, so a check finds the operator's tools (cargo, go)
+    # and every command that resolved before still resolves the same way.
+    if os.environ.get("FACTORY_OPERATOR_PATH"):
+        env["PATH"] = os.pathsep.join(
+            part for part in (env.get("PATH"), os.environ["FACTORY_OPERATOR_PATH"]) if part)
     env.update(HOME=str(result_root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     if result["dependencies"].get("status") == "reused":
         # Check with the copied install: pnpm's pre-run install would refetch from the
@@ -454,49 +470,151 @@ def validate(
             env["COREPACK_HOME"] = str(corepack)
     with (result_root / "output.log").open("xb") as stream:
         temporary_pnpm_home = None
+        timed_out = False
+        unavailable = False
         try:
-            pnpm_home = os.environ.get("PNPM_HOME") or str(_default_pnpm_home())
-            # pnpm self-installs from .tools/pnpm and recurses if that folder is in a
-            # workspace. Swap in a temporary home when the install path resolves into one.
-            if _unsafe_pnpm_home_path(candidate / pnpm_home / ".tools/pnpm"):
-                temp_parent = Path(tempfile.gettempdir())
-                if _unsafe_pnpm_home_path(temp_parent):
-                    temp_parent = Path.home()
-                temporary_pnpm_home = tempfile.mkdtemp(prefix="factory-pnpm-home-", dir=temp_parent)
-                if _unsafe_pnpm_home_path(Path(temporary_pnpm_home)):
-                    raise OSError("temporary pnpm home is inside a pnpm workspace")
-                pnpm_home = str(Path(temporary_pnpm_home).resolve())
-            env["PNPM_HOME"] = pnpm_home
-            child = subprocess.Popen(
-                command,
-                cwd=candidate,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=stream,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
             try:
-                code = child.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                # This group was created for this exact test command; no name-based cleanup.
-                os.killpg(child.pid, signal.SIGKILL)
-                child.wait()
-                code = 124
-                result["error"] = "test command timed out"
-        except OSError as error:
-            code = 127
-            result["error"] = str(error)
+                pnpm_home = os.environ.get("PNPM_HOME") or str(_default_pnpm_home())
+                # pnpm self-installs from .tools/pnpm and recurses if that folder is in a
+                # workspace. Swap in a temporary home when the install path resolves into one.
+                if _unsafe_pnpm_home_path(candidate / pnpm_home / ".tools/pnpm"):
+                    temp_parent = Path(tempfile.gettempdir())
+                    if _unsafe_pnpm_home_path(temp_parent):
+                        temp_parent = Path.home()
+                    temporary_pnpm_home = tempfile.mkdtemp(
+                        prefix="factory-pnpm-home-", dir=temp_parent)
+                    if _unsafe_pnpm_home_path(Path(temporary_pnpm_home)):
+                        raise OSError("temporary pnpm home is inside a pnpm workspace")
+                    pnpm_home = str(Path(temporary_pnpm_home).resolve())
+                env["PNPM_HOME"] = pnpm_home
+            except OSError as error:
+                # Factory's own setup failed before the check command was launched: recorded
+                # like the other Factory-side failures it could not get past, never as a status
+                # of a command that never ran.
+                code, unavailable = 70, True
+                result["error"] = f"check environment setup failed: {error}"
+            else:
+                try:
+                    child = subprocess.Popen(
+                        command,
+                        cwd=candidate,
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=stream,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                except OSError as error:
+                    # Only the launch of the check command itself maps to a shell-style status.
+                    # Found but not runnable (permissions, bad format) is 126, as a shell
+                    # reports it.
+                    code = 126 if isinstance(error, PermissionError) \
+                        or error.errno == errno.ENOEXEC else 127
+                    result["error"] = (f"the check command could not be launched ({error}); "
+                                       "this is not a test result")
+                else:
+                    try:
+                        code = child.wait(timeout=timeout)
+                    except subprocess.TimeoutExpired:
+                        # This group was created for this exact test command; no name-based
+                        # cleanup. A group already gone has nothing left to kill.
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(child.pid, signal.SIGKILL)
+                        child.wait()
+                        code = 124
+                        timed_out = True
+                        result["error"] = "test command timed out"
         finally:
             if temporary_pnpm_home is not None:
                 shutil.rmtree(temporary_pnpm_home, ignore_errors=True)
+    missing_tool = (make_missing_tool(result_root / "output.log")
+                    if code not in (0, 124, 126, 127) and not unavailable else None)
+    if missing_tool is not None:
+        # make reports a program it cannot find as "make: deno: No such file or directory" and
+        # exits 2, which would read as a failed check of a candidate nothing checked (prop-431).
+        code_seen = code
+        code = 127
+        result["error"] = (f"make stopped because it could not find `{missing_tool}` (exit "
+                           f"{code_seen}); this is a tool missing from the check's environment "
+                           "or a wrong name in the check's recipe, not a test result "
+                           "(see output.log)")
+        result["make_exit_code"] = code_seen
+    if code in (126, 127) and "error" not in result:
+        # Shell convention only: the exit status cannot say which command or why, so state
+        # no cause beyond it (a check that failed and then hit a missing tool exits 127 too).
+        missing = "found" if code == 127 else "executed"
+        result["error"] = (f"exit {code}: a command could not be {missing}; this may be a tool "
+                           "missing from the environment, or a wrong name or broken script in "
+                           "the candidate or its check command; this is not a test result "
+                           "(see output.log)")
     result.update(
         exit_code=code,
-        status="tests-passed" if code == 0 else "tests-failed",
+        status="validation-unavailable" if unavailable else validation_status(code, timed_out),
         finished_at=dt.datetime.now(dt.UTC).isoformat(),
     )
     retain_result(root, result_root, result)
     return code, result_root
+
+
+#: make's own report of a program it could not start, for a bare program name (one with a path
+#: is a file of the candidate's, a failed check like any other).
+_MAKE_MISSING = re.compile(
+    r"^make(?:\[\d+\])?: ([A-Za-z0-9_.+-]+): (?:No such file or directory|Command not found)$")
+#: The shell's, for a recipe make ran through it (`cd x && deno test`): only with make's Error 127.
+_SHELL_MISSING = re.compile(
+    r"^(?:/bin/)?(?:ba|da|z)?sh: (?:line \d+: |\d+: )?([A-Za-z0-9_.+-]+): (?:command )?not found$")
+_MAKE_ERROR = re.compile(r"^make(?:\[\d+\])?: \*\*\* .*Error (\d+)$")
+_MAKE_LEAVING = re.compile(r"^make(?:\[\d+\])?: Leaving directory ")
+
+
+def make_missing_tool(log: Path, keep: int = 200) -> str | None:
+    """The program make stopped on because it could not find it, or None.
+
+    Only when that alone is why make stopped: its report is followed by nothing but make's
+    own closing lines (that job's error, a recursive make's parents reporting Error 2, and
+    "Leaving directory"), and no other job's error appears anywhere in the log (a parallel
+    make's earlier failure, "Waiting for unfinished jobs"), however much output follows it.
+    The whole log is read line by line; only its last ``keep`` lines are held. A check that
+    failed and then went on to a missing program is a failed check, and stays one."""
+    tail: deque[str] = deque(maxlen=keep)
+    make_errors = 0
+    try:
+        with log.open("rb") as stream:
+            for raw in stream:
+                line = raw.decode("utf-8", "replace").rstrip()
+                if not line.strip():
+                    continue
+                if "Waiting for unfinished jobs" in line:
+                    return None
+                make_errors += bool(_MAKE_ERROR.match(line))
+                tail.append(line)
+    except OSError:
+        return None
+    lines = list(tail)
+    end, errors = len(lines), list[int]()
+    while end and (_MAKE_ERROR.match(lines[end - 1]) or _MAKE_LEAVING.match(lines[end - 1])):
+        stopped = _MAKE_ERROR.match(lines[end - 1])
+        if stopped:
+            errors.insert(0, int(stopped.group(1)))
+        end -= 1
+    # Every make error in the whole log is one of the closing ones: no other job failed.
+    if (not end or not errors or any(code != 2 for code in errors[1:])
+            or make_errors != len(errors)):
+        return None
+    found = _MAKE_MISSING.match(lines[end - 1])
+    if found is None and errors[0] == 127:
+        found = _SHELL_MISSING.match(lines[end - 1])
+    return found.group(1) if found else None
+
+
+def validation_status(code: int, timed_out: bool = False) -> str:
+    """A missing tool or a timeout is not a test failure: name each, so the Validator acts on
+    the cause."""
+    if code == 0:
+        return "tests-passed"
+    if timed_out:
+        return "tests-timed-out"
+    return {126: "command-not-executable", 127: "command-not-found"}.get(code, "tests-failed")
 
 
 def main() -> int:
@@ -508,6 +626,8 @@ def main() -> int:
     )
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--timeout", type=float)
+    parser.add_argument("--disposable-candidate", action="store_true",
+                        help="allow later compaction of local scratch; save evidence outside it")
     parser.add_argument("--lfs-objects", type=Path,
                         help="local LFS object store (otherwise discover candidate/source store)")
     parser.add_argument("--require-lfs", action="store_true",
@@ -519,10 +639,16 @@ def main() -> int:
     split = argv.index("--")
     args = parser.parse_args(argv[:split])
     try:
-        code, result = validate(
-            args.runs, args.run, args.repo, args.commit, argv[split + 1 :], timeout=args.timeout,
-            lfs_objects=args.lfs_objects, require_lfs=args.require_lfs
-        )
+        from factory_runtime.storage import run_storage_lock
+
+        root, _ = load(args.runs, args.run)
+        with run_storage_lock(root, shared=True):
+            importlib.import_module("harness.run_lifecycle").refuse_terminal(root)
+            code, result = validate(
+                args.runs, args.run, args.repo, args.commit, argv[split + 1 :],
+                timeout=args.timeout, lfs_objects=args.lfs_objects, require_lfs=args.require_lfs,
+                disposable_candidate=args.disposable_candidate,
+            )
         evidence = json.loads((result / "result.json").read_text())
         if "candidate" in evidence:
             candidate = evidence["candidate"]
@@ -538,7 +664,8 @@ def main() -> int:
         elif dependencies.get("status") == "not-reused":
             print(f"Dependencies: not reused ({dependencies['reason']}); "
                   "the check command must install them")
-        print(f"{'PASS' if code == 0 else 'FAIL'}: checks only; "
+        print(f"{'PASS' if code == 0 else 'FAIL'}: {evidence.get('status')} (exit {code}); "
+              "checks only; "
               f"product acceptance not evaluated; {result}/result.json")
         provenance = evidence["builder_provenance"]
         print(f"PR verification: {provenance['pr_verification']}; "

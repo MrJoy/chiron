@@ -36,14 +36,16 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     version = commands.add_parser("version", help="identify the installed Factory build")
     version.add_argument("--json", action="store_true")
-    cleanup = commands.add_parser("cleanup", help="inspect or archive completed run storage")
+    cleanup = commands.add_parser("cleanup", help="inspect, compact or archive completed runs")
     cleanup.add_argument("--runs", type=Path, default=Path(".factory/runs"))
     cleanup.add_argument("--run")
-    cleanup.add_argument("--archive", action="store_true")
+    disposition = cleanup.add_mutually_exclusive_group()
+    disposition.add_argument("--archive", action="store_true")
+    disposition.add_argument("--compact", action="store_true")
     cleanup.add_argument("--archive-dir", type=Path)
     cleanup.add_argument("--completed", action="store_true")
     cleanup.add_argument("--apply", action="store_true")
-    cleanup.add_argument("--restore", type=Path)
+    disposition.add_argument("--restore", type=Path)
     cleanup.add_argument("--destination", type=Path)
     ordinary = commands.add_parser("run", help="start a task with assigned native agents")
     ordinary.add_argument("run")
@@ -57,6 +59,15 @@ def _parser() -> argparse.ArgumentParser:
     attach.add_argument("run")
     attach.add_argument("--runs", help="runs directory (default: $FACTORY_RUNS_DIR, "
                         "else .factory/runs in the current directory)")
+
+    context = commands.add_parser(
+        "validator-context", help="index compact exact-head evidence for a resumed Validator",
+    )
+    context.add_argument("run")
+    context.add_argument("--runs", help="runs directory (default: $FACTORY_RUNS_DIR, "
+                         "else .factory/runs in the current directory)")
+    context.add_argument("--candidate", required=True, help="exact tracked candidate SHA")
+    context.add_argument("--expect-digest", help="refuse if the retained context has changed")
 
 
     validate = commands.add_parser(
@@ -633,6 +644,12 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("restore requires --destination and no --run/--archive")
                 result = restore_archive(arguments.restore, arguments.destination,
                                          apply=arguments.apply)
+            elif arguments.compact:
+                from factory_runtime.compaction import compact_run
+                if not arguments.run or arguments.destination or arguments.archive_dir:
+                    raise ValueError("compact requires --run and no archive/destination")
+                result = compact_run(arguments.runs, arguments.run,
+                                     completed=arguments.completed, apply=arguments.apply)
             elif arguments.archive:
                 if not arguments.run or arguments.destination is not None:
                     raise ValueError("archive requires --run and no --destination")
@@ -646,13 +663,25 @@ def main(argv: list[str] | None = None) -> int:
                 result = inventory(arguments.runs)
             print(json.dumps(result, sort_keys=True))
             return 0
+        if arguments.command == "validator-context":
+            from factory_runtime.validator_context import validator_context
+
+            context_runs = Path(
+                arguments.runs or os.environ.get("FACTORY_RUNS_DIR") or ".factory/runs",
+            )
+            result = validator_context(context_runs, arguments.run, arguments.candidate,
+                                       expected_digest=arguments.expect_digest)
+            print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+            return 0
         if arguments.command == "attach":
             script = Path(__file__).resolve().parents[1] / "harness/run_record.py"
             runs = arguments.runs or os.environ.get("FACTORY_RUNS_DIR") or ".factory/runs"
             os.execv(sys.executable, [sys.executable, str(script), "attach",
                                      "--runs", runs, "--run", arguments.run])
         if arguments.command == "run":
+            import importlib.util
             import subprocess
+
             script = Path(__file__).resolve().parents[1] / "harness/factory.sh"
             # FACTORY_RUNS_DIR, when set, names the runs directory; the default is unchanged.
             runs = arguments.runs or os.environ.get("FACTORY_RUNS_DIR") or ".factory/runs"
@@ -662,10 +691,46 @@ def main(argv: list[str] | None = None) -> int:
                 value = getattr(arguments, key)
                 if value is not None:
                     command.extend([f"--{key}", str(value)])
-            return subprocess.run(command, check=False,
-                                  env={**os.environ, "FACTORY_PYTHON": sys.executable,
-                                       # Selects the public CLI in run_record's printed hint only.
-                                       "FACTORY_ATTACH_VIA_CLI": "1"}).returncode
+            # Selects the public CLI in run_record's printed hint only.
+            env = {**os.environ, "FACTORY_PYTHON": sys.executable, "FACTORY_ATTACH_VIA_CLI": "1"}
+            if not env.get("FACTORY_OTEL_ENDPOINT") or env.get("FACTORY_OTEL") == "off":
+                return subprocess.run(command, check=False, env=env).returncode
+            name = "harness.telemetry"
+            telemetry_path = script.with_name("telemetry.py")
+            telemetry = sys.modules.get(name)
+            if telemetry is None or getattr(telemetry, "__file__", None) != str(telemetry_path):
+                # Editable installs can expose the CLI package without adding the checkout to
+                # sys.path. Load the sibling of the launcher from the same trusted location.
+                telemetry = None
+                spec = importlib.util.spec_from_file_location(name, telemetry_path)
+                if spec is not None and spec.loader is not None:
+                    try:
+                        module = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(module)
+                    except (ImportError, OSError):
+                        pass
+                    else:
+                        sys.modules[name] = telemetry = module
+            if telemetry is None or not telemetry.enabled():
+                return subprocess.run(command, check=False, env=env).returncode
+
+            import time
+
+            start_ns = time.time_ns()
+            exit_code = 1
+            telemetry.count("factory.cli.invocations", attributes={"factory.command": "run"})
+            try:
+                exit_code = subprocess.run(command, check=False, env=env).returncode
+                return exit_code
+            except (OSError, ValueError):
+                exit_code = 2
+                raise
+            finally:
+                telemetry.record_span(
+                    "factory.cli", start_ns, time.time_ns(),
+                    {"factory.command": "run", "factory.exit_code": exit_code},
+                    "OK" if exit_code == 0 else "ERROR",
+                )
         _execute(arguments)
     except (OSError, ValueError) as exc:
         print(f"factory: refused: {exc}", file=sys.stderr)
