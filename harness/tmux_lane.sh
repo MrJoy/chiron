@@ -943,7 +943,11 @@ if standard:
 inputs.append(("task.txt", "the verbatim lane task", task))
 sys.path.insert(0, sys.argv[15])  # Trusted harness, never a target-owned namespace package.
 from run_record import builder_attribution, read_json
-attribution = builder_attribution(read_json(pathlib.Path(sys.argv[14]) / "harness.json"))
+run = read_json(pathlib.Path(sys.argv[14]) / "harness.json")
+if "deadline_at" in run:
+    protocol += (f"- Run deadline: {run['deadline_at']}. This includes all lanes and waits. "
+                 "Leave time to check and commit your work before the run stops.\n")
+attribution = builder_attribution(run)
 identity = ("Use these exact trailers on task commits:\n" + attribution["commit_trailers"]
             + "\nRetained builder identity: " + json.dumps(attribution["identity"])
             + "\nIf the version is unknown, report it; never infer it from the target or current install.\n")
