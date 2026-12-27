@@ -896,7 +896,16 @@ def test_a_long_operator_path_still_starts_every_seat(launch, monkeypatch):
     for role in ("validator", "orchestrator"):
         call, environment, _ = invocation(calls, role)
         assert len(call[-1].encode()) < 4096
-        assert environment["PATH"].endswith(long_path.split(":", 1)[1])
+        # Preserve every operator directory in order; only missing fixed system
+        # directories may follow it under the native PATH contract.
+        supplied = long_path.split(os.pathsep)
+        launched = environment["PATH"].split(os.pathsep)
+        operator_start = launched.index(supplied[0])
+        assert launched[operator_start:operator_start + len(supplied)] == supplied
+        assert launched[operator_start + len(supplied):] == [
+            system_dir for system_dir in ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+            if system_dir not in supplied
+        ]
         launcher = next((root / role).glob("launch-*.sh"))
         assert "gh-secret-value" not in launcher.read_text()
         assert ("GH_TOKEN" in environment) == (role == "validator")
