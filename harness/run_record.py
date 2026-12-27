@@ -1389,6 +1389,13 @@ def _coordinator_executable(role: str, program: str, agent_bin: str, doc: dict) 
     return executable
 
 
+def _coordinator_host_path(agent_bin: str) -> str:
+    trusted = (importlib.import_module("harness.trusted_start") if __package__
+               else importlib.import_module("trusted_start"))
+    path = trusted.native_host_path(os.environ.get("PATH", ""))
+    return os.pathsep.join((agent_bin, path)) if agent_bin else path
+
+
 def _coordinator_seat_env(root: Path, doc: dict, resources: Path,
                           choices: dict[str, dict[str, str]], agent: str,
                           agent_bin: str, custom_claude: bool, *,
@@ -1399,8 +1406,7 @@ def _coordinator_seat_env(root: Path, doc: dict, resources: Path,
     home = Path(__file__).resolve().parent.parent
     tmux = tmux_command(doc)
     socket_directory = doc.get("tmux_tmpdir")
-    agent_path = (os.pathsep.join((agent_bin, os.environ.get("PATH", os.defpath)))
-                  if agent_bin else None)
+    agent_path = _coordinator_host_path(agent_bin)
     env = {
         key: os.environ[key]
         # TMUX_TMPDIR places the run's tmux socket; a seat without it reaches another server.
@@ -1418,8 +1424,7 @@ def _coordinator_seat_env(root: Path, doc: dict, resources: Path,
     if os.environ.get("FACTORY_PASS_CA_CERTS") == "1":
         env["FACTORY_PASS_CA_CERTS"] = "1"
         env.update({key: os.environ[key] for key in CA_ENV if os.environ.get(key)})
-    if agent_path is not None:
-        env["PATH"] = agent_path
+    env["PATH"] = agent_path
     if seat_settings:
         # Its allow rules also accept `python3 <script>`; that must be this interpreter.
         env["PATH"] = os.pathsep.join((str(Path(sys.executable).parent),
@@ -1749,9 +1754,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
     agent_bin, custom_claude = (
         (readiness.agent_bin, readiness.custom_claude) if readiness else retained_agent_bin(doc)
     )
-    agent_path = (
-        os.pathsep.join((agent_bin, os.environ.get("PATH", os.defpath))) if agent_bin else None
-    )
+    agent_path = _coordinator_host_path(agent_bin)
     # Panes change cwd to the target repository; keep the executable selected here.
     tmux = tmux_command(doc)
     socket_directory = doc.get("tmux_tmpdir")
@@ -1897,7 +1900,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                  "factory-model-availability", str(tools / "model_availability.sh"),
                  f"FACTORY_{role.upper()}_MODEL", model],
                 capture_output=True, text=True,
-                env={**tmux_env, "PATH": agent_path} if agent_path is not None else tmux_env,
+                env={**tmux_env, "PATH": agent_path},
             )
             if available.returncode:
                 raise ValueError(available.stderr.strip() or "Ollama model is unavailable")
