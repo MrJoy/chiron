@@ -1045,6 +1045,7 @@ PY
   # A run created without --budget cannot start a metered round.
   BUDGET_RESERVATION=""
   if [ -n "$CAP_MICROUSD" ]; then
+    factory_require_time "$RUN" || refuse 70 "the run's time was not confirmed; nothing was reserved or started"
     BUDGET_RESERVATION=$("$FACTORY_PYTHON" "$D/lane_budget.py" reserve \
       --metadata "$FACTORY_HARNESS_META" --ledger "$ROOT/budget-reservations.jsonl" \
       --requested-microusd "$CAP_MICROUSD" --run "$RUN" --role "$ROLE" \
@@ -1522,6 +1523,10 @@ PY
   fi
   if [ -e "$ROOT/lifecycle-terminal.json" ] || [ -L "$ROOT/lifecycle-terminal.json" ]; then
     refuse 64 "this run is retiring or stopped; create a new run"
+  fi
+  if ! factory_require_time "$RUN"; then
+    append_event "$(mark launch-failed)"
+    refuse 70 "the run's time was not confirmed; $LANE was not started"
   fi
   if ! tmux new-window -t "$RUN" -n "$LANE" -c "$REPOSITORY" \
       ${FACTORY_OTEL_TMUX_ENV[@]+"${FACTORY_OTEL_TMUX_ENV[@]}"} "$LANE_BASH" -c "$LANE_CMD"; then

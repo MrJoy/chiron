@@ -1702,6 +1702,7 @@ def start(runs: Path, run: str, only: str = "", *,
             if time.time() >= controller.operation["identity_expires_at"]:
                 raise refusal("expired prelaunch proof")
             try:
+                require_time_remaining(controller.doc)
                 if tmux_command(controller.doc) != tmux:
                     raise ValueError("configured tmux changed; nothing was started")
                 if only:
@@ -2037,6 +2038,8 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             # Manifest and script creation must not stretch the authenticated deadline.
             if readiness is not None and readiness.remaining() <= 0:
                 raise ValueError("expired prelaunch proof")
+            # An earlier seat's launch or this preparation can use up the run's time.
+            require_time_remaining(doc)
             creating = not created
             subprocess.run(
                 [*tmux, *args, "-n", role, "-c", doc["repository"], *otel_args, shell_command,
@@ -2201,7 +2204,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["create", "start", "attach", "context", "status",
                                            "message", "notify", "capture", "provenance", "pr",
-                                           "validator-context", "dash-check"])
+                                           "validator-context", "dash-check", "time-check"])
     parser.add_argument("--runs", type=Path, required=True)
     parser.add_argument("--run", required=True)
     parser.add_argument("--agent-entrypoints", action="store_true")
@@ -2277,6 +2280,9 @@ def main() -> int:
             attach(args.runs, args.run)
         elif args.action == "context":
             context(args.runs, args.run, with_agent_bin=args.agent_entrypoints)
+        elif args.action == "time-check":
+            # Shell launchers ask again after preparation, just before they start an author.
+            require_time_remaining(load(args.runs, args.run)[1])
         elif args.action == "validator-context":
             # A harness script, so a seat that may run only listed harness programs (the
             # Antigravity allowlist) can index its evidence without asking anyone.

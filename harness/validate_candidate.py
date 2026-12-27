@@ -13,6 +13,7 @@ import datetime as dt
 import errno
 import importlib
 import json
+import math
 import os
 import re
 import shutil
@@ -388,8 +389,8 @@ def validate(
     _record.require_time_remaining(task)
     if not command:
         raise ValueError("supply the actual project test command after --")
-    if timeout is not None and timeout <= 0:
-        raise ValueError("timeout must be positive")
+    if timeout is not None and not (math.isfinite(timeout) and timeout > 0):
+        raise ValueError("timeout must be positive and finite")
     parent = root / "validation"
     if parent.is_symlink():
         raise ValueError("validation directory is a symlink")
