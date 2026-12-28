@@ -1,0 +1,243 @@
+"""Never two copies of a build, and never the wrong owner.
+
+Invariant: a task is started only by the keeper that got its claim; a keeper rebuilt on the
+same home continues the runs it has on record and starts none of them twice; a keeper whose
+claim went to another owner stops its local run, keeps the work and never takes the task
+back; and a claim is kept by progress or a declared wait, never by a process merely being
+alive.
+
+Real: the keeper, the file work source shared by every keeper in a test, git, the file
+system. Doubles: the run driver (it scripts what each run looks like and records starts,
+resumes and stops, which are the promised outcomes here) and the clock.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from tests.keeper_support import OvertakenSource, World
+
+OTHER = "host-b:keeper"
+
+
+@pytest.fixture
+def world(tmp_path, fixture_coordinator_env):
+    return World(tmp_path)
+
+
+def test_a_second_keeper_on_the_same_tasks_file_starts_nothing_the_first_claimed(world):
+    """Catches two machines building one task: the keeper that lost the claim must not
+    prepare or start anything, and must not report the lost race as a failure."""
+    world.add_task("t1", "alpha")
+    second = world.sibling("keeper-home-b", OTHER)
+    first_keeper, second_keeper = world.keeper(), second.keeper()
+
+    first_keeper.tick()
+    second_keeper.tick()
+    second_keeper.tick()
+    first_keeper.tick()
+
+    assert world.driver.started_names() == ["alpha"]
+    assert second.driver.started == []
+    assert not (second.home / "repos" / "alpha").exists()
+    assert not (second.home / "handover" / "alpha").exists()
+    kinds = {event["kind"] for event in second.events()}
+    assert not kinds & {"start", "start-refused", "failure"}, kinds
+    assert world.holder("t1") == world.worker
+
+
+def test_a_task_offered_as_ready_but_claimed_first_by_another_is_not_built(world):
+    """Catches the keeper building a task it was offered but did not get: between the
+    offer and the claim another machine took it, the claim is refused as held, and a
+    keeper that carries on regardless makes the second copy. Nothing may be prepared or
+    started for it, it is not a failure, and the task behind it still starts.
+
+    The test first shows the keeper really was offered the task, so it reached the claim."""
+    world.add_task("t1", "alpha")
+    world.add_task("t2", "beta")
+    source = OvertakenSource(world.source(), world.source(), worker=OTHER, tasks=("t1",))
+    keeper = world.keeper(source=source)
+
+    keeper.tick()
+    keeper.tick()
+    world.pass_time(keeper, 300)
+
+    assert source.offered[0] == ["t1", "t2"], "the keeper must have been offered t1"
+    assert world.driver.started_names() == ["beta"]
+    for folder in ("repos", "handover", "runs"):
+        assert not (world.home / folder / "alpha").exists(), f"{folder}/alpha was prepared"
+    assert set(world.states(keeper)) == {"beta"}
+    assert all(event["workstream"] != "alpha" for event in world.events()), world.events()
+    assert not {event["kind"] for event in world.events()} & {"failure", "start-refused"}
+    assert world.holder("t1") == OTHER, "the other machine's claim must be left alone"
+    assert world.holder("t2") == world.worker
+
+
+def test_two_keepers_sharing_a_tasks_file_start_each_task_exactly_once(world):
+    """Catches a task started twice, or dropped, when two keepers divide one list."""
+    for task_id, name in (("t1", "alpha"), ("t2", "beta"), ("t3", "gamma")):
+        world.add_task(task_id, name)
+    second = world.sibling("keeper-home-b", OTHER)
+    first_keeper, second_keeper = world.keeper(slots=1), second.keeper(slots=3)
+
+    for _ in range(3):
+        first_keeper.tick()
+        second_keeper.tick()
+
+    assert world.driver.started_names() == ["alpha"]
+    assert sorted(second.driver.started_names()) == ["beta", "gamma"]
+    assert world.ready_ids() == []
+
+
+def test_a_rebuilt_keeper_continues_its_runs_and_starts_none_twice(world):
+    """Catches a killed keeper (or a rebooted machine) coming back and starting second
+    copies of builds that are still running, forgetting them, or rewriting its event log."""
+    for task_id, name in (("t1", "alpha"), ("t2", "beta"), ("t3", "gamma")):
+        world.add_task(task_id, name)
+    world.start_working(world.keeper(slots=2), "alpha")
+    log_before = (world.home / "events.jsonl").read_bytes()
+
+    rebuilt = world.keeper(slots=2)
+    rebuilt.tick()
+    rebuilt.tick()
+
+    assert world.driver.started_names() == ["alpha", "beta"]
+    assert world.driver.resumed == [] and world.driver.stopped == []
+    assert world.states(rebuilt) == {"alpha": "working", "beta": "held"}
+    assert rebuilt.list()["occupied"] == 2
+    assert (world.home / "events.jsonl").read_bytes().startswith(log_before)
+
+    world.driver.finish("alpha")
+    rebuilt.tick()
+    rebuilt.tick()
+    assert world.driver.started_names() == ["alpha", "beta", "gamma"]
+
+
+def test_a_rebuilt_keeper_resumes_a_run_that_died_while_it_was_away(world):
+    """Catches a build that died during the outage being started afresh (losing its work
+    and conversation) or left dead."""
+    world.add_task("t1", "alpha")
+    world.start_working(world.keeper(), "alpha")
+    world.driver.kill("alpha")
+
+    rebuilt = world.keeper()
+    rebuilt.tick()
+
+    assert world.driver.started_names() == ["alpha"]
+    assert world.driver.resumed == ["alpha"]
+    [restart] = world.events("restart")
+    assert restart["workstream"] == "alpha"
+    assert (restart["detail"]["attempt"], restart["detail"]["why"]) == (1, "dead")
+
+
+def test_the_restart_budget_is_not_refilled_by_rebuilding_the_keeper(world):
+    """Catches a crash loop without end: a keeper that forgets how often it restarted a
+    build each time it is itself restarted."""
+    world.add_task("t1", "alpha")
+    world.start_working(world.keeper(max_restarts=2), "alpha")
+
+    for _ in range(4):
+        world.driver.kill("alpha")
+        rebuilt = world.keeper(max_restarts=2)
+        rebuilt.tick()
+
+    assert world.driver.resumed == ["alpha", "alpha"]
+    assert len(world.events("failure")) == 1
+    assert world.run(rebuilt, "alpha")["state"] == "failed"
+
+
+def _lose_the_claim(world: World, keeper, *, by_sleeping: bool) -> None:
+    """Let the keeper's lease on t1 lapse and have another machine take the task."""
+    if by_sleeping:
+        world.clock.advance(4000)
+    else:
+        world.pass_time(keeper, 900)
+    world.source().claim("t1", OTHER, branch="keeper/alpha", lease_seconds=10**6)
+
+
+@pytest.mark.parametrize("by_sleeping", [False, True], ids=["refresh-refused", "after-a-sleep"])
+def test_a_run_whose_claim_went_to_another_owner_is_stopped_and_its_work_kept(
+        world, by_sleeping):
+    """Catches two machines carrying on with one task after a lease lapsed: the local run
+    must be stopped (not resumed, not restarted), its files kept, the new owner's claim left
+    alone, the loss reported with the new owner's name, and the slot given to other work.
+
+    The first case finds out when a refresh is refused after new progress; the second when
+    the machine wakes from a sleep longer than the lease, with no progress at all."""
+    world.add_task("t1", "alpha")
+    world.add_task("t2", "beta")
+    keeper = world.keeper(slots=1, lease_seconds=600, quiet_seconds=10**6)
+    world.start_working(keeper, "alpha")
+    work = world.home / "repos" / "alpha" / "unfinished-work.txt"
+    work.write_text("half a feature\n", encoding="utf-8")
+    _lose_the_claim(world, keeper, by_sleeping=by_sleeping)
+    if not by_sleeping:
+        world.driver.progress("alpha")
+
+    keeper.tick()
+    keeper.tick()
+    world.pass_time(keeper, 300)
+
+    assert world.driver.stopped == ["alpha"]
+    assert world.driver.resumed == []
+    [lost] = world.events("claim-lost")
+    assert (lost["workstream"], lost["task"]) == ("alpha", "t1")
+    assert lost["detail"]["holder"] == OTHER
+    assert world.run(keeper, "alpha")["state"] == "lost"
+    assert work.read_text(encoding="utf-8") == "half a feature\n"
+    assert (world.home / "handover" / "alpha").is_dir()
+    assert world.holder("t1") == OTHER
+    assert world.driver.started_names() == ["alpha", "beta"], "the freed slot takes the next task"
+    assert world.events("failure") == []
+
+
+def test_a_run_that_is_merely_alive_loses_its_claim(world):
+    """Catches a liveness heartbeat: a hung build whose process is still running would
+    hold its task forever. With no commit, message or test result for longer than the
+    lease, another machine must be able to take the task.
+
+    The run is first held for a while, where its claim is rightly kept without a lease;
+    that protection must end once it is accepted and working."""
+    world.add_task("t1", "alpha")
+    keeper = world.keeper(lease_seconds=600, quiet_seconds=10**6)
+    keeper.tick()
+    world.pass_time(keeper, 300)
+    keeper.accept("alpha", by="owner", source="explained back in the planning talk")
+    keeper.tick()
+    assert world.run(keeper, "alpha")["state"] == "working"
+
+    world.pass_time(keeper, 1500)
+
+    assert world.driver.runs["alpha"].alive
+    assert world.holder("t1") is None
+
+
+def test_a_run_that_makes_progress_keeps_its_claim(world):
+    """Catches a working build losing its task to another machine because its progress
+    did not refresh the claim."""
+    world.add_task("t1", "alpha")
+    keeper = world.keeper(lease_seconds=600, quiet_seconds=10**6)
+    world.start_working(keeper, "alpha")
+
+    for _ in range(15):
+        world.clock.advance(100)
+        world.driver.progress("alpha")
+        keeper.tick()
+
+    assert world.holder("t1") == world.worker
+    assert world.events("claim-lost") == []
+
+
+def test_a_run_held_for_acceptance_keeps_its_claim_without_being_chased(world):
+    """Catches a build that is only waiting for a person to accept its explanation losing
+    its task, being asked what it is waiting on, or being restarted."""
+    world.add_task("t1", "alpha")
+    keeper = world.keeper(lease_seconds=600, quiet_seconds=1000, answer_seconds=500)
+    keeper.tick()
+
+    world.pass_time(keeper, 6000)
+
+    assert world.holder("t1") == world.worker
+    assert world.run(keeper, "alpha")["state"] == "held"
+    assert world.events("question") == [] and world.events("restart") == []
+    assert world.driver.stopped == [] and world.driver.resumed == []
