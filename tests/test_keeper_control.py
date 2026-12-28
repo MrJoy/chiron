@@ -248,3 +248,31 @@ def test_timestamps_are_whole_seconds_even_when_the_clock_has_a_fraction(world):
     assert len(listed) == 3
     for run in listed:
         assert TIMESTAMP.match(run["since"]), run
+
+
+def test_stop_all_means_every_build_and_a_named_stop_means_one(world):
+    """Catches the word for "every build" being taken as a build's name, or a named stop
+    spreading: with a task in the list that asked for that very name, stopping one build
+    stops one and pauses nothing; stopping all stops every live build and pauses."""
+    world.add_task("t0", "all")
+    keeper = three_builds(world, slots=3)
+    control = world.keeper()
+
+    control.stop("alpha")
+    keeper.tick()
+
+    assert world.driver.stopped == ["alpha"]
+    assert keeper.list()["paused"] is False
+    states = world.states(keeper)
+    assert (states["alpha"], states["beta"], states["gamma"]) == (
+        "stopped", "working", "working")
+
+    control.stop("all")
+    keeper.tick()
+
+    assert sorted(world.driver.stopped) == ["alpha", "beta", "gamma"]
+    assert keeper.list()["paused"] is True
+    assert sorted(event["workstream"] for event in world.events("stop")) == [
+        "alpha", "beta", "gamma"]
+    assert "all" not in world.driver.start_attempts
+    assert "all" not in world.states(keeper)

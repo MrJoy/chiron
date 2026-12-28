@@ -334,3 +334,103 @@ def test_the_clone_points_at_the_repository_s_own_upstream_without_contacting_it
     assert git(clone, "rev-parse", "HEAD") == before["head"]
     assert git(world.repo, "remote", "get-url", "origin") == UPSTREAM
     assert _checkout_snapshot(world.repo) == before
+
+
+CONVERSATION, READ_ME = ORDER[0], ORDER[2]
+BAD_ORDERS = {
+    "only-the-specification": ((SPECIFICATION,), None),
+    "specification-first": ((SPECIFICATION, CONVERSATION, READ_ME), None),
+    "an-entry-twice": ((CONVERSATION, SPECIFICATION, CONVERSATION), None),
+    "specification-third": ((CONVERSATION, READ_ME, SPECIFICATION), None),
+    "specification-first-and-a-file-missing": ((SPECIFICATION, CONVERSATION, READ_ME),
+                                               READ_ME),
+}
+
+
+@pytest.mark.parametrize("case", sorted(BAD_ORDERS))
+def test_a_handover_whose_order_does_not_put_the_conversation_first_is_refused(world, case):
+    """Catches a Validator started without the conversation, with the specification ahead
+    of it, or with one file standing in twice: the build would begin from the wrong text.
+    Every file may be present and the order still be wrong, so the refusal has to say it
+    is the order, and list as missing only what really is."""
+    order, dropped = BAD_ORDERS[case]
+    world.add_task("t-bad", "bad", order=order)
+    if dropped:
+        _drop_handover_file(world, "t-bad", dropped)
+    world.add_task("t-good", "good")
+    keeper = world.keeper()
+
+    keeper.tick()
+    keeper.tick()
+    keeper.tick()
+
+    assert world.driver.started_names() == ["good"]
+    [refused] = world.events("start-refused")
+    assert (refused["task"], refused["workstream"]) == ("t-bad", "bad")
+    assert refused["detail"]["reason"] == "handover-incomplete"
+    assert refused["detail"]["order"] == "invalid"
+    assert list(refused["detail"]["missing"]) == ([dropped] if dropped else [])
+    assert world.ready_ids() == ["t-bad"], "the refused task must stay unclaimed"
+    for folder in ("repos", "handover", "runs"):
+        assert not (world.home / folder / "bad").exists(), f"{folder}/bad was prepared"
+
+
+def test_a_task_that_asks_for_the_reserved_name_is_refused(world):
+    """Catches a build answering to the word that means every build, so that stopping
+    everything and stopping that one build could no longer be told apart. A second task
+    with the same name gets the same reason, not the one for a name already in use."""
+    world.add_task("t1", "all")
+    world.add_task("t2", "all")
+    world.add_task("t3", "alpha")
+    keeper = world.keeper()
+
+    keeper.tick()
+    keeper.tick()
+    keeper.tick()
+
+    assert world.driver.start_attempts == ["alpha"]
+    refused = world.events("start-refused")
+    assert sorted((event["task"], event["workstream"], event["detail"]["reason"])
+                  for event in refused) == [("t1", "all", "reserved-name"),
+                                            ("t2", "all", "reserved-name")]
+    assert world.ready_ids() == ["t1", "t2"]
+    for folder in ("repos", "handover", "runs"):
+        assert not (world.home / folder / "all").exists(), f"{folder}/all was prepared"
+    assert set(world.states(keeper)) == {"alpha"}
+
+
+TASK_ENDING = ("Finish when the checks are green; say \"done\" \u2014 nothing more.\n"
+               "Leave the branch `as it is` and open nothing.")
+FILE_ENDING = "Hand the branch to the reviewers' queue and end there."
+ENDINGS = {
+    "the-task-says": (TASK_ENDING, None, TASK_ENDING),
+    "the-file-says": (NO_KEY, FILE_ENDING, FILE_ENDING),
+    "both-say-and-the-task-wins": (TASK_ENDING, FILE_ENDING, TASK_ENDING),
+    "neither-says": (NO_KEY, None, None),
+}
+
+
+@pytest.mark.parametrize("case", sorted(ENDINGS))
+def test_the_prepared_task_text_ends_where_the_task_says_and_nowhere_else(world, case):
+    """Catches a keeper that decides for every team where a build ends: an ending of its
+    own written into the task text, the task's ending dropped or reworded, or the
+    file-wide ending overriding a task's own. Neither these endings nor this handover
+    mention a pull request, so those words must not turn up in the text at all."""
+    own, shared, expected = ENDINGS[case]
+    world.completion = shared
+    world.add_task("t1", "alpha", completion=own)
+    keeper = world.keeper()
+
+    keeper.tick()
+
+    [call] = world.driver.started
+    texts = handover_files("alpha")
+    preamble = call.task_text[: min(call.task_text.index(texts[name]) for name in ORDER)]
+    for ending in (TASK_ENDING, FILE_ENDING):
+        if ending == expected:
+            assert ending in preamble, "the ending must come before the handover, unchanged"
+        else:
+            assert ending not in call.task_text
+    assert "pull request" not in call.task_text.casefold()
+    assert all("pull request" not in text.casefold() for text in texts.values()), (
+        "this fixture's handover must not mention one, or the check above proves nothing")

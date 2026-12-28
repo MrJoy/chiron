@@ -50,9 +50,13 @@ EVENT_KINDS = frozenset({
     "keeper-started", "keeper-stopped", "start", "start-refused", "accepted", "question",
     "restart", "parked", "unparked", "limit", "finished", "failure", "claim-lost", "stop",
     "paused", "unpaused", "say", "sign-in-needed", "disk-low", "source-unreachable",
+    "keeper-error",
 })
 LIVE_STATES = frozenset({"held", "working", "quiet", "waiting", "parked", "limit", "dead"})
 TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+# A string no keeper has a reason to write: scripted faults carry it in their message so a
+# test can show the message never reaches the event log.
+FAULT_MARKER = "zq7-fault-marker-91c4"
 _TEMPORARY_ROOTS = ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders")
 
 
@@ -94,6 +98,10 @@ class RunScript:
     usage_limit: bool = False
 
 
+class ScriptedFault(Exception):
+    """An error no contract names, raised by the driver double where a test asks for one."""
+
+
 @dataclass(frozen=True)
 class StartCall:
     """One start the keeper asked for, with the task text as it stood at that moment."""
@@ -123,10 +131,17 @@ class ScriptedDriver:
         self.validator_unsupported = False
         self.start_attempts: list[str] = []
         self.unobservable: set[str] = set()
+        # (step, run name) pairs whose call fails with an unexpected error
+        self.faults: set[tuple[str, str]] = set()
+
+    def _fault(self, step: str, name: str) -> None:
+        if (step, name) in self.faults:
+            raise ScriptedFault(f"{FAULT_MARKER}: {step} of {name} broke; token=s3cr3t-value")
 
     # -- the declared seam ------------------------------------------------------------------
     def start(self, name: str, *, task_file: Path, repo: Path) -> None:
         self.start_attempts.append(name)
+        self._fault("start", name)
         if self.validator_unsupported:
             raise StartBlocked("validator-unsupported")
         if self.sign_in_needed:
@@ -139,6 +154,7 @@ class ScriptedDriver:
     def resume(self, name: str) -> None:
         if self.sign_in_needed:
             raise StartBlocked("sign-in")
+        self._fault("resume", name)
         self.resumed.append(name)
         if name in self.runs:
             self.runs[name].alive = True
@@ -146,6 +162,7 @@ class ScriptedDriver:
     def observe(self, name: str) -> Observation:
         if name in self.unobservable:
             raise RuntimeError(f"cannot read run {name}")
+        self._fault("observe", name)
         script = self.runs.get(name, RunScript(alive=False, progress=""))
         return Observation(
             alive=script.alive, final=script.final, progress=script.progress,
@@ -153,9 +170,11 @@ class ScriptedDriver:
         )
 
     def deliver(self, name: str, text: str) -> None:
+        self._fault("deliver", name)
         self.delivered.append((name, text))
 
     def stop(self, name: str) -> None:
+        self._fault("stop", name)
         self.stopped.append(name)
         if name in self.runs:
             self.runs[name].alive = False
@@ -215,6 +234,10 @@ class SwitchableSource:
     def done(self, task_id: str, worker: str, *, evidence: str) -> None:
         self._gate()
         self.inner.done(task_id, worker, evidence=evidence)
+
+    def holder(self, task_id: str) -> str | None:
+        self._gate()
+        return self.inner.holder(task_id)
 
 
 class OvertakenSource(SwitchableSource):
@@ -276,7 +299,7 @@ def handover_files(label: str) -> dict[str, str]:
         ),
         "2-spec.md": (
             f"# Specification for {label}\n\n"
-            f"1. Build the {label} total.\n2. Stop at a pull request.\n"
+            f"1. Build the {label} total.\n2. Stop when the checks pass.\n"
         ),
         "0-read-me-first.md": f"Read me first ({label}).\nThis file has no final newline",
     }
@@ -291,6 +314,38 @@ def make_handover(directory: Path, label: str) -> Path:
         target.write_bytes(text.encode("utf-8"))
         target.chmod(0o644)
     return directory
+
+
+def tree_snapshot(folder: Path) -> dict[str, object]:
+    """Every file under a folder, byte for byte, with what kind of entry each path is.
+
+    One file is left out: git's own ``index``. Any reader that asks git whether a checkout
+    is clean may have git refresh the file times cached there, which changes those bytes
+    without changing anything a person would call the checkout's content. What the index
+    says is compared through git instead (see ``checkout_state``)."""
+    seen: dict[str, object] = {}
+    for path in sorted(folder.rglob("*")):
+        relative = path.relative_to(folder).as_posix()
+        if relative == ".git/index":
+            continue
+        if path.is_symlink():
+            seen[relative] = ("link", os.readlink(path))
+        elif path.is_dir():
+            seen[relative] = "dir"
+        else:
+            seen[relative] = path.read_bytes()
+    return seen
+
+
+def checkout_state(repo: Path) -> dict[str, str]:
+    """What git says about a checkout: where it is, every ref, and what is unsaved."""
+    return {
+        "head": git(repo, "rev-parse", "HEAD"),
+        "branch": git(repo, "rev-parse", "--abbrev-ref", "HEAD"),
+        "refs": git(repo, "for-each-ref"),
+        "status": git(repo, "status", "--porcelain", "--untracked-files=all"),
+        "staged": git(repo, "diff", "--cached", "--name-only"),
+    }
 
 
 def sha256_file(path: Path) -> str:
@@ -319,6 +374,7 @@ class World:
         self.driver = ScriptedDriver(self.home)
         self.free_bytes = 100 * GIB
         self.entries: list[dict[str, Any]] = []
+        self.completion: str | None = None
         self.tasks_path.parent.mkdir(parents=True)
         self.write_tasks()
 
@@ -332,23 +388,29 @@ class World:
 
     # -- the approved-tasks file ------------------------------------------------------------
     def add_task(self, task_id: str, workstream: str, *, after: tuple[str, ...] = (),
-                 approval: Any = APPROVAL) -> dict[str, Any]:
+                 approval: Any = APPROVAL, order: tuple[str, ...] = ORDER,
+                 completion: Any = NO_KEY, repo: Path | None = None) -> dict[str, Any]:
         handover = make_handover(self.root / "handover-sources" / task_id, workstream)
         entry: dict[str, Any] = {
             "id": task_id, "workstream": workstream, "title": f"Build {workstream}",
-            "repo": str(self.repo), "goal": "g1", "after": list(after),
+            "repo": str(repo if repo is not None else self.repo), "goal": "g1",
+            "after": list(after),
             "specification": {"file": SPECIFICATION,
                               "sha256": sha256_file(handover / SPECIFICATION)},
-            "handover": {"dir": str(handover), "order": list(ORDER)},
+            "handover": {"dir": str(handover), "order": list(order)},
         }
         if approval is not NO_KEY:
             entry["approval"] = approval
+        if completion is not NO_KEY:
+            entry["completion"] = completion
         self.entries.append(entry)
         self.write_tasks()
         return entry
 
     def write_tasks(self) -> None:
-        document = {"schema": TASKS_SCHEMA, "tasks": self.entries}
+        document: dict[str, Any] = {"schema": TASKS_SCHEMA, "tasks": self.entries}
+        if self.completion is not None:
+            document["completion"] = self.completion
         self.tasks_path.write_text(json.dumps(document, indent=1), encoding="utf-8")
 
     def handover_source(self, task_id: str) -> Path:
@@ -392,6 +454,20 @@ class World:
 
     def events(self, kind: str | None = None) -> list[dict[str, Any]]:
         return read_events(self.home, kind)
+
+    def event_log_text(self) -> str:
+        """The event log exactly as written, for showing a string is nowhere in it."""
+        return (self.home / "events.jsonl").read_text(encoding="utf-8")
+
+    def hand_to(self, task_id: str, workstream: str, other: str) -> None:
+        """The task is taken from this keeper and given to another worker at the source.
+
+        Done the way an operator reassigning work would do it: the claim is given up under
+        this keeper's worker name and taken under the other's, both at the real source."""
+        source = self.source()
+        branch = f"keeper/{workstream}"
+        source.release(task_id, self.worker, note="reassigned", branch=branch)
+        source.claim(task_id, other, branch=branch, lease_seconds=10**6)
 
     def run(self, keeper: Keeper, workstream: str) -> dict[str, Any]:
         """One workstream's entry in the keeper's listing."""

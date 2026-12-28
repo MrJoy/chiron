@@ -190,6 +190,7 @@ def test_a_task_that_is_not_in_the_file_is_refused(world):
 
     assert refusal_of(lambda: claim(source, "nope", A)).reason == "unknown-task"
     assert refusal_of(lambda: source.beat("nope", A, note="still here")).reason == "unknown-task"
+    assert refusal_of(lambda: source.holder("nope")).reason == "unknown-task"
 
 
 def test_a_claim_lapses_when_its_lease_runs_out_without_a_refresh(world):
@@ -308,7 +309,76 @@ def test_a_tasks_file_that_cannot_be_read_is_an_unreachable_source_not_an_empty_
         source.ready()
     with pytest.raises(SourceUnavailable):
         claim(source, "t1", B)
+    with pytest.raises(SourceUnavailable):
+        source.holder("t1")
 
     world.write_tasks()
+    assert source.holder("t1") == A
     assert source.ready() == []
     assert refusal_of(lambda: claim(source, "t1", B)).detail["holder"] == A
+
+
+def test_holder_names_the_worker_with_a_live_claim_and_nobody_otherwise(world):
+    """Catches an ownership answer that is stale or wrong: a keeper told it still holds a
+    task another machine took carries on building it, and one told a free task is held
+    stops a healthy build."""
+    world.add_task("t1", "alpha")
+    world.add_task("t2", "beta")
+    assert world.source().holder("t1") is None
+
+    claim(world.source(), "t1", A, lease_seconds=600)
+    assert world.source().holder("t1") == A
+    assert world.source().holder("t2") is None
+
+    world.clock.advance(610)
+    assert world.source().holder("t1") is None, "a lapsed claim has no holder"
+
+    claim(world.source(), "t1", B)
+    assert world.source().holder("t1") == B
+    world.source().release("t1", B, note="given back", branch="keeper/t1")
+    assert world.source().holder("t1") is None
+
+
+def test_asking_who_holds_a_task_never_keeps_its_claim_alive(world):
+    """Catches a read that doubles as a heartbeat: a keeper that looks up the holder on
+    every pass would then hold a hung build's task forever. Asked every 100 s by the
+    holder itself and by others, a 600 s lease must still end at 600 s."""
+    world.add_task("t1", "alpha")
+    own = world.source()
+    claim(own, "t1", A, lease_seconds=600)
+
+    for _ in range(5):
+        world.clock.advance(100)
+        assert own.holder("t1") == A
+        assert world.source().holder("t1") == A
+    world.clock.advance(110)
+
+    assert own.holder("t1") is None
+    assert [task.id for task in world.source().ready()] == ["t1"]
+    claim(world.source(), "t1", B)
+    assert own.holder("t1") == B
+
+
+def test_a_claim_declared_waiting_still_has_its_holder_long_after_the_lease(world):
+    """Catches a build that is waiting on an answer being reported as ownerless."""
+    world.add_task("t1", "alpha")
+    source = world.source()
+    claim(source, "t1", A, lease_seconds=600)
+    source.beat("t1", A, note="waiting on an answer", waiting=True)
+
+    world.clock.advance(10**5)
+
+    assert world.source().holder("t1") == A
+
+
+def test_a_task_carries_its_own_ending_text_or_none(world):
+    """Catches the place a build should end being lost, or invented, between the tasks
+    file and the keeper."""
+    ending = "Stop when the checks are green and leave the branch as it is."
+    world.add_task("t1", "alpha", completion=ending)
+    world.add_task("t2", "beta")
+
+    first, second = world.source().ready()
+
+    assert first.completion == ending
+    assert second.completion is None
