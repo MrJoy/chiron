@@ -1183,7 +1183,9 @@ def _coordinator_prompt(root: Path, doc: dict, resources: Path, role: str, agent
             "polling. Use the dispatcher's inbox_stopped result to tell when to exit. "
         )
     waiting = ""
-    if role == "validator" and agent != "claude":
+    agents = (importlib.import_module("harness.agents") if __package__
+              else importlib.import_module("agents"))
+    if role == "validator" and not agents.coordinator_wake_resume(agent):
         # Only a Validator seat Factory runs in Claude Code is woken (inbox_wake). Any other,
         # the kickoff conversation included, sees a lane's question only if it waits for it.
         wait = shlex.join([sys.executable, str(tools / "dispatcher.py"), "--run", run,
@@ -1521,7 +1523,7 @@ def _coordinator_readiness(
         if role == "validator" and agent == "kickoff":
             # A human-held Validator has no local program to probe or launch.
             continue
-        if agent == "claude":
+        if agents.coordinator_wake_resume(agent):
             prompt_path = directory / "initial-prompt.txt"
             if os.path.lexists(prompt_path):
                 fd = os.open(prompt_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -1565,7 +1567,8 @@ def _coordinator_readiness(
         argv = (
             agents.harness(agent).persistent_turn(
                 model=model, effort=effort, cwd=Path(doc["repository"]),
-            ).argv if agent == "claude" else resident_command(agent, model, effort, "", root)
+            ).argv if agents.coordinator_wake_resume(agent) else resident_command(
+                agent, model, effort, "", root)
         )
         program = argv[0]
         if agent == "claude":
@@ -1845,7 +1848,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
         # Only Claude Code is hosted for a seat by the lane wrapper. An Antigravity seat is
         # its own interactive session in its window. Nothing is typed into it: it reads its
         # inbox through its own dispatcher loop, which its per-session settings allow.
-        native_stream = agent == "claude"
+        native_stream = agents.coordinator_wake_resume(agent)
         seat_settings = ""
         if agent == "agy":
             selected_bin = agent_bin and "agy" in doc["agent_bin"]["entries"]
@@ -2058,7 +2061,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             )
         if dispatch is not None:
             dispatch.registered([role for role, _, _, _ in commands], prior_workers)
-        if any(agent == "claude" for agent in selected.values()):
+        if any(agents.coordinator_wake_resume(agent) for agent in selected.values()):
             wake = shlex.join([*(socket_env or ["env"]), f"FACTORY_TMUX={tmux[0]}",
                                sys.executable, str(tools / "inbox_wake.py"),
                                "run", "--root", str(root)])
@@ -2185,9 +2188,9 @@ def _session_state(tmux: list[str], run: str, env: dict[str, str]) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["create", "start", "attach", "context", "status",
-                                           "message", "notify", "capture", "provenance", "pr",
-                                           "validator-context", "dash-check"])
+    parser.add_argument("action", choices=["create", "start", "resume", "attach", "context",
+                                           "status", "message", "notify", "capture", "provenance",
+                                           "pr", "validator-context", "dash-check"])
     parser.add_argument("--runs", type=Path, required=True)
     parser.add_argument("--run", required=True)
     parser.add_argument("--agent-entrypoints", action="store_true")
@@ -2236,7 +2239,12 @@ def main() -> int:
                     log=args.log,
                 )
             )
-        elif args.action == "start":
+        elif args.action in {"start", "resume"}:
+            if args.action == "resume":
+                root = run_root(args.runs, args.run)
+                if importlib.import_module("harness.inbox_wake").stopped(root):
+                    print("this run is retiring or stopped; create a new run", file=sys.stderr)
+                    return 70
             try:
                 decision = start(args.runs, args.run, args.seat or "")
                 if decision is not None:

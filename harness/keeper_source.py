@@ -1,0 +1,231 @@
+"""Serialize lease decisions beside the work file so independent homes share one owner."""
+
+import fcntl
+import json
+import os
+import tempfile
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Protocol
+
+from harness import keeper_settings as defaults
+
+
+def now() -> datetime:
+    return datetime.now(UTC)
+
+
+def stamp(time: datetime) -> str:
+    """Display UTC seconds without rounding the clock used for lease decisions."""
+    return time.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+class Refused(Exception):
+    def __init__(self, reason: str, detail: dict | None = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.detail = detail or {}
+
+
+class SourceUnavailable(Exception):
+    """Only known operational codes can reach the event stream."""
+
+    def __init__(self, message: str = "", *, cause: str = "invalid-file") -> None:
+        super().__init__(message or cause)
+        self.cause = cause if cause in {"missing-file", "claims-unreadable"} else "invalid-file"
+
+
+@dataclass(frozen=True)
+class Task:
+    id: str
+    workstream: str
+    title: str
+    repo: Path
+    goal: str
+    approval: Mapping[str, str] | None
+    specification_file: str
+    specification_sha256: str
+    handover_dir: Path
+    handover_order: tuple[str, ...]
+
+
+class WorkSource(Protocol):
+    def ready(self) -> list[Task]: ...
+    def claim(self, task_id: str, worker: str, *, branch: str, lease_seconds: int) -> None: ...
+    def beat(self, task_id: str, worker: str, *, note: str, waiting: bool = False) -> None: ...
+    def release(self, task_id: str, worker: str, *, note: str, branch: str) -> None: ...
+    def done(self, task_id: str, worker: str, *, evidence: str) -> None: ...
+
+
+@contextmanager
+def locked(path: Path, flags: int = fcntl.LOCK_EX) -> Iterator[None]:
+    with path.open("a") as handle:
+        fcntl.flock(handle, flags)
+        yield
+
+
+def save(path: Path, data: dict) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        handle.write(json.dumps(data).encode())
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(handle.name, path)
+
+
+def read(path: Path, default: dict | None = None) -> dict:
+    try:
+        return json.loads(path.read_bytes())
+    except FileNotFoundError:
+        if default is None:
+            raise
+        return default
+
+
+def _text(value: object) -> str:
+    if not isinstance(value, str):
+        raise SourceUnavailable(cause="invalid-file")
+    return value
+
+
+def _strings(values: object) -> tuple[str, ...]:
+    if not isinstance(values, list):
+        raise SourceUnavailable(cause="invalid-file")
+    return tuple(_text(v) for v in values)
+
+
+def _task(row: dict) -> Task:
+    spec = row["specification"]
+    folder = row["handover"]
+    approval = row.get("approval")
+    if approval is not None and (
+        not isinstance(approval, dict) or not all(isinstance(v, str) for v in approval.values())
+    ):
+        raise SourceUnavailable(cause="invalid-file")
+    return Task(
+        _text(row["id"]),
+        _text(row["workstream"]),
+        _text(row["title"]),
+        Path(_text(row["repo"])),
+        _text(row["goal"]),
+        approval,
+        _text(spec["file"]),
+        _text(spec["sha256"]),
+        Path(_text(folder["dir"])),
+        _strings(folder["order"]),
+    )
+
+
+class FileSource:
+    def __init__(self, path: Path, *, clock: Callable[[], datetime] = now) -> None:
+        self.path = path.resolve()
+        self.clock = clock
+        self.records = self.path.with_name(self.path.name + defaults.CLAIMS_SUFFIX)
+
+    def _rows(self) -> dict[str, tuple[Task, tuple[str, ...]]]:
+        """Decode every row before offering any work, including rows behind dependencies."""
+        try:
+            doc = read(self.path)
+            if (
+                not isinstance(doc, dict)
+                or doc.get("schema") != "factory-keeper-tasks/1"
+                or not isinstance(doc.get("tasks"), list)
+            ):
+                raise SourceUnavailable(cause="invalid-file")
+            rows = {}
+            for row in doc["tasks"]:
+                task = _task(row)
+                if task.id in rows:
+                    raise SourceUnavailable(cause="invalid-file")
+                rows[task.id] = task, _strings(row.get("after", []))
+            return rows
+        except FileNotFoundError as exc:
+            raise SourceUnavailable(cause="missing-file") from exc
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+            raise SourceUnavailable(cause="invalid-file") from exc
+
+    @contextmanager
+    def _transaction(self, *, write: bool = True) -> Iterator[tuple[dict, dict, float]]:
+        try:
+            with locked(self.records.with_suffix(defaults.CLAIMS_SUFFIX + ".lock")):
+                rows = self._rows()
+                records = read(self.records, {})
+                if not isinstance(records, dict) or any(
+                    not isinstance(record, dict) for record in records.values()
+                ):
+                    raise SourceUnavailable(cause="claims-unreadable")
+                yield rows, records, self.clock().timestamp()
+                if write:
+                    save(self.records, records)
+        except FileNotFoundError as exc:
+            # The tasks directory itself may have disappeared before lock acquisition.
+            cause = "claims-unreadable" if self.path.exists() else "missing-file"
+            raise SourceUnavailable(cause=cause) from exc
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+            raise SourceUnavailable(cause="claims-unreadable") from exc
+
+    @staticmethod
+    def _check(rows, records, key):
+        if key not in rows:
+            raise Refused("unknown-task")
+        if records.get(key, {}).get("evidence"):
+            raise Refused("already-done")
+        _, dependencies = rows[key]
+        if any(not records.get(dep, {}).get("evidence") for dep in dependencies):
+            raise Refused("waits-on-dependency")
+
+    @staticmethod
+    def _leased(record, time):
+        return record.get("waiting") or record.get("until", 0) > time
+
+    def ready(self) -> list[Task]:
+        with self._transaction(write=False) as (rows, records, time):
+            result = []
+            for key, (task, _) in rows.items():
+                try:
+                    self._check(rows, records, key)
+                except Refused:
+                    continue
+                if not self._leased(records.get(key, {}), time):
+                    result.append(task)
+            return result
+
+    def claim(self, task_id: str, worker: str, *, branch: str, lease_seconds: int) -> None:
+        with self._transaction() as (rows, records, time):
+            self._check(rows, records, task_id)
+            record = records.get(task_id, {})
+            if self._leased(record, time):
+                raise Refused("held-by", {"holder": record["worker"]})
+            records[task_id] = dict(
+                worker=worker,
+                branch=branch,
+                note="",
+                lease=lease_seconds,
+                until=time + lease_seconds,
+            )
+
+    @contextmanager
+    def _owned(self, key, worker):
+        with self._transaction() as (rows, records, time):
+            self._check(rows, records, key)
+            record = records.get(key, {})
+            if record.get("worker") != worker:
+                if record.get("worker"):
+                    raise Refused("held-by", {"holder": record["worker"]})
+                raise Refused("not-holder")
+            yield record, time
+
+    def beat(self, task_id: str, worker: str, *, note: str, waiting: bool = False) -> None:
+        with self._owned(task_id, worker) as (record, time):
+            record.update(note=note, waiting=waiting, until=time + record["lease"])
+
+    def release(self, task_id: str, worker: str, *, note: str, branch: str) -> None:
+        with self._owned(task_id, worker) as (record, _):
+            record.clear()
+            record.update(note=note, branch=branch)
+
+    def done(self, task_id: str, worker: str, *, evidence: str) -> None:
+        with self._owned(task_id, worker) as (record, _):
+            record.update(evidence=evidence)

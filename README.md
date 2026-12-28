@@ -558,3 +558,6 @@ assets are ignored by installer update notices.
 `FACTORY_SETUP_FORCE_SOURCE=1` forces the startup script to build the selected
 `FACTORY_SETUP_REF` from source; online PR CI uses this so an older released
 binary cannot mask a broken source fallback.
+
+For a local queue of approved tasks, use [`factory keeper run --tasks FILE`](docs/HARNESS.md#keeping-local-runs-active).
+Use `factory resume NAME` to restart a standalone run after an early Validator exit.

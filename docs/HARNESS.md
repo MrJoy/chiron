@@ -1437,3 +1437,35 @@ An observed denial remains blocked. The report-only command admits at most 4 MiB
 retained run, task and role receipt files; larger retained runs are not changed or invalidated.
 The receipt does not verify full role input bytes or a native control; ordinary run controls
 must perform their own checks.
+
+## Keeping local runs active
+
+Use `factory keeper run --tasks FILE --slots 3` to process a local work source.
+The file uses schema `factory-keeper-tasks/1` and a `tasks` array. Give each task an
+id, workstream, title, absolute repo path, goal, dependency ids in `after`, approval
+(by, at, source), specification (file, sha256) and handover (absolute dir, order).
+Put the conversation first and the specification second. Keep the file beside its
+writable claim records. Use a separate durable home per keeper and work source.
+The default is `~/.local/state/factory/keeper`. Set `FACTORY_KEEPER_HOME` or pass
+`--home DIR` on each command to change it. Use `--once` for one pass.
+
+Each run gets an independent branch and private handover copy. The configured
+Validator must support automatic inbox wake and session resume. If either is
+unavailable, the keeper releases the claim and records `validator-unsupported`.
+
+Unattended startup of each fresh clone depends on the operator's existing
+seat-trust setting (`FACTORY_SEAT_TRUST`) for the configured agents. The keeper
+never grants trust or answers a prompt. Without prior trust, each new run pauses
+at its folder-trust question. The keeper reports it as `waiting` and names the
+seat so the operator can inspect its window. A waiting run keeps its slot until
+the operator accepts the explanation. Only then can it yield its slot to another task.
+
+Review the Validator's explanation before `factory keeper accept NAME --by WHO --source TEXT`.
+That releases the author hold. Use `factory keeper say -- NAME TEXT` for a single
+quoted message and `factory keeper list --json` for current capacity and questions.
+The home retains `events.jsonl` and all work after a stop.
+
+`factory keeper pause` suspends new work. Use `unpause` to refill slots or
+`stop NAME` to release one claim. `stop all` also pauses the keeper.
+For a standalone run whose native Validator exited early, use
+`factory resume NAME --runs DIR` after teardown. A deliberate close stays final.

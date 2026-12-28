@@ -1,0 +1,48 @@
+"""Keep machine policy and relative storage names independent of any one checkout."""
+
+from pathlib import Path
+
+DEFAULT_HOME = Path("~/.local/state/factory/keeper")
+DEFAULT_RUNS = Path(".factory/runs")
+TEMPORARY_ROOTS = ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders")
+
+SLOTS = 3
+EVERY = 30
+QUIET = 1800
+ANSWER = 600
+RESTARTS = 2
+LEASE = 3600
+SLEEP_GAP = 300
+GIB = 2**30
+FREE = 5 * GIB
+SOCKET_TIMEOUT = 8
+STARTUP_TAIL_BYTES = 64 * 1024
+MAX_WORKSTREAM_LENGTH = 64
+COMPLETION = "Stop at a pull request."
+
+# Relative to the operator-selected home.
+RUNS = "runs"
+REPOS = "repos"
+HANDOVER = "handover"
+TASKS = "tasks"
+HOLDS = "holds"
+STATE = "keeper.json"
+EVENTS = "events.jsonl"
+RUN_LOCK = "run.lock"
+STATE_LOCK = "state.lock"
+DEFAULT_TASK_FILE = "tasks.json"
+CLAIMS_SUFFIX = ".claims"
+BRANCH_PREFIX = "keeper/"
+
+# Existing run-record layout, relative to each run root.
+RECORD = "harness.json"
+TASK = "TASK.md"
+INBOX_STOP = Path("inbox-wake/stop.json")
+VALIDATOR_EVENTS = "validator-native-events.jsonl"
+VALIDATOR_PROCESS = "validator-process.json"
+DIALOGUE = "dialogue/journal.jsonl"
+LANE_WATCH = "tmux-lanes/*-watch.json"
+PROGRESS_FILES = ("*/inbox.jsonl", "validation/*/result.json", DIALOGUE)
+COORDINATORS = ("validator", "orchestrator")
+COORDINATOR_LOGS = tuple(f"{role}-lane.log" for role in COORDINATORS)
+SOCKET_DIGEST_LENGTH = 20

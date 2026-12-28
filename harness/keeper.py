@@ -1,0 +1,460 @@
+"""Reconcile durable local slots with claims and observed runs, never process names."""
+
+import hashlib
+import json
+import os
+import shutil
+import sys
+from collections.abc import Callable, Sequence
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from traceback import extract_tb
+from typing import Protocol
+
+from harness import keeper_settings as defaults
+from harness.keeper_driver import FactoryDriver, Observation, StartBlocked
+from harness.keeper_prepare import checked, hold_path, hold_state, prepare, reminder
+from harness.keeper_source import (
+    FileSource,
+    Refused,
+    SourceUnavailable,
+    Task,
+    WorkSource,
+    locked,
+    now,
+    read,
+    save,
+    stamp,
+)
+
+__all__ = [
+    "Keeper",
+    "FactoryDriver",
+    "FileSource",
+    "Task",
+    "WorkSource",
+    "Refused",
+    "SourceUnavailable",
+    "StartBlocked",
+    "Observation",
+    "RunDriver",
+    "hold_state",
+]
+
+FINAL = {"stopped", "lost", "failed", "finished"}
+WAIT = {"held", "waiting", "parked", "limit"}
+
+
+class RunDriver(Protocol):
+    def start(self, name: str, *, task_file: Path, repo: Path) -> None: ...
+    def resume(self, name: str) -> None: ...
+    def observe(self, name: str) -> Observation: ...
+    def deliver(self, name: str, text: str) -> None: ...
+    def stop(self, name: str) -> None: ...
+    def foreign(self) -> int: ...
+
+
+def temporary(home: Path) -> bool:
+    roots = (*defaults.TEMPORARY_ROOTS, os.getenv("TMPDIR"))
+    return any(home.is_relative_to(Path(p).resolve()) for p in roots if p)
+
+
+def _accepted(run: dict) -> bool:
+    """A startup question may block every clone, so only accepted runs can yield a slot."""
+    return hold_state(Path(run["run_root"])) == "accepted"
+
+
+def free(path: Path) -> int:
+    return shutil.disk_usage(path).free
+
+
+class Keeper:
+    def __init__(
+        self,
+        home: Path,
+        source: WorkSource,
+        driver: RunDriver,
+        *,
+        worker: str,
+        slots: int = defaults.SLOTS,
+        clock: Callable[[], datetime] = now,
+        disk_free: Callable[[Path], int] = free,
+        quiet_seconds: int = defaults.QUIET,
+        answer_seconds: int = defaults.ANSWER,
+        max_restarts: int = defaults.RESTARTS,
+        lease_seconds: int = defaults.LEASE,
+        min_free_bytes: int = defaults.FREE,
+        sleep_gap_seconds: int = defaults.SLEEP_GAP,
+        allow_temporary_home: bool = False,
+    ) -> None:
+        self.home = home.resolve()
+        if temporary(self.home) and not allow_temporary_home:
+            raise Refused("temporary-home")
+        self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.path = self.home / defaults.STATE
+        self.source, self.driver, self.worker = source, driver, worker
+        self.clock, self.disk_free = clock, disk_free
+        self.slots, self.floor, self.lease = slots, min_free_bytes, lease_seconds
+        self.quiet, self.answer, self.maximum = quiet_seconds, answer_seconds, max_restarts
+        self.gap = sleep_gap_seconds
+
+    @contextmanager
+    def _session(self):
+        with locked(self.home / defaults.STATE_LOCK):
+            self.data = read(self.path, dict(paused=False, slots=self.slots, runs={}, episodes=[]))
+            self.conditions: list = []
+            self.blocked = self.offline = False
+            self.runs = self.data["runs"]
+            for run in self.runs.values():
+                run["since"] = stamp(datetime.fromisoformat(run["since"]))
+            self.time = self.clock()
+            self.seconds = self.time.timestamp()
+            yield
+            save(self.path, self.data)
+
+    def event(self, kind: str, run: dict | None = None, **detail: object) -> None:
+        row = run or {}
+        entry = dict(
+            schema="factory-keeper-event/1",
+            ts=stamp(self.clock()),
+            kind=kind,
+            workstream=row.get("workstream"),
+            task=row.get("task"),
+            detail=detail,
+        )
+        with (self.home / defaults.EVENTS).open("a") as stream:
+            stream.write(json.dumps(entry) + "\n")
+
+    def _once(self, kind, run=None, **detail):
+        task = (run or {}).get("task") if kind == "start-refused" else None
+        key = [kind, task, detail.get("reason")]
+        if key not in self.data["episodes"] and key not in self.conditions:
+            self.event(kind, run, **detail)
+        self.conditions.append(key)
+
+    def _live(self):
+        return {n: r for n, r in self.runs.items() if r["state"] not in FINAL}
+
+    def _find(self, name):
+        live = self._live()
+        if name not in live:
+            raise Refused("unknown-workstream", {"live": list(live)})
+        return live[name]
+
+    def _occupied(self, foreign):
+        return foreign + sum(r["state"] != "parked" for r in self._live().values())
+
+    def list(self) -> dict:
+        with self._session():
+            foreign = self.driver.foreign()
+            fields = "workstream task state restarts since question branch run_root".split()
+            return dict(
+                paused=self.data["paused"],
+                slots=self.data["slots"],
+                foreign=foreign,
+                occupied=self._occupied(foreign),
+                runs=[{k: r[k] for k in fields} for r in self.runs.values()],
+            )
+
+    def _pause(self, value):
+        if self.data["paused"] != value:
+            self.data["paused"] = value
+            self.event("paused" if value else "unpaused")
+
+    def pause(self) -> None:
+        with self._session():
+            self._pause(True)
+
+    def unpause(self) -> None:
+        with self._session():
+            self._pause(False)
+
+    def say(self, name: str, text: str) -> None:
+        with self._session():
+            run = self._find(name)
+            self.driver.deliver(name, text)
+            self.event("say", run, sha256=hashlib.sha256(text.encode()).hexdigest())
+
+    def accept(self, name: str, *, by: str, source: str) -> None:
+        with self._session():
+            run = self._find(name)
+            save(hold_path(Path(run["run_root"])), dict(state="accepted", by=by, source=source))
+            if run["state"] == "held":
+                self._state(run, "working")
+            self.event("accepted", run, by=by, source=source)
+            save(self.path, self.data)
+            self.driver.deliver(
+                name, "The operator accepted your explanation. The author hold is released."
+            )
+
+    def stop(self, name: str) -> None:
+        with self._session():
+            if name == "all":
+                self._pause(True)
+            for run in self._live().values() if name == "all" else [self._find(name)]:
+                self.driver.stop(run["workstream"])
+                run["release_pending"] = True
+                self._state(run, "stopped")
+                self.event("stop", run, branch=run["branch"])
+                save(self.path, self.data)
+                self._release_stop(run)
+
+    def _release_stop(self, run):
+        try:
+            self._release(run, "operator stopped")
+        except Refused as exc:
+            print("factory keeper: release", run["workstream"], exc.reason, file=sys.stderr)
+        except SourceUnavailable as exc:
+            self._error(run, exc)
+            return
+        run.pop("release_pending", None)
+
+    def _release(self, r, note):
+        self.source.release(r["task"], self.worker, note=note, branch=r["branch"])
+
+    def _state(self, r, state):
+        if r["state"] != state:
+            r.update(state=state, since=stamp(self.time), changed=self.seconds)
+
+    def tick(self) -> None:
+        with self._session():
+            self.data["slots"] = self.slots
+            slept = self.seconds - self.data.get("last", self.seconds) > self.gap
+            self.data["last"] = self.seconds
+            # Verify all claims before any post-sleep restart or quiet decision.
+            if slept:
+                for run in self._live().values():
+                    self._reconcile(run, self._wake)
+            for run in self.runs.values():
+                if run.get("release_pending"):
+                    self._release_stop(run)
+            for run in self._live().values():
+                self._reconcile(run, self._visit, slept)
+            try:
+                space = self.disk_free(self.home)
+                if space < self.floor:
+                    self._once("disk-low", free_bytes=space)
+                # Keep source outage episodes accurate even while starts are paused.
+                if not self.offline:
+                    ready = self.source.ready()
+                    if space >= self.floor and not self.data["paused"] and not self.blocked:
+                        self._fill(ready)
+            except Exception as exc:
+                self._error({}, exc)
+            self.data["episodes"] = self.conditions
+
+    def _reconcile(self, run, operation, *args):
+        try:
+            if run.get("lost_to"):
+                self._lost(run)
+            else:
+                operation(run, *args)
+        except Refused as exc:
+            run["lost_to"] = exc.detail.get("holder") or exc.reason
+            save(self.path, self.data)
+            try:
+                self._lost(run)
+            except Exception as stop_error:
+                self._error(run, stop_error)
+        except Exception as exc:
+            self._error(run, exc)
+        save(self.path, self.data)
+
+    def _error(self, run, exc):
+        if isinstance(exc, SourceUnavailable):
+            self.offline = True
+            self._once("source-unreachable", cause=exc.cause)
+        elif isinstance(exc, StartBlocked):
+            self.blocked = True
+            if exc.kind == "validator-unsupported":
+                self._once("start-refused", run, reason=exc.kind)
+            else:
+                self._once("sign-in-needed", run)
+        else:
+            # Provider exceptions can contain prompts. Correlate by call site instead.
+            frame = extract_tb(exc.__traceback__)[-1]
+            print(
+                "factory keeper:",
+                run.get("workstream"),
+                type(exc).__name__,
+                f"{Path(frame.filename).name}:{frame.lineno} ({frame.name})",
+                file=sys.stderr,
+            )
+
+    def _lost(self, r):
+        self.driver.stop(r["workstream"])
+        self._state(r, "lost")
+        self.event("claim-lost", r, holder=r["lost_to"])
+
+    def _beat(self, r, waiting):
+        try:
+            self.source.beat(r["task"], self.worker, note=r["note"], waiting=waiting)
+            r["waiting"] = waiting
+            r.pop("beat_due", None)
+        except SourceUnavailable as exc:
+            r["beat_due"] = True
+            self._error(r, exc)
+
+    def _wake(self, r):
+        self._beat(r, r["state"] in WAIT)
+        r["changed"] = self.seconds
+        if r["state"] == "quiet":
+            self._state(r, "working")
+
+    def _question(self, r, question):
+        if question and question != r["question"]:
+            self.event("question", r, **{"from": "run", "text": question})
+        r["question"] = question
+
+    def _visit(self, r, slept):
+        name = r["workstream"]
+        obs = self.driver.observe(name)
+        if obs.final:
+            self._finish(r)
+            return
+        changed = obs.progress != r["progress"]
+        if changed:
+            r.update(progress=obs.progress, changed=self.seconds, note="progress")
+        previous = r["state"]
+        self._question(r, obs.question)
+        held = not _accepted(r)
+        if obs.usage_limit:
+            if previous != "limit":
+                self.event("limit", r)
+            self._state(r, "limit")
+        elif not obs.alive:
+            self._state(r, "dead")
+        elif obs.question and (held or not changed or previous == "parked"):
+            self._state(r, "parked" if previous == "parked" and not held else "waiting")
+        elif held:
+            self._state(r, "held")
+        elif changed or previous != "quiet":
+            self._state(r, "working")
+        if previous == "parked" and r["state"] != "parked":
+            self.event("unparked", r)
+        waiting = r["state"] in WAIT
+        if waiting or r.get("waiting"):
+            r["note"] = r["state"]
+        if (
+            changed
+            or r.get("beat_due")
+            or waiting != r.get("waiting", False)
+            or (waiting and not slept)
+        ):
+            self._beat(r, waiting)
+        age = self.seconds - r["changed"]
+        if r["state"] == "dead":
+            self._restart(r, "dead")
+        elif r["state"] == "working" and age >= self.quiet and not slept:
+            text = "What are you waiting on? A reply in your own session is enough."
+            self.driver.deliver(name, text)
+            self._state(r, "quiet")
+            self.event("question", r, **{"from": "keeper", "text": text})
+            # The keeper's own inbox append cannot answer its question.
+            r["progress"] = self.driver.observe(name).progress
+        elif r["state"] == "quiet" and age >= self.answer:
+            self.driver.stop(name)
+            self._state(r, "dead")
+            self._restart(r, "no-answer")
+
+    def _finish(self, r):
+        evidence = f"Run {r['workstream']} final"
+        self.source.done(r["task"], self.worker, evidence=evidence)
+        self._state(r, "finished")
+        self.event("finished", r, evidence=evidence)
+
+    def _restart(self, r, why):
+        name = r["workstream"]
+        if r["restarts"] >= self.maximum:
+            self._release(r, r["note"])
+            self._state(r, "failed")
+            self.event("failure", r, branch=r["branch"], note=r["note"], restarts=r["restarts"])
+            return
+        try:
+            self.driver.resume(name)
+        except ValueError:
+            if not self.driver.observe(name).final:
+                raise
+            self._finish(r)
+            return
+        r["restarts"] += 1
+        self._state(r, "held" if hold_state(Path(r["run_root"])) == "held" else "working")
+        self.event("restart", r, attempt=r["restarts"], why=why)
+        self.driver.deliver(name, reminder(self.home / defaults.HANDOVER / name, r["order"]))
+
+    def _fill(self, ready: Sequence[Task]) -> None:
+        foreign = self.driver.foreign()
+        for task in ready:
+            if self.blocked or self.offline:
+                break
+            if any(r["task"] == task.id for r in self.runs.values()):
+                continue
+            park = None
+            if self._occupied(foreign) >= self.slots:
+                park = next(
+                    (r for r in self.runs.values() if r["state"] == "waiting" and _accepted(r)),
+                    None,
+                )
+                if not park or self._occupied(foreign) > self.slots:
+                    break
+            row = dict(task=task.id, workstream=task.workstream)
+            try:
+                contents = checked(task, self.runs)
+                root = self.home / defaults.RUNS / task.workstream
+                # Never adopt a hand-started run just because its name matches.
+                if root.exists() and hold_state(root) == "none":
+                    raise Refused("name-in-use")
+            except Refused as exc:
+                self._once("start-refused", row, reason=exc.reason, **exc.detail)
+                continue
+            except Exception as exc:
+                self._error(row, exc)
+                continue
+            branch = defaults.BRANCH_PREFIX + task.workstream
+            try:
+                self.source.claim(task.id, self.worker, branch=branch, lease_seconds=self.lease)
+            except Refused:
+                continue
+            try:
+                self._start(task, row, branch, contents)
+                if park and row["state"] in {"held", "waiting"}:
+                    self._state(park, "parked")
+                    self.event("parked", park)
+            except Exception as exc:
+                self._error(row, exc)
+                if task.workstream not in self.runs:
+                    self._release(row, "start failed")
+
+    def _start(self, task, r, branch, contents):
+        name = task.workstream
+        r.update(
+            branch=branch,
+            run_root=str(self.home / defaults.RUNS / name),
+            restarts=0,
+            question=None,
+            state="held",
+            since=stamp(self.time),
+            changed=self.seconds,
+            note="held",
+            progress="",
+            order=task.handover_order,
+        )
+        file, repo = prepare(self.home, task, contents, branch)
+        self.runs[name] = r
+        save(self.path, self.data)
+        try:
+            self.driver.start(name, task_file=file, repo=repo)
+        except Exception:
+            del self.runs[name]
+            save(self.path, self.data)
+            raise
+        Path(r["run_root"]).mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.event("start", r, branch=branch, run_root=r["run_root"])
+        self._reconcile(r, self._beat, True)
+        if r["state"] == "held":
+            obs = self.driver.observe(name)
+            r["progress"] = obs.progress
+            if obs.question and obs.alive and not obs.usage_limit:
+                self._question(r, obs.question)
+                self._state(r, "waiting")

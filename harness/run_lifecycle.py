@@ -361,18 +361,19 @@ def _native_dialog_state(value: dict[str, Any]) -> tuple[str, tuple[Any, ...] | 
     return "reported", identity
 
 
-def _coordinator_session_matches(root: Path, value: dict[str, Any]) -> bool:
+def _coordinator_session_matches(root: Path, value: dict[str, Any],
+                                 role: str = "orchestrator") -> bool:
     """A retained coordinator marker, when present, must bind this report exactly."""
-    retained = run_record._coordinator_session(root, "orchestrator")
+    retained = run_record._coordinator_session(root, role)
     return retained is None or retained == value.get("session_id")
 
 
-def _native_asking(root: Path) -> tuple[str, tuple[Any, ...] | None]:
+def _native_asking(root: Path, role: str = "orchestrator") -> tuple[str, tuple[Any, ...] | None]:
     """Observe only a currently owned native report; unknown is not a clear or a blocker."""
     try:
         lane = importlib.import_module("harness.persistent_lane")
-        value = lane.inspect(root, "orchestrator")
-        if not _coordinator_session_matches(root, value):
+        value = lane.inspect(root, role)
+        if not _coordinator_session_matches(root, value, role):
             return "unknown", None
         return _native_dialog_state(value)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError,
@@ -405,7 +406,7 @@ def _native_report_current(root: Path, report: tuple[Any, ...]) -> bool:
 
 
 def _screen_generation(
-    doc: dict[str, Any], target: str,
+    doc: dict[str, Any], target: str, role: str = "orchestrator",
 ) -> tuple[str, str, str, str, int, int] | None:
     shown = _tmux(doc, "display-message", "-p", "-t", target,
                   "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t#{pane_width}"
@@ -416,7 +417,7 @@ def _screen_generation(
     if (shown.returncode or len(fields) != 7 or not re.fullmatch(r"\$[0-9]+", fields[0])
             or not re.fullmatch(r"@[0-9]+", fields[1]) or not re.fullmatch(r"%[0-9]+", fields[2])
             or not all(item.isdigit() for item in fields[3:5]) or int(fields[3]) <= 1
-            or fields[6] != "orchestrator" or target != f"={fields[5]}:={fields[6]}"):
+            or fields[6] != role or target != f"={fields[5]}:={fields[6]}"):
         return None
     return (str(doc["tmux_socket"]), fields[0], fields[1], fields[2],
             int(fields[3]), int(fields[4]))
