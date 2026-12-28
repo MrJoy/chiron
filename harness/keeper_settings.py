@@ -18,11 +18,14 @@ FREE = 5 * GIB
 SOCKET_TIMEOUT = 8
 STARTUP_TAIL_BYTES = 64 * 1024
 MAX_WORKSTREAM_LENGTH = 64
-COMPLETION = "Stop at a pull request."
+COMPLETION = (
+    "The handover defines where this run ends. The keeper never merges, deploys or releases."
+)
 
 # Relative to the operator-selected home.
 RUNS = "runs"
 REPOS = "repos"
+CLONES = "clones"
 HANDOVER = "handover"
 TASKS = "tasks"
 HOLDS = "holds"

@@ -1444,8 +1444,16 @@ Use `factory keeper run --tasks FILE --slots 3` to process a local work source.
 The file uses schema `factory-keeper-tasks/1` and a `tasks` array. Give each task an
 id, workstream, title, absolute repo path, goal, dependency ids in `after`, approval
 (by, at, source), specification (file, sha256) and handover (absolute dir, order).
-Put the conversation first and the specification second. Keep the file beside its
-writable claim records. Use a separate durable home per keeper and work source.
+List at least two distinct handover files, conversation first and specification
+second, with no repeated entries. Reserve `all` for stopping every live run.
+An optional `completion` string describes where the build ends. A task's string
+takes precedence over the file's default. Without either, the handover decides.
+The keeper never merges, deploys or releases.
+
+Keep the file beside its writable claim records. Each pass reads the current
+owner without extending the lease. If another worker takes over, the keeper
+stops its local run and preserves the work. An expired lease alone or a source
+outage does not trigger a stop. Use a separate durable home per keeper and work source.
 The default is `~/.local/state/factory/keeper`. Set `FACTORY_KEEPER_HOME` or pass
 `--home DIR` on each command to change it. Use `--once` for one pass.
 
@@ -1463,7 +1471,13 @@ the operator accepts the explanation. Only then can it yield its slot to another
 Review the Validator's explanation before `factory keeper accept NAME --by WHO --source TEXT`.
 That releases the author hold. Use `factory keeper say -- NAME TEXT` for a single
 quoted message and `factory keeper list --json` for current capacity and questions.
-The home retains `events.jsonl` and all work after a stop.
+The home retains `events.jsonl` and all work after a stop. A retry reuses a clone
+only if the keeper's record outside the checkout matches the task and source,
+the expected branch is checked out, and there are no staged, modified or untracked
+files. A `leftover-repo` refusal leaves the directory intact and releases the claim.
+For unexpected failures, look for `keeper-error`. Each affected workstream and
+step reports the exception class once until that step succeeds. The event omits
+the exception message and task contents.
 
 `factory keeper pause` suspends new work. Use `unpause` to refill slots or
 `stop NAME` to release one claim. `stop all` also pauses the keeper.

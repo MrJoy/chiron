@@ -133,6 +133,43 @@ class Keeper:
             self.event(kind, run, **detail)
         self.conditions.append(key)
 
+    def _record_error(self, run: dict, where: str, exc: Exception) -> None:
+        failures = self.data.setdefault("errors", [])
+        key = [run["workstream"], where]
+        if key not in failures:
+            self.event("keeper-error", run, where=where, error=type(exc).__name__)
+            failures.append(key)
+            # Operator commands can leave the state lock via an exception.
+            save(self.path, self.data)
+
+    @contextmanager
+    def _step(self, run: dict, where: str):
+        """A failed operation stays in one episode until that operation succeeds."""
+        try:
+            yield
+        except (Refused, SourceUnavailable, StartBlocked):
+            raise
+        except Exception as exc:
+            self._record_error(run, where, exc)
+            raise
+        else:
+            failures = self.data.get("errors", [])
+            key = [run["workstream"], where]
+            if key in failures:
+                failures.remove(key)
+
+    def _observe(self, run: dict) -> Observation:
+        with self._step(run, "observe"):
+            return self.driver.observe(run["workstream"])
+
+    def _deliver(self, run: dict, text: str) -> None:
+        with self._step(run, "deliver"):
+            self.driver.deliver(run["workstream"], text)
+
+    def _stop(self, run: dict) -> None:
+        with self._step(run, "stop"):
+            self.driver.stop(run["workstream"])
+
     def _live(self):
         return {n: r for n, r in self.runs.items() if r["state"] not in FINAL}
 
@@ -173,7 +210,7 @@ class Keeper:
     def say(self, name: str, text: str) -> None:
         with self._session():
             run = self._find(name)
-            self.driver.deliver(name, text)
+            self._deliver(run, text)
             self.event("say", run, sha256=hashlib.sha256(text.encode()).hexdigest())
 
     def accept(self, name: str, *, by: str, source: str) -> None:
@@ -184,21 +221,30 @@ class Keeper:
                 self._state(run, "working")
             self.event("accepted", run, by=by, source=source)
             save(self.path, self.data)
-            self.driver.deliver(
-                name, "The operator accepted your explanation. The author hold is released."
+            self._deliver(
+                run, "The operator accepted your explanation. The author hold is released."
             )
 
     def stop(self, name: str) -> None:
         with self._session():
             if name == "all":
                 self._pause(True)
+            failed = False
             for run in self._live().values() if name == "all" else [self._find(name)]:
-                self.driver.stop(run["workstream"])
+                try:
+                    self._stop(run)
+                except Exception as exc:
+                    self._error(run, exc)
+                    failed = True
+                    continue
                 run["release_pending"] = True
                 self._state(run, "stopped")
                 self.event("stop", run, branch=run["branch"])
                 save(self.path, self.data)
                 self._release_stop(run)
+            if failed:
+                save(self.path, self.data)
+                raise RuntimeError("could not stop every requested run")
 
     def _release_stop(self, run):
         try:
@@ -222,15 +268,15 @@ class Keeper:
             self.data["slots"] = self.slots
             slept = self.seconds - self.data.get("last", self.seconds) > self.gap
             self.data["last"] = self.seconds
-            # Verify all claims before any post-sleep restart or quiet decision.
-            if slept:
-                for run in self._live().values():
-                    self._reconcile(run, self._wake)
+            # Check every owner before any restart, even when no progress merits a beat.
+            for run in self._live().values():
+                self._reconcile(run, self._check_claim, slept)
             for run in self.runs.values():
                 if run.get("release_pending"):
                     self._release_stop(run)
             for run in self._live().values():
-                self._reconcile(run, self._visit, slept)
+                if not run.get("lost_to"):
+                    self._reconcile(run, self._visit, slept)
             try:
                 space = self.disk_free(self.home)
                 if space < self.floor:
@@ -283,7 +329,7 @@ class Keeper:
             )
 
     def _lost(self, r):
-        self.driver.stop(r["workstream"])
+        self._stop(r)
         self._state(r, "lost")
         self.event("claim-lost", r, holder=r["lost_to"])
 
@@ -296,11 +342,18 @@ class Keeper:
             r["beat_due"] = True
             self._error(r, exc)
 
-    def _wake(self, r):
-        self._beat(r, r["state"] in WAIT)
-        r["changed"] = self.seconds
-        if r["state"] == "quiet":
-            self._state(r, "working")
+    def _check_claim(self, r, slept):
+        try:
+            holder = self.source.holder(r["task"])
+        except SourceUnavailable as exc:
+            self._error(r, exc)
+        else:
+            if holder is not None and holder != self.worker:
+                raise Refused("held-by", {"holder": holder})
+        if slept:
+            r["changed"] = self.seconds
+            if r["state"] == "quiet":
+                self._state(r, "working")
 
     def _question(self, r, question):
         if question and question != r["question"]:
@@ -308,8 +361,7 @@ class Keeper:
         r["question"] = question
 
     def _visit(self, r, slept):
-        name = r["workstream"]
-        obs = self.driver.observe(name)
+        obs = self._observe(r)
         if obs.final:
             self._finish(r)
             return
@@ -336,25 +388,20 @@ class Keeper:
         waiting = r["state"] in WAIT
         if waiting or r.get("waiting"):
             r["note"] = r["state"]
-        if (
-            changed
-            or r.get("beat_due")
-            or waiting != r.get("waiting", False)
-            or (waiting and not slept)
-        ):
+        if changed or r.get("beat_due") or waiting or r.get("waiting"):
             self._beat(r, waiting)
         age = self.seconds - r["changed"]
         if r["state"] == "dead":
             self._restart(r, "dead")
         elif r["state"] == "working" and age >= self.quiet and not slept:
             text = "What are you waiting on? A reply in your own session is enough."
-            self.driver.deliver(name, text)
+            self._deliver(r, text)
             self._state(r, "quiet")
             self.event("question", r, **{"from": "keeper", "text": text})
             # The keeper's own inbox append cannot answer its question.
-            r["progress"] = self.driver.observe(name).progress
+            r["progress"] = self._observe(r).progress
         elif r["state"] == "quiet" and age >= self.answer:
-            self.driver.stop(name)
+            self._stop(r)
             self._state(r, "dead")
             self._restart(r, "no-answer")
 
@@ -371,17 +418,18 @@ class Keeper:
             self._state(r, "failed")
             self.event("failure", r, branch=r["branch"], note=r["note"], restarts=r["restarts"])
             return
-        try:
-            self.driver.resume(name)
-        except ValueError:
-            if not self.driver.observe(name).final:
-                raise
-            self._finish(r)
-            return
+        with self._step(r, "resume"):
+            try:
+                self.driver.resume(name)
+            except ValueError:
+                if not self._observe(r).final:
+                    raise
+                self._finish(r)
+                return
         r["restarts"] += 1
         self._state(r, "held" if hold_state(Path(r["run_root"])) == "held" else "working")
         self.event("restart", r, attempt=r["restarts"], why=why)
-        self.driver.deliver(name, reminder(self.home / defaults.HANDOVER / name, r["order"]))
+        self._deliver(r, reminder(self.home / defaults.HANDOVER / name, r["order"]))
 
     def _fill(self, ready: Sequence[Task]) -> None:
         foreign = self.driver.foreign()
@@ -409,6 +457,7 @@ class Keeper:
                 self._once("start-refused", row, reason=exc.reason, **exc.detail)
                 continue
             except Exception as exc:
+                self._record_error(row, "prepare", exc)
                 self._error(row, exc)
                 continue
             branch = defaults.BRANCH_PREFIX + task.workstream
@@ -421,6 +470,9 @@ class Keeper:
                 if park and row["state"] in {"held", "waiting"}:
                     self._state(park, "parked")
                     self.event("parked", park)
+            except Refused as exc:
+                self._once("start-refused", row, reason=exc.reason, **exc.detail)
+                self._release(row, exc.reason)
             except Exception as exc:
                 self._error(row, exc)
                 if task.workstream not in self.runs:
@@ -440,11 +492,13 @@ class Keeper:
             progress="",
             order=task.handover_order,
         )
-        file, repo = prepare(self.home, task, contents, branch)
+        with self._step(r, "prepare"):
+            file, repo = prepare(self.home, task, contents, branch)
         self.runs[name] = r
         save(self.path, self.data)
         try:
-            self.driver.start(name, task_file=file, repo=repo)
+            with self._step(r, "start"):
+                self.driver.start(name, task_file=file, repo=repo)
         except Exception:
             del self.runs[name]
             save(self.path, self.data)
@@ -453,7 +507,7 @@ class Keeper:
         self.event("start", r, branch=branch, run_root=r["run_root"])
         self._reconcile(r, self._beat, True)
         if r["state"] == "held":
-            obs = self.driver.observe(name)
+            obs = self._observe(r)
             r["progress"] = obs.progress
             if obs.question and obs.alive and not obs.usage_limit:
                 self._question(r, obs.question)

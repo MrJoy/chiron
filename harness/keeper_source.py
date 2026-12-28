@@ -50,10 +50,12 @@ class Task:
     specification_sha256: str
     handover_dir: Path
     handover_order: tuple[str, ...]
+    completion: str | None = None
 
 
 class WorkSource(Protocol):
     def ready(self) -> list[Task]: ...
+    def holder(self, task_id: str) -> str | None: ...
     def claim(self, task_id: str, worker: str, *, branch: str, lease_seconds: int) -> None: ...
     def beat(self, task_id: str, worker: str, *, note: str, waiting: bool = False) -> None: ...
     def release(self, task_id: str, worker: str, *, note: str, branch: str) -> None: ...
@@ -96,7 +98,7 @@ def _strings(values: object) -> tuple[str, ...]:
     return tuple(_text(v) for v in values)
 
 
-def _task(row: dict) -> Task:
+def _task(row: dict, completion: str | None) -> Task:
     spec = row["specification"]
     folder = row["handover"]
     approval = row.get("approval")
@@ -115,6 +117,7 @@ def _task(row: dict) -> Task:
         _text(spec["sha256"]),
         Path(_text(folder["dir"])),
         _strings(folder["order"]),
+        _text(row["completion"]) if "completion" in row else completion,
     )
 
 
@@ -134,9 +137,10 @@ class FileSource:
                 or not isinstance(doc.get("tasks"), list)
             ):
                 raise SourceUnavailable(cause="invalid-file")
+            completion = _text(doc["completion"]) if "completion" in doc else None
             rows = {}
             for row in doc["tasks"]:
-                task = _task(row)
+                task = _task(row, completion)
                 if task.id in rows:
                     raise SourceUnavailable(cause="invalid-file")
                 rows[task.id] = task, _strings(row.get("after", []))
@@ -179,6 +183,16 @@ class FileSource:
     @staticmethod
     def _leased(record, time):
         return record.get("waiting") or record.get("until", 0) > time
+
+    def holder(self, task_id: str) -> str | None:
+        """Read ownership without turning a liveness check into a lease refresh."""
+        with self._transaction(write=False) as (rows, records, time):
+            if task_id not in rows:
+                raise Refused("unknown-task")
+            record = records.get(task_id, {})
+            if record.get("evidence") or not self._leased(record, time):
+                return None
+            return record["worker"]
 
     def ready(self) -> list[Task]:
         with self._transaction(write=False) as (rows, records, time):

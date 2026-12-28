@@ -6,7 +6,7 @@ import re
 from collections.abc import Collection, Sequence
 from pathlib import Path
 
-from factory_runtime.host_git import run_host_git
+from factory_runtime.host_git import HostGitError, run_host_git
 from harness import keeper_settings as defaults
 from harness.keeper_source import Refused, Task, read, save
 
@@ -33,22 +33,25 @@ def checked(task: Task, names: Collection[str]) -> dict[str, bytes]:
         raise Refused("no-approval")
     contents = {}
     missing = []
-    for name in task.handover_order:
+    order = task.handover_order
+    spec = task.specification_file
+    for name in dict.fromkeys((*order, spec)):
         path = task.handover_dir / name
         if Path(name).name != name or path.is_symlink() or not path.is_file():
             missing.append(name)
         else:
             contents[name] = path.read_bytes()
-    spec = task.specification_file
     if (
         spec in contents
         and hashlib.sha256(contents[spec]).hexdigest() != task.specification_sha256.lower()
     ):
         raise Refused("specification-changed")
-    if spec not in contents and spec not in missing:
-        missing.append(spec)
+    if len(order) < 2 or len(set(order)) != len(order) or order[1] != spec:
+        raise Refused("handover-incomplete", {"missing": missing, "order": "invalid"})
     if missing:
         raise Refused("handover-incomplete", {"missing": missing})
+    if task.workstream == "all":
+        raise Refused("reserved-name")
     if (
         len(task.workstream) > defaults.MAX_WORKSTREAM_LENGTH
         or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", task.workstream)
@@ -72,6 +75,40 @@ def _carry_origin(source: Path, clone: Path) -> None:
         run_host_git(clone, ["config", "--local", "remote.origin.url", os.fsdecode(value)])
 
 
+def _clone_record(task: Task, repo: Path) -> dict:
+    # A replacement directory at the same path does not inherit the original clone's record.
+    identity = repo.stat()
+    return dict(
+        task=task.id, source=str(task.repo.resolve()), device=identity.st_dev, inode=identity.st_ino
+    )
+
+
+def _reuse(task: Task, repo: Path, record: Path, branch: str) -> None:
+    """Refuse unknown or changed work without refreshing its index or cleaning anything."""
+    try:
+        if (
+            repo.is_symlink()
+            or not (repo / ".git").is_dir()
+            or record.is_symlink()
+            or read(record) != _clone_record(task, repo)
+        ):
+            raise Refused("leftover-repo")
+        head = run_host_git(repo, ["symbolic-ref", "HEAD"]).strip()
+        if head != f"refs/heads/{branch}".encode() or run_host_git(
+            repo,
+            [
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+            ],
+        ):
+            raise Refused("leftover-repo")
+    except (HostGitError, OSError, ValueError) as exc:
+        raise Refused("leftover-repo") from exc
+
+
 def prepare(home: Path, task: Task, contents: dict[str, bytes], branch: str) -> tuple[Path, Path]:
     name = task.workstream
     folder = home / defaults.HANDOVER / name
@@ -80,7 +117,10 @@ def prepare(home: Path, task: Task, contents: dict[str, bytes], branch: str) -> 
     hold = hold_path(home / defaults.RUNS / name)
     for parent in (folder.parent, repo.parent, task_file.parent, hold.parent):
         parent.mkdir(mode=0o700, exist_ok=True)
-    if not repo.exists():
+    record = home / defaults.CLONES / (name + ".json")
+    if os.path.lexists(repo):
+        _reuse(task, repo, record, branch)
+    else:
         run_host_git(
             home,
             [
@@ -96,6 +136,8 @@ def prepare(home: Path, task: Task, contents: dict[str, bytes], branch: str) -> 
         )
         run_host_git(repo, ["checkout", "-b", branch])
         _carry_origin(task.repo, repo)
+        record.parent.mkdir(mode=0o700, exist_ok=True)
+        save(record, _clone_record(task, repo))
     folder.mkdir(mode=0o700, exist_ok=True)
     for filename, data in contents.items():
         dest = folder / filename
@@ -108,7 +150,7 @@ def prepare(home: Path, task: Task, contents: dict[str, bytes], branch: str) -> 
         "The launcher blocks Coder and Tester lanes until the operator records acceptance. "
         "Wait for acceptance or a correction in your inbox. If the keeper asks what you "
         "are waiting on, reply in your own session. "
-        f"{defaults.COMPLETION}\n\n"
+        f"{task.completion if task.completion is not None else defaults.COMPLETION}\n\n"
     )
     task_file.write_bytes(prompt.encode() + b"\n\n".join(contents.values()))
     save(hold, {"state": "held"})
