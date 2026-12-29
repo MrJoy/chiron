@@ -37,14 +37,16 @@ class ChangeSetTests(unittest.TestCase):
         current = current.record_review("api", C, generation=current.generation, ready=True)
         current = current.record_review("client", B, generation=current.generation, ready=True)
         self.assertFalse(current.ready)
-        self.assertTrue(current.record_review("docs", C, generation=current.generation, ready=True).ready)
+        current = current.record_review("docs", C, generation=current.generation, ready=True)
+        self.assertTrue(current.ready)
 
     def test_private_change_requires_only_new_pin_review(self) -> None:
         current = self.group.advance("api", C, ["other/schema.json"])
         self.assertFalse(current.ready)
         with self.assertRaises(ValueError):
             current.record_review("api", A, generation=current.generation, ready=True)
-        self.assertTrue(current.record_review("api", C, generation=current.generation, ready=True).ready)
+        current = current.record_review("api", C, generation=current.generation, ready=True)
+        self.assertTrue(current.ready)
 
     def test_unknown_member(self) -> None:
         with self.assertRaises(ValueError):
