@@ -1,0 +1,45 @@
+"""Compare a saved test observation with independently supplied current evidence."""
+
+import re
+from dataclasses import asdict, dataclass
+from typing import Literal
+
+
+@dataclass(frozen=True)
+class BaseReceipt:
+    base: str
+    head: str
+    tested_tree: str
+    command: str
+    count: int
+    exit_code: int
+
+
+def _complete(record: BaseReceipt) -> bool:
+    ids = (record.base, record.head, record.tested_tree)
+    return (
+        all(
+            isinstance(oid, str)
+            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid)
+            and oid.strip("0")
+            for oid in ids
+        )
+        and len(record.base) == len(record.head) == len(record.tested_tree)
+        and isinstance(record.command, str)
+        and bool(record.command.strip())
+        and type(record.count) is int
+        and record.count >= 0
+        and type(record.exit_code) is int
+    )
+
+
+def freshness(saved: object, current: BaseReceipt) -> Literal["fresh", "stale", "unknown"]:
+    """Compare a decoded JSON object to current facts. Freshness says nothing about success."""
+    if not isinstance(saved, dict) or not isinstance(current, BaseReceipt):
+        return "unknown"
+    if saved.keys() != asdict(current).keys():
+        return "unknown"
+    recorded = BaseReceipt(**saved)
+    if not _complete(recorded) or not _complete(current):
+        return "unknown"
+    return "fresh" if recorded == current else "stale"

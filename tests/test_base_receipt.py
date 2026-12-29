@@ -1,0 +1,49 @@
+import json
+import unittest
+from dataclasses import asdict, replace
+
+from harness.base_receipt import BaseReceipt, freshness
+
+
+class BaseReceiptTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.current = BaseReceipt("a" * 40, "b" * 40, "c" * 40, "make test", 12, 0)
+        self.saved = json.loads(json.dumps(asdict(self.current)))
+
+    def test_round_trip(self) -> None:
+        self.assertEqual(freshness(self.saved, self.current), "fresh")
+
+    def test_moved_base_with_same_head_and_tree(self) -> None:
+        self.assertEqual(freshness(self.saved, replace(self.current, base="d" * 40)), "stale")
+
+    def test_another_head(self) -> None:
+        self.assertEqual(freshness(self.saved, replace(self.current, head="d" * 40)), "stale")
+
+    def test_other_differences(self) -> None:
+        for key, value in dict(tested_tree="d" * 40, command="make lint", count=11,
+                               exit_code=1).items():
+            with self.subTest(key=key):
+                self.assertEqual(freshness({**self.saved, key: value}, self.current), "stale")
+
+    def test_each_missing_field(self) -> None:
+        for key in self.saved:
+            with self.subTest(key=key):
+                partial = self.saved.copy()
+                del partial[key]
+                self.assertEqual(freshness(partial, self.current), "unknown")
+
+    def test_invalid_evidence(self) -> None:
+        for change in ({"base": "main"}, {"head": "0" * 40}, {"tested_tree": None},
+                       {"command": " "}, {"count": -1}, {"count": 12.0},
+                       {"exit_code": False}, {"merge": True}):
+            with self.subTest(change=change):
+                self.assertEqual(freshness({**self.saved, **change}, self.current), "unknown")
+        self.assertEqual(freshness(None, self.current), "unknown")
+
+    def test_invalid_current_even_if_equal(self) -> None:
+        invalid = replace(self.current, base="")
+        self.assertEqual(freshness(asdict(invalid), invalid), "unknown")
+
+    def test_fresh_failure_is_only_an_observation(self) -> None:
+        failed = replace(self.current, count=0, exit_code=2)
+        self.assertEqual(freshness(asdict(failed), failed), "fresh")

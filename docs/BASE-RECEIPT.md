@@ -1,0 +1,29 @@
+# Test evidence for a specific base
+
+A head can stay fixed while its base advances. Capture both commit IDs and the
+actual Git tree under test when the run starts. Add the exact command, observed
+test count and process exit code when it finishes. Leave missing facts unknown.
+Never fill in a historical base from a branch tip read after the run.
+
+```python
+from dataclasses import asdict, replace
+from harness.base_receipt import BaseReceipt, freshness
+
+run = BaseReceipt("a" * 40, "b" * 40, "c" * 40, "make test", 12, 0)
+saved = asdict(run)  # JSON-compatible object
+assert freshness(saved, run) == "fresh"
+assert freshness(saved, replace(run, base="d" * 40)) == "stale"
+```
+
+For a real comparison, supply the current base, head, expected tested tree
+and command independently, and verify the count and exit code against the
+run output. Copying values from the saved object cannot verify them.
+
+All six fields must match exactly for **fresh**. A valid difference is
+**stale**. An incomplete or malformed saved object is **unknown**. Use full
+lowercase Git IDs of the same length (40 or 64 hex digits), a nonblank command,
+a nonnegative integer count and an integer exit code.
+
+A failed run or a run with zero tests can still be fresh. This helper only
+compares supplied data. It cannot authenticate a run, execute a command,
+write a file or authorize a write, release or merge.
