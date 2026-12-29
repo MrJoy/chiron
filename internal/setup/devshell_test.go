@@ -1,6 +1,9 @@
 package setup
 
 import (
+	"context"
+	"errors"
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -46,6 +49,19 @@ func TestDevshellNixBlocked(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDevshellNixVersionFailure(t *testing.T) {
+	env := NewEnv(Options{Home: t.TempDir(), DryRun: true, Components: []Component{ComponentNix, ComponentDevshell}})
+	env.searchDirs = []string{}
+	fakeTools(t, env, map[string]string{"nix": ""})
+	env.run = func(context.Context, *exec.Cmd) error {
+		return errors.New("nix --version failed")
+	}
+	status, detail, err := (devshellBootstrapStep{}).Check(t.Context(), env)
+	if err != nil || status != StatusBlocked {
+		t.Fatalf("expected blocked, got %v (%s), error %v", status, detail, err)
 	}
 }
 

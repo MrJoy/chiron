@@ -48,10 +48,13 @@ func direnvRC(home string) string {
 }
 
 func (devshellBootstrapStep) Check(ctx context.Context, env *Env) (Status, string, error) {
-	if flavor, _ := detectNix(ctx, env); flavor != NixDeterminate {
-		if env.DryRun && env.Opts.Has(ComponentNix) && flavor == NixAbsent {
+	// detectNix also reports NixAbsent when an installed binary fails --version.
+	if env.DryRun && env.Opts.Has(ComponentNix) {
+		if _, found := env.Have("nix"); !found {
 			return StatusMissing, "run once Determinate Nix is installed", nil
 		}
+	}
+	if flavor, _ := detectNix(ctx, env); flavor != NixDeterminate {
 		return StatusBlocked, "Determinate Nix is required by nix-bootstrap.sh", nil
 	}
 	_, haveDirenv := env.Have("direnv")
