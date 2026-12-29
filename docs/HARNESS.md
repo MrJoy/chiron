@@ -1499,6 +1499,14 @@ the run and `may_overlap`. It is refused while the lease still runs, for any oth
 on the machine that has the run. Synedrion takes it only from a listed approver. Until then,
 a machine that dies takes its started tasks out of play.
 
+Upgrading from the version before run names strands nothing. Its claims stay held under the
+one name `unnamed`. The keeper that has such a run on record carries it on, or stops it,
+looks until nothing of it is left and releases the task. It looks again even where the older
+version had recorded a stop. With Synedrion, stop the keepers, upgrade the service, then
+upgrade and start each keeper. The runs may stay open. An older keeper that is still up gets
+an error it takes for an outage. It hands nothing back, stops its run before the claim ends,
+and the upgraded keeper on that machine takes over from there.
+
 A claim lasts an hour from the last progress or declared wait. A run stops two minutes
 before its claim can end, so a task is rarely left waiting for a machine that is still up.
 Those two minutes hold a launch that has just begun, the watcher's next look and a

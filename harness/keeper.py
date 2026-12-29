@@ -121,12 +121,22 @@ class Keeper:
             self.runs = self.data["runs"]
             # Claims asked for with no known answer, or whose return has not been confirmed.
             self.pending = self.data.setdefault("pending", {})
+            self._upgrade()
             for run in self.runs.values():
                 run["since"] = stamp(datetime.fromisoformat(run["since"]))
             self.time = self.clock()
             self.seconds = self.time.timestamp()
             yield
             save(self.path, self.data)
+
+    def _upgrade(self):
+        """Take over what a version that did not name its runs yet left on this machine."""
+        for run in self.runs.values():
+            run.setdefault("run", defaults.UNNAMED)
+        for asked in self.pending.values():
+            if "run" not in asked:
+                # Nothing runs for it, so it goes back and is asked for again under a name.
+                asked.update(run=defaults.UNNAMED, note=asked["note"] or "keeper upgraded")
 
     def event(self, kind: str, run: dict | None = None, /, **detail: object) -> None:
         row = run or {}
@@ -267,10 +277,12 @@ class Keeper:
 
     def _release_stop(self, run):
         try:
+            if not run.get("stopped"):  # An older keeper did not note what it saw.
+                self._stop(run)
             self._release(run, "operator stopped")
         except Refused as exc:
             print("factory keeper: release", run["workstream"], exc.reason, file=sys.stderr)
-        except SourceUnavailable as exc:
+        except Exception as exc:
             self._error(run, exc)
             return
         run.pop("release_pending", None)
@@ -657,7 +669,9 @@ class Keeper:
     def _claim(self, task, branch):
         """Claim one task, first noting it down in case the answer never comes."""
         repeated = task.id in self.pending
-        run = self.pending[task.id]["run"] if repeated else f"{task.workstream}-{uuid4().hex}"
+        run = self.pending.get(task.id, {}).get("run", defaults.UNNAMED)
+        if run == defaults.UNNAMED:
+            run = f"{task.workstream}-{uuid4().hex}"
         self.pending[task.id] = dict(task=task.packed(), branch=branch, note=None, run=run)
         save(self.path, self.data)
         try:

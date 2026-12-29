@@ -219,6 +219,9 @@ class FileSource:
                     not isinstance(record, dict) for record in records.values()
                 ):
                     raise SourceUnavailable(cause="claims-unreadable")
+                for record in records.values():
+                    if isinstance(record.get("keep"), bool):  # From before runs had names.
+                        record["keep"] = defaults.UNNAMED if record["keep"] else None
                 yield rows, records, self.clock().timestamp()
                 if write:
                     save(self.records, records)

@@ -537,8 +537,10 @@ def test_a_keeper_that_never_comes_back_does_not_leave_its_seats_to_the_next_wor
 
 
 def test_a_stop_waits_for_the_watchers_look_and_not_for_ever(tmp_path, monkeypatch):
-    """Catches a person's stop failing because the run's own watcher was just looking."""
-    monkeypatch.setattr(keeper_settings, "SOCKET_TIMEOUT", 0.5)
+    """Catches a person's stop failing because the run's own watcher was just looking, or
+    was just ending a run that ignores the first signal."""
+    assert keeper_settings.STOP_WAIT > run_lifecycle.ASK_SECONDS + run_lifecycle.FORCE_SECONDS
+    monkeypatch.setattr(keeper_settings, "STOP_WAIT", 0.5)
     runs = tmp_path / "runs"
     root = run_record.create(runs, "alpha", make_repository(tmp_path / "repo"), b"x")
     asked = []

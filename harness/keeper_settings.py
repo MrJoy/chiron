@@ -22,6 +22,10 @@ GIB = 2**30
 FREE = 5 * GIB
 SOCKET_TIMEOUT = 8
 LOCK_RETRY = 0.05
+# Longer than a watcher takes to ask a stubborn run to end and then force it.
+STOP_WAIT = 45
+# The one run of a claim kept by a version that did not name runs yet. Synedrion agrees.
+UNNAMED = "unnamed"
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
 WAITS = {
     "waiting": "answer the run's question",

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -178,3 +179,37 @@ def test_break_glass_overlaps_and_says_so(left_alone, ledger):
     said = {"run": waits["run"], "by": "ada", "why": "break-glass", "may_overlap": True,
             "reason": "that laptop is lost"}
     assert {key: event["detail"][key] for key in said} == said
+
+
+def test_a_run_from_before_the_upgrade_moves_on_without_breaking_the_glass(left_alone, ledger,
+                                                                         tmp_path):
+    """Catches an upgrade that strands the claims it finds. The store and the keeper's state
+    are set back to what the older version wrote: a claim kept for a run without a name."""
+    world, mine, alive = left_alone
+    synedrion, settings, _ = ledger
+    state = world.home / "keeper.json"
+    kept = json.loads(state.read_text())
+    name = kept["runs"]["alpha"].pop("run")
+    del kept["runs"]["alpha"]["stopped"]
+    state.write_text(json.dumps(kept))
+    store = sqlite3.connect(tmp_path / "store")
+    with store:
+        changed = store.execute(
+            "UPDATE records SET data = replace(data, ?, 'true') WHERE category = 'task' "
+            "AND instr(data, ?)", (json.dumps(name), f'"keep": {json.dumps(name)}'))
+        assert changed.rowcount == 1
+    store.close()
+
+    second = world.sibling("keeper-home-b", "mac-2")
+    source, _ = keeper_synedrion.load(settings(second, "mac-2"))
+    rival = second.keeper(source=source)
+    rival.tick()
+    assert alive() and second.driver.start_attempts == []
+    home, _ = keeper_synedrion.load(mine)
+    Keeper(world.home, home, FactoryDriver(world.home), worker="mac-1",
+           allow_temporary_home=True).stop("alpha")
+    assert not alive()
+    rival.tick()
+    assert second.driver.started_names() == ["alpha"]
+    kinds = [event["kind"] for event in synedrion("events", "--task", "alpha")["events"]]
+    assert "break-glass" not in kinds

@@ -242,8 +242,8 @@ class FactoryDriver:
             return  # Nothing launches before the record is written.
         root, doc = run_record.load(self.runs, name)
         with ExitStack() as held:
-            # The run's own watcher holds this for a moment at every look.
-            until = time.monotonic() + defaults.SOCKET_TIMEOUT
+            # The run's own watcher holds this at every look, and while it stops the run itself.
+            until = time.monotonic() + defaults.STOP_WAIT
             while True:
                 try:
                     held.enter_context(run_storage_lock(root, lifecycle=True))

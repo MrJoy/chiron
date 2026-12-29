@@ -567,6 +567,21 @@ class World:
         FileSource(self.tasks_path, clock=later).break_glass(
             task_id, run=run, by="ada", why="taken back")
 
+    def before_runs_had_names(self) -> None:
+        """Leave the keeper's state and the claims as the version before run names wrote them."""
+        path = self.home / "keeper.json"
+        state = json.loads(path.read_text())
+        for row in [*state["runs"].values(), *state["pending"].values()]:
+            row.pop("run")
+            row.pop("stopped", None)
+        path.write_text(json.dumps(state))
+        path = self.tasks_path.with_name(self.tasks_path.name + ".claims")
+        claims = json.loads(path.read_text())
+        for record in claims.values():
+            record["keep"] = bool(record.get("keep"))
+            record.pop("break_glass", None)
+        path.write_text(json.dumps(claims))
+
     def hand_to(self, task_id: str, workstream: str, other: str) -> None:
         """The task is taken from this keeper and given to another worker at the source."""
         self.give_up(task_id, workstream)
