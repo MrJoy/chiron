@@ -1,0 +1,224 @@
+"""The keeper fed by a Synedrion service instead of a local tasks file.
+
+Real: the keeper, the source under test and HTTP over loopback. Double: a small server that
+answers with the ledger's documented shapes, and the scripted run driver. The two real
+programs are run against each other outside this suite, because they live in two repositories.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from harness import keeper_synedrion
+from harness.keeper import Refused, SourceUnavailable
+from tests.keeper_support import ORDER, SPECIFICATION, World, make_handover, sha256_file
+
+TOKEN = "fixture-token"  # noqa: S105
+
+
+class Service:
+    """Offers and claims, as the ledger's service documents them."""
+
+    def __init__(self) -> None:
+        self.offers: list[dict] = []
+        self.claims: dict[str, dict] = {}
+        self.calls: list[tuple[str, dict | None, str | None]] = []
+        self.override: tuple[int, dict] | None = None
+
+    def answer(self, path: str, body: dict | None) -> tuple[int, dict]:
+        if self.override:
+            return self.override
+        if path == "views/offers":
+            free = [o for o in self.offers if o["task"]["id"] not in self.claims]
+            return 200, {"ok": True, "offers": free, "goals": []}
+        task = body["task"]
+        claim = self.claims.get(task)
+        if path == "task/show":
+            return 200, {"ok": True, "task": {"id": task, "claim": claim}}
+        if path == "claim":
+            if claim and claim["worker"] != body["worker"]:
+                return 409, {"ok": False, "reason": "held-by", "holder": claim}
+            self.claims[task] = {"worker": body["worker"]}
+        elif not claim or claim["worker"] != body["worker"]:
+            return 409, {"ok": False, "reason": "not-holder"}
+        elif path in ("release", "done"):
+            del self.claims[task]
+            if path == "done":
+                self.offers = [o for o in self.offers if o["task"]["id"] != task]
+        return 200, {"ok": True}
+
+    def bodies(self, path: str) -> list[dict]:
+        return [body for name, body, _ in self.calls if name == path]
+
+
+@pytest.fixture
+def service():
+    state = Service()
+
+    class Handler(BaseHTTPRequestHandler):
+        def answer(self):
+            size = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(size)) if size else None
+            path = self.path.removeprefix("/v1/")
+            state.calls.append((path, body, self.headers.get("Authorization")))
+            status, reply = state.answer(path, body)
+            data = json.dumps(reply).encode()
+            self.send_response(status)
+            if status == 302:
+                self.send_header("Location", "/v1/elsewhere")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        do_GET = do_POST = answer  # noqa: N815
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    state.url = f"http://127.0.0.1:{server.server_port}"
+    yield state
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def world(tmp_path):
+    return World(tmp_path, worker="mac-1")
+
+
+def offer(world, service, name, repo="shop"):
+    folder = make_handover(world.handover_source(name), name)
+    service.offers.append(
+        {
+            "task": {"id": name, "repo": repo, "title": f"Build {name}", "paths": [f"src/{name}"]},
+            "goal": "g1",
+            "item": {"number": 1, "text": "Guests see the fee"},
+            "specification": {
+                "path": str(folder / SPECIFICATION),
+                "sha256": sha256_file(folder / SPECIFICATION),
+            },
+            "handover_folder": str(folder),
+            "allowed": {"merge": True, "deploy": False},
+            "off_limits": [{"repo": "shop", "path": "billing"}, "No tracking"],
+            "approval": {
+                "number": 1,
+                "by": "ada",
+                "words": "Yes",
+                "where": "talk",
+                "said_at": "2026-12-28T20:00:00Z",
+            },
+        }
+    )
+
+
+@pytest.fixture
+def source(world, service, tmp_path):
+    (tmp_path / "token").write_text(TOKEN + "\n")
+    settings = tmp_path / "synedrion.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "url": service.url,
+                "token_file": str(tmp_path / "token"),
+                "worker": "mac-1",
+                "engineer": "ada",
+                "model": "model-a",
+                "repos": {"shop": str(world.repo)},
+                "handover_order": list(ORDER),
+            }
+        )
+    )
+    made, worker = keeper_synedrion.load(settings)
+    assert worker == "mac-1"
+    return made
+
+
+def test_approved_offers_become_runs_and_slots_refill(world, service, source):
+    """Three offers and two slots: two start, and the third starts when one finishes."""
+    for name in ("one", "two", "three"):
+        offer(world, service, name)
+    keeper = world.keeper(source=source, slots=2)
+    world.start_working(keeper, "one", "two")
+    assert world.driver.started_names() == ["one", "two"]
+    text = world.driver.started[0].task_text
+    assert "Guests see the fee" in text
+    assert "src/one" in text
+    assert "shop: billing; No tracking" in text
+    claim = service.bodies("claim")[0]
+    assert claim["spec-sha256"] == service.offers[0]["specification"]["sha256"]
+    assert (claim["engineer"], claim["model"]) == ("ada", "model-a")
+    assert {token for _, _, token in service.calls} == {f"Bearer {TOKEN}"}
+
+    world.driver.finish("one")
+    keeper.tick()
+    assert world.driver.started_names() == ["one", "two", "three"]
+    assert [body["task"] for body in service.bodies("done")] == ["one"]
+
+
+@pytest.mark.parametrize(("condition", "on"), [("question", "ada"), ("usage_limit", "usage limit")])
+def test_a_waiting_run_names_what_it_waits_for(world, service, source, condition, on):
+    offer(world, service, "one")
+    keeper = world.keeper(source=source)
+    world.start_working(keeper, "one")
+    setattr(world.driver.runs["one"], condition, "Cents or decimals?")
+    keeper.tick()
+    beat = service.bodies("beat")[-1]
+    assert beat["waits-on"] == on
+    assert beat["why"]
+    setattr(world.driver.runs["one"], condition, None)
+    world.driver.progress("one")
+    keeper.tick()
+    assert "waits-on" not in service.bodies("beat")[-1]
+
+
+def test_work_for_a_repository_not_on_this_machine_is_left(world, service, source):
+    offer(world, service, "elsewhere", repo="other")
+    world.keeper(source=source).tick()
+    assert world.driver.started == []
+    assert service.claims == {}
+
+
+def test_a_task_another_worker_holds_is_refused_by_name(world, service, source):
+    offer(world, service, "one")
+    source.ready()
+    service.claims["one"] = {"worker": "mac-2"}
+    with pytest.raises(Refused) as refusal:
+        source.claim("one", "mac-1", branch="keeper/one", lease_seconds=60)
+    assert (refusal.value.reason, refusal.value.detail) == ("held-by", {"holder": "mac-2"})
+    assert source.holder("one") == "mac-2"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        (500, {}),
+        (401, {"error": "unauthenticated"}),
+        (302, {}),
+        (200, {"ok": True}),
+        (200, {"ok": True, "offers": [{}]}),
+    ],
+)
+def test_an_unusable_answer_is_an_outage_and_stops_no_run(world, service, source, reply):
+    """A redirect counts too: following it would carry the token to another address."""
+    offer(world, service, "one")
+    keeper = world.keeper(source=source)
+    world.start_working(keeper, "one")
+    service.override = reply
+    with pytest.raises(SourceUnavailable):
+        source.ready()
+    keeper.tick()
+    assert world.driver.stopped == []
+    assert not any(path == "elsewhere" for path, _, _ in service.calls)
+    assert world.events("source-unreachable")[-1]["detail"] == {"cause": "service-unreachable"}
+    assert TOKEN not in world.event_log_text()
+
+
+def test_a_token_never_goes_over_plain_http_to_another_machine(tmp_path):
+    with pytest.raises(ValueError, match="https"):
+        keeper_synedrion.service("http://ledger.example", tmp_path / "token")

@@ -16,6 +16,13 @@ SLEEP_GAP = 300
 GIB = 2**30
 FREE = 5 * GIB
 SOCKET_TIMEOUT = 8
+LOOPBACK = ("localhost", "127.0.0.1", "::1")
+WAITS = {
+    "held": "accept the run's explanation",
+    "waiting": "answer the run's question",
+    "parked": "answer the run's question",
+    "limit": "the provider's usage limit resets",
+}
 STARTUP_TAIL_BYTES = 64 * 1024
 MAX_WORKSTREAM_LENGTH = 64
 COMPLETION = (

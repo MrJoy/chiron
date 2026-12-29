@@ -15,7 +15,7 @@ from typing import Any, NoReturn
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from harness import keeper
+from harness import keeper, keeper_synedrion
 from harness import keeper_settings as defaults
 from harness.keeper_source import locked, read
 
@@ -42,7 +42,9 @@ def parser() -> Parser:
         if action == "list":
             cmd.add_argument("--json", action="store_true")
         if action == "run":
-            cmd.add_argument("--tasks", required=True, type=Path)
+            work = cmd.add_mutually_exclusive_group(required=True)
+            work.add_argument("--tasks", type=Path)
+            work.add_argument("--synedrion", type=Path)
             cmd.add_argument("--slots", type=int, default=defaults.SLOTS)
             cmd.add_argument("--once", action="store_true")
             cmd.add_argument("--every", type=float, default=defaults.EVERY)
@@ -58,7 +60,10 @@ def parser() -> Parser:
 def _run(k, args):
     with locked(k.home / defaults.RUN_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB):
         with k._session():
-            k.data["tasks"] = str(args.tasks.resolve())
+            for name in ("tasks", "synedrion"):
+                k.data.pop(name, None)
+                if getattr(args, name):
+                    k.data[name] = str(getattr(args, name).resolve())
         stopped = threading.Event()
         previous = signal.signal(signal.SIGTERM, lambda *_: stopped.set())
         detail = dict(slots=k.slots, temporary=keeper.temporary(k.home))
@@ -92,7 +97,7 @@ def _command(args):
             or min(args.quiet_minutes, args.answer_minutes, args.max_restarts, args.min_free_gb) < 0
         ):
             raise SystemExit(64)
-        tasks = args.tasks
+        tasks, synedrion = args.tasks, args.synedrion
         options: dict[str, Any] = dict(
             slots=args.slots,
             quiet_seconds=int(args.quiet_minutes * 60),
@@ -105,12 +110,18 @@ def _command(args):
     else:
         data = read(home / defaults.STATE, {})
         tasks = Path(data.get("tasks", home / defaults.DEFAULT_TASK_FILE))
+        synedrion = Path(data["synedrion"]) if "synedrion" in data else None
         options = dict(allow_temporary_home="tasks" in data or "last" in data)
+    source: keeper.WorkSource
+    if synedrion:
+        source, worker = keeper_synedrion.load(synedrion)
+    else:
+        source, worker = keeper.FileSource(tasks), f"{socket.gethostname()}:{home}"
     k = keeper.Keeper(
         home,
-        keeper.FileSource(tasks),
+        source,
         keeper.FactoryDriver(home),
-        worker=f"{socket.gethostname()}:{home}",
+        worker=worker,
         **options,
     )
     match args.action:

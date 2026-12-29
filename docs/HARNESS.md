@@ -1450,7 +1450,22 @@ An optional `completion` string describes where the build ends. A task's string
 takes precedence over the file's default. Without either, the handover decides.
 The keeper never merges, deploys or releases.
 
-Keep the file beside its writable claim records. Each pass reads the current
+Use `factory keeper run --synedrion SETTINGS` instead to take approved work from a
+Synedrion service. The settings file is JSON:
+
+```json
+{"url": "https://ledger.example", "token_file": "~/.config/ledger-token",
+ "worker": "mac-1", "engineer": "ada", "model": "builder-model",
+ "repos": {"shop": "/work/shop"},
+ "handover_order": ["1-conversation.md", "2-spec.md"]}
+```
+
+`worker` is the name the service knows this token by. `repos` maps ledger names to
+checkouts here, and work in any other repository is left for another machine.
+`handover_order` lists the files each handover folder holds, conversation first.
+A run that is waiting tells the ledger what it waits for, so it never looks idle.
+
+Keep the tasks file beside its writable claim records. Each pass reads the current
 owner without extending the lease. If another worker takes over, the keeper
 stops its local run and preserves the work. An expired lease alone or a source
 outage does not trigger a stop. Use a separate durable home per keeper and work source.

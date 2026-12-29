@@ -30,12 +30,15 @@ class Refused(Exception):
         self.detail = detail or {}
 
 
+CAUSES = {"missing-file", "claims-unreadable", "service-unreachable"}
+
+
 class SourceUnavailable(Exception):
     """Only known operational codes can reach the event stream."""
 
     def __init__(self, message: str = "", *, cause: str = "invalid-file") -> None:
         super().__init__(message or cause)
-        self.cause = cause if cause in {"missing-file", "claims-unreadable"} else "invalid-file"
+        self.cause = cause if cause in CAUSES else "invalid-file"
 
 
 @dataclass(frozen=True)
