@@ -49,7 +49,7 @@ def _failing(checks: list[inst.Check]) -> set[str]:
     return {c.name for c in checks if c.status == "fail"}
 
 
-@patch.dict(os.environ, FACTORY_TMUX="")
+@patch.dict(os.environ, FACTORY_TMUX="", FACTORY_KINDEX_LITE_BIN="")
 def test_doctor_requires_kindex(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
     inst.install(layout)
@@ -62,7 +62,7 @@ def test_doctor_requires_kindex(tmp_path: Path) -> None:
         hidden.rename(tools / tool)
 
 
-@patch.dict(os.environ, FACTORY_TMUX="")
+@patch.dict(os.environ, FACTORY_TMUX="", FACTORY_KINDEX_LITE_BIN="")
 def test_doctor_rejects_old_kindex(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
     inst.install(layout)
@@ -73,6 +73,48 @@ def test_doctor_rejects_old_kindex(tmp_path: Path) -> None:
 
 
 @patch.dict(os.environ, FACTORY_TMUX="")
+def test_doctor_accepts_kindex_override_outside_path(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    inst.install(layout)
+    path = _path_env(layout, tmp_path)
+    tools = tmp_path / "claude-bin"
+    lite = (tools / "kindex-lite").rename(tmp_path / "kindex-lite")
+    (tools / "kin").rename(tmp_path / "kin")
+    os.environ["FACTORY_KINDEX_LITE_BIN"] = str(lite)
+    text, ready = inst.report(inst.doctor(layout, path))
+    assert ready and str(lite) in text
+
+
+@patch.dict(os.environ, FACTORY_TMUX="")
+def test_doctor_rejects_old_kindex_override_despite_valid_path(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    inst.install(layout)
+    path = _path_env(layout, tmp_path)
+    lite = tmp_path / "kindex-lite"
+    lite.write_text("#!/bin/sh\n", encoding="utf-8")
+    lite.chmod(0o755)
+    kin = tmp_path / "kin"
+    kin.write_text("#!/bin/sh\necho 0.47.9\n", encoding="utf-8")
+    kin.chmod(0o755)
+    os.environ["FACTORY_KINDEX_LITE_BIN"] = str(lite)
+    text, ready = inst.report(inst.doctor(layout, path))
+    assert not ready and str(lite) in text and "pip install" in text
+
+
+@patch.dict(os.environ, FACTORY_TMUX="")
+def test_doctor_rejects_unusable_kindex_override(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    inst.install(layout)
+    path = _path_env(layout, tmp_path)
+    lite = tmp_path / "claude-bin" / "selected-lite"
+    os.environ["FACTORY_KINDEX_LITE_BIN"] = str(lite)
+    assert _failing(inst.doctor(layout, path)) == {"kindex"}
+    lite.touch()
+    text, ready = inst.report(inst.doctor(layout, path))
+    assert not ready and "FACTORY_KINDEX_LITE_BIN" in text
+
+
+@patch.dict(os.environ, FACTORY_TMUX="", FACTORY_KINDEX_LITE_BIN="")
 def test_doctor_requires_selected_tmux(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
     inst.install(layout)
@@ -87,7 +129,7 @@ def test_doctor_requires_selected_tmux(tmp_path: Path) -> None:
     assert _failing(inst.doctor(layout, path)) == {"tmux"}
 
 
-@patch.dict(os.environ, FACTORY_TMUX="")
+@patch.dict(os.environ, FACTORY_TMUX="", FACTORY_KINDEX_LITE_BIN="")
 def test_doctor_optional_tools_only_warn(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
     inst.install(layout)
@@ -99,7 +141,7 @@ def test_doctor_optional_tools_only_warn(tmp_path: Path) -> None:
     assert inst.report(checks)[1]
 
 
-@patch.dict(os.environ, FACTORY_TMUX="")
+@patch.dict(os.environ, FACTORY_TMUX="", FACTORY_KINDEX_LITE_BIN="")
 def test_install_then_doctor_is_ready(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
     inst.install(layout)
@@ -162,7 +204,7 @@ def test_doctor_names_each_missing_piece(tmp_path: Path) -> None:
     assert not ready and "make install" in text
 
 
-@patch.dict(os.environ, FACTORY_TMUX="")
+@patch.dict(os.environ, FACTORY_TMUX="", FACTORY_KINDEX_LITE_BIN="")
 def test_normal_install_is_ready_without_historical_signer(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
     inst.install(layout)

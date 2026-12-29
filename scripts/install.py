@@ -232,7 +232,12 @@ def _kindex_check(path_env: str) -> Check:
     """Coder and Tester lanes refuse to launch without kindex-lite >= 0.48.0 (lane_kindex.py)."""
 
     fix = "pip install 'kindex[mcp,kinbase]>=0.48.1' (reinstall if kindex-lite is missing)"
-    lite = shutil.which("kindex-lite", path=path_env)
+    override = os.environ.get("FACTORY_KINDEX_LITE_BIN")
+    lite = override or shutil.which("kindex-lite", path=path_env)
+    if override:
+        fix += " or correct or unset FACTORY_KINDEX_LITE_BIN"
+        if not Path(override).is_file() or not os.access(override, os.X_OK):
+            return Check("fail", "kindex", f"{override} not found or not executable", fix)
     if lite is None:
         return Check("fail", "kindex", "kindex-lite not found; Coder and Tester lanes refuse to "
                      "launch without it", fix)
