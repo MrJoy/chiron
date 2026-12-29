@@ -13,11 +13,16 @@ group = ChangeSet((
     Member("api#1", "a" * 40, interfaces=("schema.json",), ready=True),
 ))
 assert [m.name for m in group.members] == ["api#1", "client#2"]
-group = group.advance("api#1", "c" * 40, ["schema.json"])
+group = group.advance(
+    "api#1", "c" * 40, ["schema.json", "contract.json"],
+    interfaces={"api#1": ("contract.json",)},
+)
 assert not group.ready
-# After fresh assessments of both members against this snapshot
-group = group.record_review("api#1", "c" * 40, ready=True)
-group = group.record_review("client#2", "b" * 40, ready=True)
+# Capture this value before starting either assessment.
+generation = group.generation
+# Record each result with the generation it assessed.
+group = group.record_review("api#1", "c" * 40, generation=generation, ready=True)
+group = group.record_review("client#2", "b" * 40, generation=generation, ready=True)
 assert group.ready
 ```
 
@@ -32,8 +37,24 @@ exactly. A new pin clears that member's readiness. An interface change
 also marks every other review stale, even outside the dependency chain.
 An unrelated change cannot clear a peer's stale flag.
 
-Only record fresh results for the current snapshot. The helper rejects a
-mismatched member commit but cannot detect a replayed result for an
-unchanged peer. Discard outstanding results when the group changes.
+Give members in the same repository the same `repository` identifier.
+Omitting it places them in the shared `"default"` repository. A change
+matches any interface declared in the advancing member's repository,
+even when another member owns the declaration. Identical paths in a
+different repository do not trigger invalidation.
+
+When paths move, pass `interfaces` to `advance` as shown above. Supply the
+complete replacement tuple for each affected owner, including unchanged
+paths. An empty tuple removes that owner's declarations. Omitted owners
+keep their paths. Unknown owners and owners in another repository are
+rejected. Changing the declared path set also invalidates peer reviews.
+
+Each pin change creates a new generation. Capture it before assessment
+and return it with the member name, commit and result. Apply results to
+the latest snapshot. A mismatched generation or commit raises `ValueError`,
+even if only a peer moved. Recording a review preserves the generation so
+other results from the same assessment round can still arrive. Never
+substitute the latest generation for the one the reviewer saw.
+
 The caller owns storage and review evidence. This in-memory record grants
 no merge authority and performs no Git or provider operations.
