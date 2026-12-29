@@ -39,7 +39,7 @@ class Service:
             return 200, {"ok": True, "offers": free, "goals": []}
         if path == "views/stopped":
             return 200, {"ok": True, "waiting": self.stopped, "idle": []}
-        if path == "task/free":
+        if path == "task/break-glass":
             return 200, {"ok": True}
         task = body["task"]
         claim = self.claims.get(task)
@@ -50,15 +50,20 @@ class Service:
                 return 409, {"ok": False, "reason": "held-by", "holder": claim}
             if body["offer"] not in [o["offer"] for o in self.offers if o["task"]["id"] == task]:
                 return 409, {"ok": False, "reason": "offer-changed"}
-            self.claims[task] = {"worker": body["worker"]}
+            self.claims[task] = {"worker": body["worker"], "keep": body.get("keep")}
         elif not claim or claim["worker"] != body["worker"]:
             return 409, {"ok": False, "reason": "not-holder"}
+        elif path in ("release", "done") and body.get("stopped") != claim["keep"]:
+            reason = "stop-not-verified" if claim["keep"] else "nothing-kept"
+            return 409, {"ok": False, "reason": reason, "run": claim["keep"]}
         elif path in ("release", "done"):
             del self.claims[task]
             if path == "done":
                 self.offers = [o for o in self.offers if o["task"]["id"] != task]
         if path == "beat" and body.get("keep"):
-            claim["keep"] = True
+            if claim["keep"] not in (None, body["keep"]):
+                return 409, {"ok": False, "reason": "stop-not-verified", "run": claim["keep"]}
+            claim["keep"] = body["keep"]
         return 200, {"ok": True}
 
     def bodies(self, path: str) -> list[dict]:
@@ -200,12 +205,30 @@ def test_a_claim_is_kept_before_its_run_starts(world, service, source):
     world.driver.start = lambda *a, **k: [
         kept_at_start.append(service.claims["one"].get("keep")), start(*a, **k)][1]
     world.keeper(source=source).tick()
-    assert kept_at_start == [True]
+    [run] = kept_at_start
+    assert run.startswith("one-") and len(run) > 30, "a name nobody can guess or reuse"
+
+
+def test_the_ledger_hears_which_run_was_seen_to_stop(world, service, source):
+    """Catches a hand-back the ledger must refuse, and one that vouches for a run whose
+    processes the driver could not end."""
+    offer(world, service, "one")
+    keeper = world.keeper(source=source)
+    keeper.tick()
+    run = service.claims["one"]["keep"]
+    world.driver.faults.add(("stop", "one"))
+    with pytest.raises(RuntimeError):
+        keeper.stop("one")
+    assert service.bodies("release") == [] and service.claims["one"]["keep"] == run
+    world.driver.faults.clear()
+    keeper.stop("one")
+    [sent] = service.bodies("release")
+    assert sent["stopped"] == run and service.claims == {}
 
 
 def test_a_task_that_waits_for_another_machine_says_so(world, service, source):
     row = {"task": "one", "repo": "shop", "worker": "mac-2", "since": "2026-12-28T20:00:00Z",
-           "why": "not-confirmed-stopped", "on": "worker"}
+           "why": "not-confirmed-stopped", "on": "worker", "run": "one-1"}
     service.stopped = [row, {**row, "task": "far", "repo": "elsewhere"},
                        {**row, "task": "two", "why": "needs-answer"}]
     keeper = world.keeper(source=source)
@@ -213,9 +236,10 @@ def test_a_task_that_waits_for_another_machine_says_so(world, service, source):
     keeper.tick()
     [said] = world.events("not-confirmed-stopped")
     assert (said["task"], said["detail"]["holder"]) == ("one", "mac-2")
-    keeper.free("one", by="ada", why="that Mac is gone")
-    [sent] = service.bodies("task/free")
-    assert sent == {"task": "one", "by": "ada", "why": "that Mac is gone"}
+    keeper.break_glass("one", run="one-1", by="ada", why="that Mac is gone")
+    [sent] = service.bodies("task/break-glass")
+    assert sent == {"task": "one", "run": "one-1", "by": "ada", "why": "that Mac is gone",
+                    "may-overlap": "yes"}
 
 
 def test_an_offer_that_moved_before_the_claim_starts_nothing(world, service, source):

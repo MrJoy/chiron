@@ -241,25 +241,58 @@ def test_a_claim_declared_waiting_does_not_lapse(world):
     assert world.source().ready() == []
 
 
-def test_a_kept_claim_stays_kept_until_its_worker_releases_it(world):
+def test_a_kept_claim_ends_only_with_a_verified_stop_of_its_run(world):
     """Catches time alone freeing a task whose run may still be going, also after an ordinary
-    refresh, and a release that leaves the next claim kept."""
+    refresh, a general word or another run's ending the claim, a second run taking the first
+    one's place, and a release that leaves the next claim kept."""
     world.add_task("t1", "alpha")
     source = world.source()
     claim(source, "t1", A, lease_seconds=600)
-    source.beat("t1", A, note="starting", keep=True)
+    source.beat("t1", A, note="starting", keep="alpha-1")
     source.beat("t1", A, note="a commit landed")
     assert world.source().silent() == []
 
     world.clock.advance(30 * 24 * 3600)
     assert refusal_of(lambda: claim(world.source(), "t1", B)).detail["holder"] == A
     assert world.source().ready() == []
-    assert [(row["task"], row["holder"]) for row in world.source().silent()] == [("t1", A)]
+    [row] = world.source().silent()
+    assert (row["task"], row["holder"], row["run"]) == ("t1", A, "alpha-1")
 
-    source.release("t1", A, note="stopped", branch="keeper/alpha")
+    for word in (None, "alpha-0"):
+        with pytest.raises(Refused, match="stop-not-verified"):
+            source.release("t1", A, note="it stopped", branch="b", stopped=word)
+        with pytest.raises(Refused, match="stop-not-verified"):
+            source.done("t1", A, evidence="it is over", stopped=word)
+    for start in (lambda: source.beat("t1", A, note="", keep="alpha-2"),
+                  lambda: source.claim("t1", A, branch="b", lease_seconds=600, keep="alpha-2")):
+        assert refusal_of(start).reason == "stop-not-verified"
+    assert refusal_of(lambda: claim(world.source(), "t1", B)).detail["holder"] == A
+
+    source.release("t1", A, note="stopped", branch="keeper/alpha", stopped="alpha-1")
     claim(world.source(), "t1", B, lease_seconds=600)
+    late = refusal_of(lambda: source.release("t1", B, note="", branch="b", stopped="alpha-1"))
+    assert late.reason == "nothing-kept"
     world.clock.advance(601)
     claim(world.source(), "t1", C)
+
+
+def test_broken_glass_stays_on_the_record(world):
+    """Catches a later claim, release or finish wiping out who gave up a task whose run may
+    have been going."""
+    world.add_task("t1", "alpha")
+    source = world.source()
+    source.claim("t1", A, branch="b", lease_seconds=600, keep="alpha-1")
+    world.clock.advance(601)
+    source.break_glass("t1", run="alpha-1", by="ada", why="that laptop is lost")
+    assert refusal_of(lambda: source.beat("t1", A, note="back")).reason != "stop-not-verified"
+    claim(source, "t1", B)
+    source.release("t1", B, note="", branch="b")
+    claim(source, "t1", C)
+    source.done("t1", C, evidence="built")
+    [claims] = [p for p in world.tasks_path.parent.glob("*") if "alpha-1" in p.read_text()]
+    [entry] = json.loads(claims.read_text())["t1"]["break_glass"]
+    assert {**entry, "at": None} == {"run": "alpha-1", "worker": A, "by": "ada", "at": None,
+                                     "why": "that laptop is lost", "may_overlap": True}
 
 
 def test_a_claim_no_longer_declared_waiting_can_lapse_again(world):

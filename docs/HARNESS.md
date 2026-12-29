@@ -1475,25 +1475,29 @@ stops its local run and preserves the work.
 
 A started task goes to nobody else until its run is confirmed stopped. The end of a lease
 shows only that a machine went quiet. Its keeper and its watcher may both be dead while the
-seats work on, and nothing on another machine can tell. So the keeper marks the claim as kept
-before it opens the first seat, and from then on time alone never frees the task. Two things
-do: the keeper that started the run hands it back once it has seen every process of the run
-gone, or a person says that the run has stopped. A claim that never led to a start still
-lapses with its lease.
+seats work on, and nothing on another machine can tell. So the keeper gives every run a name
+of its own, and has the claim kept for that run before it opens the first seat. From then on
+the claim ends only with a stop of that very run that its own machine has verified. Neither
+time nor a general "it stopped" ends it. A claim that never led to a start still lapses with
+its lease.
 
-Until one of those happens, the other keepers start nothing for that task. They record
-`not-confirmed-stopped` once, and `factory keeper list` names the machine it waits for and
-since when. When that machine is back, its keeper carries the run on or hands the task back.
-When it is gone for good, make sure that nothing of the run is left, then say so:
+Until then the other keepers start nothing for that task. They record `not-confirmed-stopped`
+once, and `factory keeper list --json` names the machine and the run it waits for, and since
+when. When that machine is back, its keeper carries the run on or hands the task back.
+`factory keeper stop NAME` on that machine also works while no keeper is running there. It
+ends the seats, looks until nothing of the run is left, and only then releases the task.
+
+A machine can be gone for good. Then somebody can break the glass from another one:
 
 ```sh
-factory keeper free TASK --by ada --why "that laptop was wiped"
+factory keeper break-glass TASK --run RUN --may-overlap --by ada --why "that laptop was wiped"
 ```
 
-Synedrion takes that word only from a listed approver, and records it. Nobody can give it
-while the lease still runs, nor on the machine that has the run, where `stop NAME` checks
-for real. The cost of this rule is that a machine that dies takes its started tasks out of
-play until it is back or somebody speaks for it.
+This verifies nothing. If the old run is still going, two builds of the task overlap. It is
+an override and not a way to release, so it has its own `break-glass` event with who, why,
+the run and `may_overlap`. It is refused while the lease still runs, for any other run, and
+on the machine that has the run. Synedrion takes it only from a listed approver. Until then,
+a machine that dies takes its started tasks out of play.
 
 A claim lasts an hour from the last progress or declared wait. A run stops two minutes
 before its claim can end, so a task is rarely left waiting for a machine that is still up.

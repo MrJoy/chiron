@@ -21,6 +21,7 @@ SLEEP_GAP = 300
 GIB = 2**30
 FREE = 5 * GIB
 SOCKET_TIMEOUT = 8
+LOCK_RETRY = 0.05
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
 WAITS = {
     "waiting": "answer the run's question",

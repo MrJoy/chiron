@@ -86,21 +86,38 @@ class WorkSource(Protocol):
         branch: str,
         lease_seconds: int,
         revision: str | None = None,
+        keep: str | None = None,
     ) -> None: ...
     def beat(
-        self, task_id: str, worker: str, *, note: str, waiting: bool = False, keep: bool = False
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        note: str,
+        waiting: bool = False,
+        keep: str | None = None,
     ) -> None:
-        """Renew a claim. Once kept, it goes to nobody else until its worker releases it or a
-        person frees it, because an ended lease does not show that the worker's run stopped."""
+        """Renew a claim. Once kept for a run, it goes to nobody else until its worker has
+        verified that this run stopped. An ended lease does not show that."""
         ...
+
     def silent(self) -> list[dict[str, str]]:
-        """Tasks kept by a worker whose lease ended: the task, its holder and since when."""
+        """Tasks kept by a worker whose lease ended: task, holder, run and since when."""
         ...
-    def free(self, task_id: str, *, by: str, why: str) -> None:
-        """A person's word that a silent worker's run has stopped."""
+
+    def break_glass(self, task_id: str, *, run: str, by: str, why: str) -> None:
+        """Give up a silent worker's claim although its run may still be going."""
         ...
-    def release(self, task_id: str, worker: str, *, note: str, branch: str) -> None: ...
-    def done(self, task_id: str, worker: str, *, evidence: str) -> None: ...
+
+    def release(
+        self, task_id: str, worker: str, *, note: str, branch: str, stopped: str | None = None
+    ) -> None:
+        """Hand a task back. A kept claim needs the name of its run, verified as stopped."""
+        ...
+
+    def done(
+        self, task_id: str, worker: str, *, evidence: str, stopped: str | None = None
+    ) -> None: ...
 
 
 @contextmanager
@@ -236,13 +253,23 @@ class FileSource:
                 dict(
                     task=key,
                     holder=record["worker"],
+                    run=record["keep"],
                     since=stamp(datetime.fromtimestamp(record["until"], UTC)),
                 )
                 for key, record in records.items()
                 if key in rows and self._silent(record, time)
             ]
 
-    def free(self, task_id: str, *, by: str, why: str) -> None:
+    @staticmethod
+    def _verified(record, stopped):
+        """Accept the end of a claim only with a verified stop of the very run it is kept for."""
+        kept = record.get("keep")
+        if stopped and not kept:
+            raise Refused("nothing-kept")
+        if stopped != kept:
+            raise Refused("stop-not-verified", {"run": kept})
+
+    def break_glass(self, task_id: str, *, run: str, by: str, why: str) -> None:
         with self._transaction() as (rows, records, time):
             if task_id not in rows:
                 raise Refused("unknown-task")
@@ -251,7 +278,11 @@ class FileSource:
                 raise Refused("nothing-kept")
             if not self._silent(record, time):
                 raise Refused("held-by", {"holder": record["worker"]})
-            records[task_id] = dict(note=why, by=by, branch=record["branch"])
+            self._verified(record, run)
+            entry = dict(run=run, worker=record["worker"], by=by, why=why, may_overlap=True)
+            entry["at"] = stamp(datetime.fromtimestamp(time, UTC))
+            glass = [*record.get("break_glass", []), entry]
+            records[task_id] = dict(note=why, branch=record["branch"], break_glass=glass)
 
     def holder(self, task_id: str) -> str | None:
         """Read ownership without turning a liveness check into a lease refresh."""
@@ -283,6 +314,7 @@ class FileSource:
         branch: str,
         lease_seconds: int,
         revision: str | None = None,
+        keep: str | None = None,
     ) -> None:
         with self._transaction() as (rows, records, time):
             self._check(rows, records, task_id)
@@ -290,6 +322,7 @@ class FileSource:
                 raise Refused("offer-changed")
             record = records.get(task_id, {})
             if record.get("keep") and record["worker"] == worker:
+                self._verified(record, keep or record["keep"])
                 record.update(waiting=False, lease=lease_seconds, until=time + lease_seconds)
                 return
             if self._leased(record, time):
@@ -300,6 +333,8 @@ class FileSource:
                 note="",
                 lease=lease_seconds,
                 until=time + lease_seconds,
+                keep=keep,
+                break_glass=record.get("break_glass", []),
             )
 
     @contextmanager
@@ -314,17 +349,30 @@ class FileSource:
             yield record, time
 
     def beat(
-        self, task_id: str, worker: str, *, note: str, waiting: bool = False, keep: bool = False
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        note: str,
+        waiting: bool = False,
+        keep: str | None = None,
     ) -> None:
         with self._owned(task_id, worker) as (record, time):
+            if keep and record.get("keep"):
+                self._verified(record, keep)
             record.update(note=note, waiting=waiting, until=time + record["lease"])
-            record["keep"] = keep or record.get("keep", False)
+            record["keep"] = keep or record.get("keep")
 
-    def release(self, task_id: str, worker: str, *, note: str, branch: str) -> None:
+    def release(
+        self, task_id: str, worker: str, *, note: str, branch: str, stopped: str | None = None
+    ) -> None:
         with self._owned(task_id, worker) as (record, _):
+            self._verified(record, stopped)
+            glass = record.get("break_glass", [])
             record.clear()
-            record.update(note=note, branch=branch)
+            record.update(note=note, branch=branch, stopped=stopped, break_glass=glass)
 
-    def done(self, task_id: str, worker: str, *, evidence: str) -> None:
+    def done(self, task_id: str, worker: str, *, evidence: str, stopped: str | None = None) -> None:
         with self._owned(task_id, worker) as (record, _):
+            self._verified(record, stopped)
             record.update(evidence=evidence)

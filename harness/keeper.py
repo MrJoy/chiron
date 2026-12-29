@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from traceback import extract_tb
 from typing import Protocol
+from uuid import uuid4
 
 from harness import keeper_settings as defaults
 from harness.keeper_driver import FactoryDriver, Observation, StartBlocked
@@ -127,7 +128,7 @@ class Keeper:
             yield
             save(self.path, self.data)
 
-    def event(self, kind: str, run: dict | None = None, **detail: object) -> None:
+    def event(self, kind: str, run: dict | None = None, /, **detail: object) -> None:
         row = run or {}
         entry = dict(
             schema="factory-keeper-event/1",
@@ -140,7 +141,7 @@ class Keeper:
         with (self.home / defaults.EVENTS).open("a") as stream:
             stream.write(json.dumps(entry) + "\n")
 
-    def _once(self, kind, run=None, **detail):
+    def _once(self, kind, run=None, /, **detail):
         about_one = kind in {"start-refused", "not-confirmed-stopped"}
         task = (run or {}).get("task") if about_one else None
         key = [kind, task, detail.get("reason")]
@@ -184,6 +185,8 @@ class Keeper:
     def _stop(self, run: dict) -> None:
         with self._step(run, "stop"):
             self.driver.stop(run["workstream"])
+        # The driver returns only once it saw every process of the run gone.
+        run["stopped"] = True
 
     def _live(self):
         return {n: r for n, r in self.runs.items() if r["state"] not in FINAL}
@@ -272,15 +275,32 @@ class Keeper:
             return
         run.pop("release_pending", None)
 
-    def free(self, task: str, *, by: str, why: str) -> None:
+    def break_glass(self, task: str, *, run: str, by: str, why: str) -> None:
+        """Take a task from a machine that is gone. Its run may still be going there."""
         with self._session():
             if task in self.pending or any(r["task"] == task for r in self._live().values()):
                 raise Refused("running-here")
-            self.source.free(task, by=by, why=why)
-            self.event("freed", dict(task=task), by=by, why=why)
+            self.source.break_glass(task, run=run, by=by, why=why)
+            self.event("break-glass", dict(task=task), run=run, by=by, why=why, may_overlap=True)
 
     def _release(self, r, note):
-        self.source.release(r["task"], self.worker, note=note, branch=r["branch"])
+        self._hand_back(r["task"], r["branch"], note, self._verified(r))
+
+    def _hand_back(self, task, branch, note, run):
+        def release(stopped):
+            self.source.release(task, self.worker, note=note, branch=branch, stopped=stopped)
+
+        try:
+            release(run)
+        except Refused as exc:
+            if exc.reason != "nothing-kept":
+                raise
+            release(None)  # The word that this claim is kept never arrived.
+
+    @staticmethod
+    def _verified(r):
+        """This run's name once it was seen to stop, which is what ends a kept claim."""
+        return r["run"] if r.get("stopped") else None
 
     def _state(self, r, state):
         if r["state"] != state:
@@ -328,6 +348,7 @@ class Keeper:
                 "not-confirmed-stopped",
                 dict(task=row["task"]),
                 holder=row["holder"],
+                run=row["run"],
                 since=row["since"],
             )
 
@@ -403,7 +424,7 @@ class Keeper:
     def _renew(self, r, waiting=False):
         time = self.clock().timestamp()
         # Kept, because from here on the run can outlive its keeper, its watcher and its lease.
-        self.source.beat(r["task"], self.worker, note=r["note"], waiting=waiting, keep=True)
+        self.source.beat(r["task"], self.worker, note=r["note"], waiting=waiting, keep=r["run"])
         self._held_from(r, time)
 
     def _due(self, r):
@@ -427,6 +448,7 @@ class Keeper:
                     branch=r["branch"],
                     lease_seconds=self.lease,
                     revision=r.get("revision"),
+                    keep=r["run"],
                 )
                 self._held_from(r, time)
             elif holder != self.worker:
@@ -526,8 +548,10 @@ class Keeper:
             return
         self._own(r)
         r["evidence"] = f"Run {r['workstream']}: {obs.completed}"
+        # Finishing also gives up the paths, so nothing of the run may still touch them.
+        self._stop(r)
         save(self.path, self.data)
-        self.source.done(r["task"], self.worker, evidence=r["evidence"])
+        self.source.done(r["task"], self.worker, evidence=r["evidence"], stopped=self._verified(r))
         self._finished(r)
 
     def _finished(self, r):
@@ -544,7 +568,7 @@ class Keeper:
 
     def _launch(self, r, step, why, begin):
         """Start a run under the claim just renewed, and stop it if that outlasted the claim."""
-        r["launching"] = why
+        r.update(launching=why, stopped=False)
         save(self.path, self.data)
         with self._step(r, step):
             begin()
@@ -633,7 +657,8 @@ class Keeper:
     def _claim(self, task, branch):
         """Claim one task, first noting it down in case the answer never comes."""
         repeated = task.id in self.pending
-        self.pending[task.id] = dict(task=task.packed(), branch=branch, note=None)
+        run = self.pending[task.id]["run"] if repeated else f"{task.workstream}-{uuid4().hex}"
+        self.pending[task.id] = dict(task=task.packed(), branch=branch, note=None, run=run)
         save(self.path, self.data)
         try:
             self.source.claim(
@@ -660,8 +685,9 @@ class Keeper:
         save(self.path, self.data)
         try:
             if self.source.holder(key) == self.worker:
-                branch = self.pending[key]["branch"]
-                self.source.release(key, self.worker, note=note, branch=branch)
+                # A task noted here has no run, or one that was seen to stop.
+                asked = self.pending[key]
+                self._hand_back(key, asked["branch"], note, asked["run"])
         except Refused:
             pass
         del self.pending[key]
@@ -670,6 +696,7 @@ class Keeper:
     def _start(self, task, r, branch, contents):
         name = task.workstream
         r.update(
+            run=self.pending[task.id]["run"],
             branch=branch,
             run_root=str(self.home / defaults.RUNS / name),
             restarts=0,

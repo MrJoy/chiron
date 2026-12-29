@@ -6,6 +6,8 @@ import re
 import shutil
 import stat
 import subprocess
+import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -239,7 +241,17 @@ class FactoryDriver:
         if not (run_record.run_root(self.runs, name) / defaults.RECORD).exists():
             return  # Nothing launches before the record is written.
         root, doc = run_record.load(self.runs, name)
-        with run_storage_lock(root, lifecycle=True):
+        with ExitStack() as held:
+            # The run's own watcher holds this for a moment at every look.
+            until = time.monotonic() + defaults.SOCKET_TIMEOUT
+            while True:
+                try:
+                    held.enter_context(run_storage_lock(root, lifecycle=True))
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > until:
+                        raise
+                    time.sleep(defaults.LOCK_RETRY)
             run_lifecycle.stop_unfinished(root, doc)
 
     def foreign(self) -> int:

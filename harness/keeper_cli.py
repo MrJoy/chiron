@@ -29,13 +29,15 @@ def parser() -> Parser:
     root = Parser(prog="factory keeper")
     commands = root.add_subparsers(dest="action", required=True)
     default = os.getenv("FACTORY_KEEPER_HOME") or defaults.DEFAULT_HOME
-    for action in ("run", "list", "pause", "unpause", "stop", "say", "accept", "free"):
+    for action in ("run", "list", "pause", "unpause", "stop", "say", "accept", "break-glass"):
         cmd = commands.add_parser(action)
         cmd.add_argument("--home", type=Path, default=default)
         if action in {"stop", "say", "accept"}:
             cmd.add_argument("workstream")
-        if action == "free":
+        if action == "break-glass":
             cmd.add_argument("task")
+            cmd.add_argument("--run", required=True)
+            cmd.add_argument("--may-overlap", action="store_true", required=True)
             cmd.add_argument("--by", required=True)
             cmd.add_argument("--why", required=True)
         if action == "say":
@@ -143,8 +145,8 @@ def _command(args):
             k.stop(args.workstream)
         case "say":
             k.say(args.workstream, args.text)
-        case "free":
-            k.free(args.task, by=args.by, why=args.why)
+        case "break-glass":
+            k.break_glass(args.task, run=args.run, by=args.by, why=args.why)
         case "accept":
             k.accept(args.workstream, by=args.by, source=args.source)
 

@@ -19,6 +19,7 @@ import pytest
 
 from factory_runtime.storage import run_storage_lock
 from harness import keeper_prepare, keeper_settings, lane_watchdog, run_lifecycle, run_record
+from harness.keeper import FactoryDriver, FileSource, Keeper, Refused
 from tests.keeper_support import Clock, ScriptedDriver, World, make_repository
 
 BASE = Path(__file__).resolve().parents[1]
@@ -286,7 +287,7 @@ def test_a_silent_run_is_stopped_in_time_and_its_task_waits_for_its_own_keeper(
 FIRST_KEEPER = """
 import pathlib, subprocess, sys, time
 from datetime import datetime, timedelta, UTC
-from harness import run_record
+from harness import keeper_synedrion, run_record
 from harness.keeper import FileSource, Keeper
 from tests.keeper_support import ScriptedDriver
 
@@ -308,7 +309,11 @@ class Driver(ScriptedDriver):
         subprocess.run = run
         run_record.start(home / "runs", name)
 
-Keeper(home, FileSource(tasks, clock=clock), Driver(home), worker="host-a:keeper", clock=clock,
+if tasks.name == "synedrion.json":
+    source, worker = keeper_synedrion.load(tasks)
+else:
+    source, worker = FileSource(tasks, clock=clock), "host-a:keeper"
+Keeper(home, source, Driver(home), worker=worker, clock=clock,
        disk_free=lambda _: 2**40, allow_temporary_home=True, lease_seconds=lease).tick()
 marker.touch()
 """
@@ -415,7 +420,8 @@ def test_a_keeper_that_never_comes_back_does_not_leave_its_seats_to_the_next_wor
     finishes the start and goes. It never comes back. Its seats ignore the first signal, and
     are gone before the claim ends. In the last case its watcher is killed too, so nothing is
     left to stop them. In no case does a second keeper get the task when the claim ends: it
-    says whose word the task waits for, and starts it once a person has given that.
+    says whom the task waits for, and starts it only once the first machine has verified
+    that this very run is gone. No other word gives the task away.
 
     Real: both keepers, the tasks file, the first keeper's process, startup, tmux, the seats'
     processes and the watcher. The first keeper's clock is set back so that its run's time to
@@ -508,11 +514,17 @@ def test_a_keeper_that_never_comes_back_does_not_leave_its_seats_to_the_next_wor
         assert ask(lapses - 5) == [] == ask(lapses + 1) == ask(lapses + 10**6)
         [waits] = second.events("not-confirmed-stopped")
         assert (waits["task"], waits["detail"]["holder"]) == ("t1", "host-a:keeper")
-        if ends == "alone":
-            _, doc = run_record.load(root.parent, root.name)
-            run_lifecycle.stop_unfinished(root, doc)
+        ledger = FileSource(world.tasks_path, clock=second.clock)
+        for word in (None, "alpha-0"):
+            with pytest.raises(Refused, match="stop-not-verified"):
+                ledger.release("t1", "host-a:keeper", note="it stopped", branch="b", stopped=word)
+        assert bool(seats()) == (ends == "alone") and ask(lapses + 10**6) == []
+        first.kill()  # A hung keeper still holds its own records.
+        first.wait()
+        home = Keeper(world.home, ledger, FactoryDriver(world.home), worker="host-a:keeper",
+                      clock=second.clock, allow_temporary_home=True)
+        home.stop("alpha")
         assert not seats()
-        rival.free("t1", by="ada", why="I looked, and nothing of it is running")
         assert ask(lapses + 10**6) == ["alpha"]
     finally:
         if first.poll() is None:
@@ -522,6 +534,27 @@ def test_a_keeper_that_never_comes_back_does_not_leave_its_seats_to_the_next_wor
             _, doc = run_record.load(root.parent, root.name)
             run_lifecycle._tmux(doc, "kill-session", "-t", f"={root.name}")
             keeper_prepare.set_stop_at(root, 0)  # the first keeper's guard leaves too
+
+
+def test_a_stop_waits_for_the_watchers_look_and_not_for_ever(tmp_path, monkeypatch):
+    """Catches a person's stop failing because the run's own watcher was just looking."""
+    monkeypatch.setattr(keeper_settings, "SOCKET_TIMEOUT", 0.5)
+    runs = tmp_path / "runs"
+    root = run_record.create(runs, "alpha", make_repository(tmp_path / "repo"), b"x")
+    asked = []
+    monkeypatch.setattr(run_lifecycle, "stop_unfinished", lambda root, _doc: asked.append(root))
+    driver = FactoryDriver(tmp_path)
+    look = run_storage_lock(root, lifecycle=True)
+    look.__enter__()
+    try:
+        with pytest.raises(BlockingIOError):
+            driver.stop("alpha")
+        assert asked == []
+        threading.Timer(0.2, lambda: look.__exit__(None, None, None)).start()
+        driver.stop("alpha")
+    finally:
+        look.__exit__(None, None, None)
+    assert asked == [root]
 
 
 def test_the_guard_of_an_earlier_start_leaves_a_newer_one_alone(tmp_path, monkeypatch):

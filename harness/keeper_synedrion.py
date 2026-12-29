@@ -153,6 +153,7 @@ class SynedrionSource:
         branch: str,
         lease_seconds: int,
         revision: str | None = None,
+        keep: str | None = None,
     ) -> None:
         if not revision:
             raise Refused("offer-changed")
@@ -164,42 +165,54 @@ class SynedrionSource:
             "branch": branch,
             "lease": str(lease_seconds),
             "offer": revision,
+            "keep": keep,
         }
-        self._ask("claim", **fields)
+        self._send("claim", fields)
 
     def beat(
-        self, task_id: str, worker: str, *, note: str, waiting: bool = False, keep: bool = False
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        note: str,
+        waiting: bool = False,
+        keep: str | None = None,
     ) -> None:
-        fields = {"task": task_id, "worker": worker, "note": note}
-        if keep:
-            fields["keep"] = "yes"
+        fields = {"task": task_id, "worker": worker, "note": note, "keep": keep}
         if waiting:
             # A run that cannot go on must name what it waits for, or it counts as idle.
             fields["waits-on"] = "usage limit" if note == "limit" else self.engineer
             fields["why"] = defaults.WAITS.get(note, note)
-        self._ask("beat", **{key: value for key, value in fields.items() if value})
+        self._send("beat", fields)
+
+    def _send(self, path: str, fields: Mapping[str, str | None]) -> None:
+        self._ask(path, **{key: value for key, value in fields.items() if value})
 
     def silent(self) -> list[dict[str, str]]:
         answer = self._ask("views/stopped")
         try:
             return [
-                dict(task=row["task"], holder=row["worker"], since=row["since"])
+                dict(task=row["task"], holder=row["worker"], run=row["run"], since=row["since"])
                 for row in answer["waiting"]
                 if row["why"] == "not-confirmed-stopped" and row["repo"] in self.repos
             ]
         except (KeyError, TypeError) as error:
             raise SourceUnavailable(cause="service-unreachable") from error
 
-    def free(self, task_id: str, *, by: str, why: str) -> None:
-        self._ask("task/free", task=task_id, by=by, why=why)
+    def break_glass(self, task_id: str, *, run: str, by: str, why: str) -> None:
+        fields = {"task": task_id, "run": run, "by": by, "why": why, "may-overlap": "yes"}
+        self._ask("task/break-glass", **fields)
 
-    def release(self, task_id: str, worker: str, *, note: str, branch: str) -> None:
+    def release(
+        self, task_id: str, worker: str, *, note: str, branch: str, stopped: str | None = None
+    ) -> None:
         # The claim already names the branch, and the ledger hands it to the next worker.
-        fields = {"task": task_id, "worker": worker, "note": note}
-        self._ask("release", **{key: value for key, value in fields.items() if value})
+        fields = {"task": task_id, "worker": worker, "note": note, "stopped": stopped}
+        self._send("release", fields)
 
-    def done(self, task_id: str, worker: str, *, evidence: str) -> None:
-        self._ask("done", task=task_id, worker=worker, evidence=evidence)
+    def done(self, task_id: str, worker: str, *, evidence: str, stopped: str | None = None) -> None:
+        fields = {"task": task_id, "worker": worker, "evidence": evidence, "stopped": stopped}
+        self._send("done", fields)
 
 
 def load(path: Path) -> tuple[SynedrionSource, str]:

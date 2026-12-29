@@ -51,7 +51,7 @@ EVENT_KINDS = frozenset({
     "keeper-started", "keeper-stopped", "start", "start-refused", "accepted", "question",
     "restart", "parked", "unparked", "limit", "finished", "failure", "claim-lost", "stop",
     "paused", "unpaused", "say", "sign-in-needed", "disk-low", "source-unreachable",
-    "keeper-error", "not-confirmed-stopped", "freed",
+    "keeper-error", "not-confirmed-stopped", "break-glass",
 })
 LIVE_STATES = frozenset({"held", "working", "quiet", "waiting", "parked", "limit", "dead"})
 TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
@@ -128,6 +128,7 @@ class ScriptedDriver:
         self.resumed: list[str] = []
         self.delivered: list[tuple[str, str]] = []
         self.stopped: list[str] = []
+        self.confirmed: list[str] = []
         self.foreign_count = 0
         self.sign_in_needed = False
         self.validator_unsupported = False
@@ -190,6 +191,9 @@ class ScriptedDriver:
         self._fault("stop", name)
         if name not in self.runs:
             return  # like the real driver: a run that never launched has nothing to stop
+        if self.runs[name].completed:
+            self.confirmed.append(name)  # a finished run is only checked for leftovers
+            return
         self.stopped.append(name)
         self.runs[name].alive = False
 
@@ -239,13 +243,13 @@ class SwitchableSource:
         return self.inner.ready()
 
     def claim(self, task_id: str, worker: str, *, branch: str, lease_seconds: int,
-              revision: str | None = None) -> None:
+              revision: str | None = None, keep: str | None = None) -> None:
         self._gate()
         self.inner.claim(task_id, worker, branch=branch, lease_seconds=lease_seconds,
-                         revision=revision)
+                         revision=revision, keep=keep)
 
     def beat(self, task_id: str, worker: str, *, note: str, waiting: bool = False,
-             keep: bool = False) -> None:
+             keep: str | None = None) -> None:
         self._gate()
         self.inner.beat(task_id, worker, note=note, waiting=waiting, keep=keep)
 
@@ -253,17 +257,19 @@ class SwitchableSource:
         self._gate()
         return self.inner.silent()
 
-    def free(self, task_id: str, *, by: str, why: str) -> None:
+    def break_glass(self, task_id: str, *, run: str, by: str, why: str) -> None:
         self._gate()
-        self.inner.free(task_id, by=by, why=why)
+        self.inner.break_glass(task_id, run=run, by=by, why=why)
 
-    def release(self, task_id: str, worker: str, *, note: str, branch: str) -> None:
+    def release(self, task_id: str, worker: str, *, note: str, branch: str,
+                stopped: str | None = None) -> None:
         self._gate()
-        self.inner.release(task_id, worker, note=note, branch=branch)
+        self.inner.release(task_id, worker, note=note, branch=branch, stopped=stopped)
 
-    def done(self, task_id: str, worker: str, *, evidence: str) -> None:
+    def done(self, task_id: str, worker: str, *, evidence: str,
+             stopped: str | None = None) -> None:
         self._gate()
-        self.inner.done(task_id, worker, evidence=evidence)
+        self.inner.done(task_id, worker, evidence=evidence, stopped=stopped)
 
     def holder(self, task_id: str) -> str | None:
         self._gate()
@@ -278,9 +284,9 @@ class SlowAfterClaim(SwitchableSource):
         self.meanwhile: Callable[[], None] | None = meanwhile
 
     def claim(self, task_id: str, worker: str, *, branch: str, lease_seconds: int,
-              revision: str | None = None) -> None:
+              revision: str | None = None, keep: str | None = None) -> None:
         super().claim(task_id, worker, branch=branch, lease_seconds=lease_seconds,
-                      revision=revision)
+                      revision=revision, keep=keep)
         meanwhile, self.meanwhile = self.meanwhile, None
         if meanwhile:
             meanwhile()
@@ -315,19 +321,21 @@ class DroppedReplies(SwitchableSource):
             raise SourceUnavailable("the connection was lost")
 
     def claim(self, task_id: str, worker: str, *, branch: str, lease_seconds: int,
-              revision: str | None = None) -> None:
+              revision: str | None = None, keep: str | None = None) -> None:
         self.revisions.append(revision)
         self._drop("claim", lambda: super(DroppedReplies, self).claim(
-            task_id, worker, branch=branch, lease_seconds=lease_seconds, revision=revision),
-            task_id)
+            task_id, worker, branch=branch, lease_seconds=lease_seconds, revision=revision,
+            keep=keep), task_id)
 
-    def release(self, task_id: str, worker: str, *, note: str, branch: str) -> None:
+    def release(self, task_id: str, worker: str, *, note: str, branch: str,
+                stopped: str | None = None) -> None:
         self._drop("release", lambda: super(DroppedReplies, self).release(
-            task_id, worker, note=note, branch=branch), task_id)
+            task_id, worker, note=note, branch=branch, stopped=stopped), task_id)
 
-    def done(self, task_id: str, worker: str, *, evidence: str) -> None:
+    def done(self, task_id: str, worker: str, *, evidence: str,
+             stopped: str | None = None) -> None:
         self._drop("done", lambda: super(DroppedReplies, self).done(
-            task_id, worker, evidence=evidence), task_id)
+            task_id, worker, evidence=evidence, stopped=stopped), task_id)
 
 
 class OvertakenSource(SwitchableSource):
@@ -549,15 +557,21 @@ class World:
         """The event log exactly as written, for showing a string is nowhere in it."""
         return (self.home / "events.jsonl").read_text(encoding="utf-8")
 
-    def hand_to(self, task_id: str, workstream: str, other: str) -> None:
-        """The task is taken from this keeper and given to another worker at the source.
+    def give_up(self, task_id: str, workstream: str) -> None:
+        """A person breaks the glass on this keeper's run, at the end of its lease.
 
-        Done the way an operator reassigning work would do it: the claim is given up under
-        this keeper's worker name and taken under the other's, both at the real source."""
-        source = self.source()
-        branch = f"keeper/{workstream}"
-        source.release(task_id, self.worker, note="reassigned", branch=branch)
-        source.claim(task_id, other, branch=branch, lease_seconds=10**6)
+        It goes through a source whose clock is a year ahead, so this keeper's stays put."""
+        later = Clock()
+        later.now = self.clock() + timedelta(days=365)
+        run = json.loads((self.home / "keeper.json").read_text())["runs"][workstream]["run"]
+        FileSource(self.tasks_path, clock=later).break_glass(
+            task_id, run=run, by="ada", why="taken back")
+
+    def hand_to(self, task_id: str, workstream: str, other: str) -> None:
+        """The task is taken from this keeper and given to another worker at the source."""
+        self.give_up(task_id, workstream)
+        self.source().claim(task_id, other, branch=f"keeper/{workstream}",
+                            lease_seconds=10**6)
 
     def run(self, keeper: Keeper, workstream: str) -> dict[str, Any]:
         """One workstream's entry in the keeper's listing."""

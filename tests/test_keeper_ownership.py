@@ -157,15 +157,16 @@ def test_the_restart_budget_is_not_refilled_by_rebuilding_the_keeper(world):
 
 
 def _hand_to_another(world: World) -> None:
-    """A person says the silent run has stopped, and another machine takes the task."""
+    """A person gives the silent machine's task up, and another machine takes it."""
     with pytest.raises(Refused, match="held-by"):
         world.source().claim("t1", OTHER, branch="keeper/alpha", lease_seconds=600)
-    world.source().free("t1", by="ada", why="that machine is off")
+    [row] = world.source().silent()
+    world.source().break_glass("t1", run=row["run"], by="ada", why="that machine is off")
     world.source().claim("t1", OTHER, branch="keeper/alpha", lease_seconds=10**6)
 
 
 def _lapse_and_lose(world: World, keeper) -> None:
-    """A build goes quiet, one late pass lets its lease run out, and its task is freed."""
+    """A build goes quiet, one late pass lets its lease run out, and its task is given up."""
     world.pass_time(keeper, 400)
     world.clock.advance(210)
     assert world.driver.stopped == []
@@ -442,7 +443,7 @@ def test_a_dead_run_whose_task_went_to_another_is_not_resumed(world):
 
 
 def _give_up_the_claim(world: World) -> None:
-    world.source().release("t1", world.worker, note="taken back", branch="keeper/alpha")
+    world.give_up("t1", "alpha")
 
 
 def test_a_dead_run_whose_claim_was_given_up_takes_it_back_before_it_resumes(world):
@@ -614,26 +615,81 @@ def test_a_task_goes_to_the_next_machine_once_its_keeper_has_seen_the_run_stop(w
     assert second.driver.started_names() == ["alpha"]
 
 
-def test_a_person_frees_a_task_whose_machine_is_gone(world):
-    """Catches a task nobody can ever take again, and a word taken while the run is still
-    being kept alive or from the machine that is running it."""
+def test_breaking_the_glass_is_its_own_recorded_step(world):
+    """Catches a task nobody can ever take again, a word taken while the run is still being
+    kept alive or from the machine that is running it, a guess at the run, and a record that
+    reads as if the run had been seen to stop."""
     world.add_task("t1", "alpha")
     second = _rival(world)
     keeper = world.keeper(lease_seconds=600, quiet_seconds=10**6)
     second_keeper = second.keeper(lease_seconds=600, quiet_seconds=10**6)
     world.start_working(keeper, "alpha")
+    word = {"by": "ada", "why": "the laptop is in the river"}
     with pytest.raises(Refused, match="held-by"):
-        second_keeper.free("t1", by="ada", why="guess")
+        second_keeper.break_glass("t1", run="guess", **word)
     world.clock.advance(601)
+    second_keeper.tick()
+    [listed] = second_keeper.list()["silent"]
+    word["run"] = listed["run"]
     with pytest.raises(Refused, match="running-here"):
-        keeper.free("t1", by="ada", why="guess")
-    second_keeper.free("t1", by="ada", why="the laptop is in the river")
+        keeper.break_glass("t1", **word)
+    with pytest.raises(Refused, match="stop-not-verified"):
+        second_keeper.break_glass("t1", **{**word, "run": "guess"})
+    assert second.driver.start_attempts == []
+    second_keeper.break_glass("t1", **word)
     with pytest.raises(Refused, match="nothing-kept"):
-        second_keeper.free("t1", by="ada", why="again")
+        second_keeper.break_glass("t1", **word)
     second_keeper.tick()
     assert second.driver.started_names() == ["alpha"]
-    [freed] = second.events("freed")
-    assert freed["detail"] == {"by": "ada", "why": "the laptop is in the river"}
+    [broken] = second.events("break-glass")
+    assert broken["detail"] == {**word, "may_overlap": True}
+
+
+def test_a_run_that_was_stopped_and_started_again_has_to_stop_again(world):
+    """Catches a hand-back that vouches for a stop from before the run was resumed."""
+    world.add_task("t1", "alpha")
+    source = SwitchableSource(world.source())
+    keeper = world.keeper(source=source, lease_seconds=600, quiet_seconds=10**6)
+    world.start_working(keeper, "alpha")
+    source.reachable = False
+    world.pass_time(keeper, 800)
+    source.reachable = True
+    keeper.tick()
+    assert world.driver.stopped == ["alpha"] == world.driver.resumed
+    with pytest.raises(Refused, match="stop-not-verified"):
+        keeper._release(keeper.runs["alpha"], "given up without looking")
+    assert world.source().holder("t1") == world.worker
+
+
+def test_a_live_run_whose_claim_was_given_up_is_kept_again_once_it_is_claimed_again(world):
+    """Catches a live run whose task lapses with the next lease, because taking the claim
+    back did not say which run it is for."""
+    world.add_task("t1", "alpha")
+    keeper = world.keeper(lease_seconds=600, quiet_seconds=10**6)
+    world.start_working(keeper, "alpha")
+    world.give_up("t1", "alpha")
+    keeper.tick()
+    world.clock.advance(10**6)
+    assert world.holder("t1") == world.worker
+
+
+def test_a_keeper_that_dies_right_after_its_claim_is_kept_starts_that_run(world):
+    """Catches a task stranded because the keeper forgot which run it had it kept for."""
+    world.add_task("t1", "alpha")
+
+    class DiesOnceKept(SwitchableSource):
+        def beat(self, *args, **kwargs):
+            super().beat(*args, **kwargs)
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        world.keeper(source=DiesOnceKept(world.source())).tick()
+    assert world.driver.start_attempts == []
+    keeper = world.keeper()
+    keeper.tick()
+    assert world.driver.started_names() == ["alpha"]
+    keeper.stop("alpha")
+    assert world.holder("t1") is None
 
 
 def test_a_keeper_that_dies_before_it_launches_strands_nothing(world):
