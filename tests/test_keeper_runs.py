@@ -2,7 +2,8 @@
 
 Invariant: a dead run is resumed, never started afresh, at most the budgeted number of
 times in its life; then its claim is released with its branch and last note and the failure
-is reported once. A run that closed on purpose is finished and never resumed. A usage limit
+is reported once. A run that closed is never resumed, and finishes its task only with
+evidence. A usage limit
 and a machine that slept cost no restart and raise no question. A quiet run is asked once
 and is restarted only if it still shows nothing. One run's trouble never stops the keeper
 from serving the others.
@@ -14,8 +15,11 @@ and the clock, which is the only source of time.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
+from harness.keeper import FactoryDriver
 from tests.keeper_support import World
 
 
@@ -71,7 +75,41 @@ def test_a_dead_run_is_resumed_twice_then_released_and_reported_once(world):
     assert (world.home / "repos" / "alpha").is_dir()
 
 
-def test_a_run_that_closed_on_purpose_is_finished_and_never_resumed(world):
+def test_a_run_closed_without_evidence_leaves_its_task_open(world):
+    """Catches an incomplete close counted as success, which starts work that depends on
+    something nobody built. The task goes back with its reason and nothing resumes."""
+    world.add_task("t1", "alpha")
+    world.add_task("t2", "beta", after=("t1",))
+    keeper = world.keeper(slots=1)
+    world.start_working(keeper, "alpha")
+    world.driver.close("alpha")
+    world.pass_time(keeper, 500)
+
+    assert world.events("finished") == [] and world.driver.resumed == []
+    [failure] = world.events("failure")
+    assert failure["detail"]["note"] == "closed without completion evidence"
+    assert world.run(keeper, "alpha")["state"] == "failed"
+    assert world.holder("t1") is None, "another machine must be able to take it"
+    assert world.driver.started_names() == ["alpha"], "beta depends on alpha's work"
+
+
+@pytest.mark.parametrize(("name", "record", "completed"), [
+    ("lifecycle-terminal.json", {"outcome": "ci-green", "reason": "required-checks-green",
+     "evidence": {"pr": {"url": "https://host.example/pull/1", "head": "abc"}}},
+     "required checks green on https://host.example/pull/1 at abc"),
+    ("lifecycle-terminal.json", {"outcome": "incomplete", "reason": "validator-closed"}, None),
+    ("inbox-wake/stop.json", {"stopped": True}, None),
+])
+def test_only_recorded_green_checks_are_completion_evidence(tmp_path, name, record, completed):
+    """The real driver reading the records Factory leaves behind."""
+    root = tmp_path / "runs" / "alpha"
+    (root / name).parent.mkdir(parents=True)
+    (root / name).write_text(json.dumps(record), encoding="utf-8")
+    seen = FactoryDriver(tmp_path).observe("alpha")
+    assert (seen.final, seen.completed) == (True, completed)
+
+
+def test_a_run_whose_checks_are_green_is_finished_and_never_resumed(world):
     """Catches a finished build being restarted (and its closed work reopened), its task
     never marked done so the work that depends on it never begins, and its slot kept."""
     world.add_task("t1", "alpha")

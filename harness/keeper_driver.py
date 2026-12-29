@@ -38,6 +38,20 @@ class Observation:
     progress: str
     question: str | None
     usage_limit: bool
+    completed: str | None = None
+
+
+def completion(root: Path) -> str | None:
+    """Only green required checks complete a run. Being closed or exiting proves nothing."""
+    terminal = read(root / run_lifecycle.TERMINAL, {})
+    if terminal.get("outcome") == "ci-green":
+        found = terminal["evidence"]
+    else:
+        # A close can beat the watcher's next look at the checks.
+        found = run_lifecycle.green(root)
+    if not found:
+        return None
+    return f"required checks green on {found['pr']['url']} at {found['pr']['head']}"
 
 
 def final(root: Path) -> bool:
@@ -199,7 +213,7 @@ class FactoryDriver:
     def observe(self, name: str) -> Observation:
         root = run_record.run_root(self.runs, name)
         if final(root):
-            return Observation(False, True, "", None, False)
+            return Observation(False, True, "", None, False, completion(root))
         identity = run_lifecycle._validator(root)
         table = lane_watchdog.process_snapshot() if identity else {}
         if table is None:

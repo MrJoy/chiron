@@ -43,7 +43,7 @@ __all__ = [
 ]
 
 FINAL = {"stopped", "lost", "failed", "finished"}
-WAIT = {"held", "waiting", "parked", "limit"}
+WAIT = {"waiting", "parked", "limit"}
 
 
 class RunDriver(Protocol):
@@ -105,6 +105,9 @@ class Keeper:
             self.data = read(self.path, dict(paused=False, slots=self.slots, runs={}, episodes=[]))
             self.conditions: list = []
             self.blocked = self.offline = False
+            # Runs with no claim, or none that could be read. Neither may carry on as it is.
+            self.unclaimed: set = set()
+            self.unverified: dict = {}
             self.runs = self.data["runs"]
             for run in self.runs.values():
                 run["since"] = stamp(datetime.fromisoformat(run["since"]))
@@ -217,7 +220,7 @@ class Keeper:
         with self._session():
             run = self._find(name)
             save(hold_path(Path(run["run_root"])), dict(state="accepted", by=by, source=source))
-            if run["state"] == "held":
+            if run["state"] in {"held", "quiet"}:
                 self._state(run, "working")
             self.event("accepted", run, by=by, source=source)
             save(self.path, self.data)
@@ -335,6 +338,7 @@ class Keeper:
 
     def _beat(self, r, waiting):
         try:
+            self._own(r)
             self.source.beat(r["task"], self.worker, note=r["note"], waiting=waiting)
             r["waiting"] = waiting
             r.pop("beat_due", None)
@@ -342,13 +346,30 @@ class Keeper:
             r["beat_due"] = True
             self._error(r, exc)
 
+    def _own(self, r):
+        """Take a lapsed claim back on the terms this run was started with, or raise."""
+        if r["workstream"] in self.unverified:
+            raise self.unverified[r["workstream"]]
+        if r["workstream"] in self.unclaimed:
+            self.source.claim(
+                r["task"],
+                self.worker,
+                branch=r["branch"],
+                lease_seconds=self.lease,
+                revision=r.get("revision"),
+            )
+            self.unclaimed.discard(r["workstream"])
+
     def _check_claim(self, r, slept):
         try:
             holder = self.source.holder(r["task"])
         except SourceUnavailable as exc:
+            self.unverified[r["workstream"]] = exc
             self._error(r, exc)
         else:
-            if holder is not None and holder != self.worker:
+            if holder is None:
+                self.unclaimed.add(r["workstream"])
+            elif holder != self.worker:
                 raise Refused("held-by", {"holder": holder})
         if slept:
             r["changed"] = self.seconds
@@ -363,11 +384,13 @@ class Keeper:
     def _visit(self, r, slept):
         obs = self._observe(r)
         if obs.final:
-            self._finish(r)
+            self._finish(r, obs)
             return
         changed = obs.progress != r["progress"]
         if changed:
-            r.update(progress=obs.progress, changed=self.seconds, note="progress")
+            r.update(progress=obs.progress, changed=self.seconds)
+            # A ledger that sees the same note twice counts the run as not moving.
+            r["note"] = f"progress {obs.progress[: defaults.MARK]}"
         previous = r["state"]
         self._question(r, obs.question)
         held = not _accepted(r)
@@ -379,10 +402,8 @@ class Keeper:
             self._state(r, "dead")
         elif obs.question and (held or not changed or previous == "parked"):
             self._state(r, "parked" if previous == "parked" and not held else "waiting")
-        elif held:
-            self._state(r, "held")
         elif changed or previous != "quiet":
-            self._state(r, "working")
+            self._state(r, "held" if held else "working")
         if previous == "parked" and r["state"] != "parked":
             self.event("unparked", r)
         waiting = r["state"] in WAIT
@@ -393,38 +414,52 @@ class Keeper:
         age = self.seconds - r["changed"]
         if r["state"] == "dead":
             self._restart(r, "dead")
-        elif r["state"] == "working" and age >= self.quiet and not slept:
-            text = "What are you waiting on? A reply in your own session is enough."
+        # A held run with no open question is waiting for nobody, so it is asked too.
+        elif r["state"] in {"held", "working"} and age >= self.quiet and not slept:
+            text = defaults.ASK_HELD if held else defaults.ASK
             self._deliver(r, text)
             self._state(r, "quiet")
             self.event("question", r, **{"from": "keeper", "text": text})
             # The keeper's own inbox append cannot answer its question.
             r["progress"] = self._observe(r).progress
         elif r["state"] == "quiet" and age >= self.answer:
+            self._own(r)
             self._stop(r)
             self._state(r, "dead")
             self._restart(r, "no-answer")
 
-    def _finish(self, r):
-        evidence = f"Run {r['workstream']} final"
+    def _finish(self, r, obs):
+        if not obs.completed:
+            # Closing a run is not finishing its task. Nothing that depends on it may start.
+            r["note"] = "closed without completion evidence"
+            self._fail(r)
+            return
+        evidence = f"Run {r['workstream']}: {obs.completed}"
+        self._own(r)
         self.source.done(r["task"], self.worker, evidence=evidence)
         self._state(r, "finished")
         self.event("finished", r, evidence=evidence)
 
+    def _fail(self, r):
+        if r["workstream"] not in self.unclaimed:
+            self._release(r, r["note"])
+        self._state(r, "failed")
+        self.event("failure", r, branch=r["branch"], note=r["note"], restarts=r["restarts"])
+
     def _restart(self, r, why):
         name = r["workstream"]
         if r["restarts"] >= self.maximum:
-            self._release(r, r["note"])
-            self._state(r, "failed")
-            self.event("failure", r, branch=r["branch"], note=r["note"], restarts=r["restarts"])
+            self._fail(r)
             return
+        self._own(r)
         with self._step(r, "resume"):
             try:
                 self.driver.resume(name)
             except ValueError:
-                if not self._observe(r).final:
+                obs = self._observe(r)
+                if not obs.final:
                     raise
-                self._finish(r)
+                self._finish(r, obs)
                 return
         r["restarts"] += 1
         self._state(r, "held" if hold_state(Path(r["run_root"])) == "held" else "working")
@@ -462,7 +497,13 @@ class Keeper:
                 continue
             branch = defaults.BRANCH_PREFIX + task.workstream
             try:
-                self.source.claim(task.id, self.worker, branch=branch, lease_seconds=self.lease)
+                self.source.claim(
+                    task.id,
+                    self.worker,
+                    branch=branch,
+                    lease_seconds=self.lease,
+                    revision=task.revision,
+                )
             except Refused:
                 continue
             try:
@@ -491,6 +532,7 @@ class Keeper:
             note="held",
             progress="",
             order=task.handover_order,
+            revision=task.revision,
         )
         with self._step(r, "prepare"):
             file, repo = prepare(self.home, task, contents, branch)
@@ -505,7 +547,6 @@ class Keeper:
             raise
         Path(r["run_root"]).mkdir(parents=True, mode=0o700, exist_ok=True)
         self.event("start", r, branch=branch, run_root=r["run_root"])
-        self._reconcile(r, self._beat, True)
         if r["state"] == "held":
             obs = self._observe(r)
             r["progress"] = obs.progress

@@ -96,6 +96,7 @@ class RunScript:
     progress: str = "p0"
     question: str | None = None
     usage_limit: bool = False
+    completed: str | None = None
 
 
 class ScriptedFault(Exception):
@@ -167,6 +168,7 @@ class ScriptedDriver:
         return Observation(
             alive=script.alive, final=script.final, progress=script.progress,
             question=script.question, usage_limit=script.usage_limit,
+            completed=script.completed,
         )
 
     def deliver(self, name: str, text: str) -> None:
@@ -194,7 +196,12 @@ class ScriptedDriver:
         self.runs[name].alive = False
 
     def finish(self, name: str) -> None:
-        """The run closed on purpose (or its checks are green) and its process ended."""
+        """The run's required checks are green and its process ended."""
+        self.close(name)
+        self.runs[name].completed = "required checks green"
+
+    def close(self, name: str) -> None:
+        """The run was closed for good, with nothing to show that its task is done."""
         self.runs[name].alive = False
         self.runs[name].final = True
 
@@ -219,9 +226,11 @@ class SwitchableSource:
         self._gate()
         return self.inner.ready()
 
-    def claim(self, task_id: str, worker: str, *, branch: str, lease_seconds: int) -> None:
+    def claim(self, task_id: str, worker: str, *, branch: str, lease_seconds: int,
+              revision: str | None = None) -> None:
         self._gate()
-        self.inner.claim(task_id, worker, branch=branch, lease_seconds=lease_seconds)
+        self.inner.claim(task_id, worker, branch=branch, lease_seconds=lease_seconds,
+                         revision=revision)
 
     def beat(self, task_id: str, worker: str, *, note: str, waiting: bool = False) -> None:
         self._gate()

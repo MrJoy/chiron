@@ -391,7 +391,7 @@ def test_a_held_run_with_an_open_question_shows_it_and_is_held_again_once_it_cle
     world.driver.runs["alpha"].question = None
     keeper.tick()
     assert world.run(keeper, "alpha")["state"] == "held", "held at once, never working"
-    world.pass_time(keeper, 5000)
+    world.pass_time(keeper, 500)
 
     listed = world.run(keeper, "alpha")
     assert (listed["state"], listed["question"]) == ("held", None)

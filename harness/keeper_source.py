@@ -1,12 +1,13 @@
 """Serialize lease decisions beside the work file so independent homes share one owner."""
 
 import fcntl
+import hashlib
 import json
 import os
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
@@ -54,12 +55,22 @@ class Task:
     handover_dir: Path
     handover_order: tuple[str, ...]
     completion: str | None = None
+    # A digest of the terms as offered, so a claim can be refused if they moved since.
+    revision: str | None = None
 
 
 class WorkSource(Protocol):
     def ready(self) -> list[Task]: ...
     def holder(self, task_id: str) -> str | None: ...
-    def claim(self, task_id: str, worker: str, *, branch: str, lease_seconds: int) -> None: ...
+    def claim(
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        branch: str,
+        lease_seconds: int,
+        revision: str | None = None,
+    ) -> None: ...
     def beat(self, task_id: str, worker: str, *, note: str, waiting: bool = False) -> None: ...
     def release(self, task_id: str, worker: str, *, note: str, branch: str) -> None: ...
     def done(self, task_id: str, worker: str, *, evidence: str) -> None: ...
@@ -109,7 +120,7 @@ def _task(row: dict, completion: str | None) -> Task:
         not isinstance(approval, dict) or not all(isinstance(v, str) for v in approval.values())
     ):
         raise SourceUnavailable(cause="invalid-file")
-    return Task(
+    task = Task(
         _text(row["id"]),
         _text(row["workstream"]),
         _text(row["title"]),
@@ -122,6 +133,7 @@ def _task(row: dict, completion: str | None) -> Task:
         _strings(folder["order"]),
         _text(row["completion"]) if "completion" in row else completion,
     )
+    return replace(task, revision=hashlib.sha256(repr(task).encode()).hexdigest())
 
 
 class FileSource:
@@ -209,9 +221,19 @@ class FileSource:
                     result.append(task)
             return result
 
-    def claim(self, task_id: str, worker: str, *, branch: str, lease_seconds: int) -> None:
+    def claim(
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        branch: str,
+        lease_seconds: int,
+        revision: str | None = None,
+    ) -> None:
         with self._transaction() as (rows, records, time):
             self._check(rows, records, task_id)
+            if revision and revision != rows[task_id][0].revision:
+                raise Refused("offer-changed")
             record = records.get(task_id, {})
             if self._leased(record, time):
                 raise Refused("held-by", {"holder": record["worker"]})

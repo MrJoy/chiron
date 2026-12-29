@@ -42,6 +42,8 @@ class Service:
         if path == "claim":
             if claim and claim["worker"] != body["worker"]:
                 return 409, {"ok": False, "reason": "held-by", "holder": claim}
+            if body["offer"] not in [o["offer"] for o in self.offers if o["task"]["id"] == task]:
+                return 409, {"ok": False, "reason": "offer-changed"}
             self.claims[task] = {"worker": body["worker"]}
         elif not claim or claim["worker"] != body["worker"]:
             return 409, {"ok": False, "reason": "not-holder"}
@@ -97,6 +99,7 @@ def offer(world, service, name, repo="shop"):
     service.offers.append(
         {
             "task": {"id": name, "repo": repo, "title": f"Build {name}", "paths": [f"src/{name}"]},
+            "offer": f"digest-{name}",
             "goal": "g1",
             "item": {"number": 1, "text": "Guests see the fee"},
             "specification": {
@@ -151,7 +154,7 @@ def test_approved_offers_become_runs_and_slots_refill(world, service, source):
     assert "src/one" in text
     assert "shop: billing; No tracking" in text
     claim = service.bodies("claim")[0]
-    assert claim["spec-sha256"] == service.offers[0]["specification"]["sha256"]
+    assert claim["offer"] == "digest-one"
     assert (claim["engineer"], claim["model"]) == ("ada", "model-a")
     assert {token for _, _, token in service.calls} == {f"Bearer {TOKEN}"}
 
@@ -177,6 +180,39 @@ def test_a_waiting_run_names_what_it_waits_for(world, service, source, condition
     assert "waits-on" not in service.bodies("beat")[-1]
 
 
+def test_an_offer_that_moved_before_the_claim_starts_nothing(world, service, source):
+    """The run's instructions come from the offer, so a claim on other terms is no use."""
+    offer(world, service, "one")
+    ready = source.ready
+    source.ready = lambda: [ready(), service.offers[0].update(offer="recut")][0]
+    keeper = world.keeper(source=source)
+    keeper.tick()
+    assert world.driver.started == []
+    assert service.claims == {}
+
+
+def test_each_piece_of_progress_reads_as_new_to_the_ledger(world, service, source):
+    """The ledger counts a repeated note as no change, so a busy run would look idle."""
+    offer(world, service, "one")
+    keeper = world.keeper(source=source)
+    world.start_working(keeper, "one")
+    for mark in ("first commit", "second commit"):
+        world.driver.runs["one"].progress = mark
+        keeper.tick()
+    notes = [body["note"] for body in service.bodies("beat")[-2:]]
+    assert len(set(notes)) == 2
+
+
+def test_a_handover_folder_is_found_where_this_machine_mounts_it(world, service, source):
+    offer(world, service, "one")
+    local = service.offers[0]["handover_folder"]
+    service.offers[0]["handover_folder"] = "/ledger/handovers/one"
+    source.folders = {"/ledger/handovers/one": local}
+    assert str(source.ready()[0].handover_dir) == local
+    source.folders = {"/ledger/hand": "/elsewhere"}
+    assert str(source.ready()[0].handover_dir) == "/ledger/handovers/one"
+
+
 def test_work_for_a_repository_not_on_this_machine_is_left(world, service, source):
     offer(world, service, "elsewhere", repo="other")
     world.keeper(source=source).tick()
@@ -189,7 +225,7 @@ def test_a_task_another_worker_holds_is_refused_by_name(world, service, source):
     source.ready()
     service.claims["one"] = {"worker": "mac-2"}
     with pytest.raises(Refused) as refusal:
-        source.claim("one", "mac-1", branch="keeper/one", lease_seconds=60)
+        source.claim("one", "mac-1", branch="keeper/one", lease_seconds=60, revision="digest-one")
     assert (refusal.value.reason, refusal.value.detail) == ("held-by", {"holder": "mac-2"})
     assert source.holder("one") == "mac-2"
 

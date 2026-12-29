@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import pytest
 
-from tests.keeper_support import OvertakenSource, World
+from harness.keeper import hold_state
+from tests.keeper_support import OvertakenSource, SwitchableSource, World
 
 OTHER = "host-b:keeper"
 
@@ -230,17 +231,58 @@ def test_a_run_that_makes_progress_keeps_its_claim(world):
 
 def test_a_run_held_for_acceptance_keeps_its_claim_without_being_chased(world):
     """Catches a build that is only waiting for a person to accept its explanation losing
-    its task, being asked what it is waiting on, or being restarted."""
+    its task, being asked what it is waiting on, or being restarted. It waits for a person
+    only once its explanation is open as a question."""
     world.add_task("t1", "alpha")
     keeper = world.keeper(lease_seconds=600, quiet_seconds=1000, answer_seconds=500)
     keeper.tick()
+    world.driver.runs["alpha"].question = "I will build the total. Is that right?"
 
     world.pass_time(keeper, 6000)
 
     assert world.holder("t1") == world.worker
-    assert world.run(keeper, "alpha")["state"] == "held"
-    assert world.events("question") == [] and world.events("restart") == []
+    assert world.run(keeper, "alpha")["state"] == "waiting"
+    assert [event["detail"]["from"] for event in world.events("question")] == ["run"]
+    assert world.events("restart") == []
     assert world.driver.stopped == [] and world.driver.resumed == []
+
+
+def test_a_silent_run_that_has_asked_nobody_anything_is_idle_not_waiting(world):
+    """Catches a build that never explained itself sitting held for good: nobody was asked,
+    so nobody will answer, yet its claim is kept and its slot is taken. It must be asked,
+    then restarted from the ordinary budget, then given back, and stay held throughout."""
+    world.add_task("t1", "alpha")
+    world.add_task("t2", "beta")
+    keeper = world.keeper(slots=1, lease_seconds=10**6, quiet_seconds=1000,
+                          answer_seconds=500, max_restarts=1)
+    keeper.tick()
+    told_before = len(world.driver.messages_for("alpha"))
+    world.pass_time(keeper, 1100)
+
+    [asked] = world.events("question")
+    assert asked["detail"]["from"] == "keeper"
+    assert len(world.driver.messages_for("alpha")) == told_before + 1
+    assert world.run(keeper, "alpha")["state"] == "quiet"
+
+    world.pass_time(keeper, 500)
+    assert world.driver.resumed == ["alpha"]
+    assert hold_state(world.home / "runs" / "alpha") == "held", "asking releases no hold"
+
+    world.pass_time(keeper, 1700)
+    assert len(world.events("failure")) == 1
+    assert world.holder("t1") is None
+    assert world.driver.started_names() == ["alpha", "beta"], "the slot goes to other work"
+
+
+def test_an_accepted_answer_to_the_keepers_question_puts_a_held_run_to_work(world):
+    world.add_task("t1", "alpha")
+    keeper = world.keeper(quiet_seconds=1000, answer_seconds=500)
+    keeper.tick()
+    world.pass_time(keeper, 1100)
+    keeper.accept("alpha", by="owner", source="explained back in the planning talk")
+    assert world.run(keeper, "alpha")["state"] == "working"
+    world.pass_time(keeper, 600)
+    assert world.driver.stopped == []
 
 
 def _bring_alpha_to(world: World, keeper, state: str) -> None:
@@ -369,3 +411,81 @@ def test_a_dead_run_whose_task_went_to_another_is_not_resumed(world):
     [lost] = world.events("claim-lost")
     assert lost["detail"]["holder"] == OTHER
     assert world.holder("t1") == OTHER
+
+
+def _give_up_the_claim(world: World) -> None:
+    world.source().release("t1", world.worker, note="taken back", branch="keeper/alpha")
+
+
+def test_a_dead_run_whose_claim_was_given_up_takes_it_back_before_it_resumes(world):
+    """Catches a build restarted with nobody holding its task, so another machine can
+    start the same work beside it."""
+    world.add_task("t1", "alpha")
+    keeper = world.keeper(slots=1)
+    world.start_working(keeper, "alpha")
+    _give_up_the_claim(world)
+    world.driver.kill("alpha")
+    keeper.tick()
+
+    assert world.driver.resumed == ["alpha"]
+    assert world.holder("t1") == world.worker
+
+
+def test_a_dead_run_is_not_resumed_on_terms_that_changed_after_its_claim_was_given_up(world):
+    """Catches a restart that carries on with old instructions once the task says
+    something else and is no longer this machine's."""
+    entry = world.add_task("t1", "alpha")
+    keeper = world.keeper(slots=1)
+    world.start_working(keeper, "alpha")
+    _give_up_the_claim(world)
+    entry["title"] = "Build something else"
+    world.write_tasks()
+    world.driver.kill("alpha")
+    keeper.tick()
+
+    assert world.driver.resumed == []
+    assert world.run(keeper, "alpha")["state"] == "lost"
+    assert world.holder("t1") is None
+
+
+def test_a_dead_run_waits_while_nobody_can_say_who_holds_its_task(world):
+    """Catches a restart made blind during an outage. It must resume once the source
+    answers, with no restart spent on the wait."""
+    world.add_task("t1", "alpha")
+    source = SwitchableSource(world.source())
+    keeper = world.keeper(slots=1, source=source)
+    world.start_working(keeper, "alpha")
+    source.reachable = False
+    world.driver.kill("alpha")
+    world.pass_time(keeper, 300)
+
+    listed = world.run(keeper, "alpha")
+    assert (listed["state"], listed["restarts"]) == ("dead", 0)
+    assert world.driver.resumed == []
+    source.reachable = True
+    keeper.tick()
+    assert world.driver.resumed == ["alpha"]
+
+
+def test_a_quiet_run_is_not_stopped_while_nobody_can_say_who_holds_its_task(world):
+    world.add_task("t1", "alpha")
+    source = SwitchableSource(world.source())
+    keeper = world.keeper(source=source, quiet_seconds=1000, answer_seconds=500)
+    world.start_working(keeper, "alpha")
+    world.pass_time(keeper, 1100)
+    source.reachable = False
+    world.pass_time(keeper, 900)
+    assert world.driver.stopped == [] and world.driver.resumed == []
+
+
+def test_a_run_that_completes_after_its_lease_ran_out_still_finishes_its_task(world):
+    """Catches finished work being recorded as lost, and built again elsewhere."""
+    world.add_task("t1", "alpha")
+    keeper = world.keeper(lease_seconds=600, quiet_seconds=10**6)
+    world.start_working(keeper, "alpha")
+    world.pass_time(keeper, 700)
+    assert world.source().holder("t1") is None
+    world.driver.finish("alpha")
+    keeper.tick()
+    assert world.run(keeper, "alpha")["state"] == "finished"
+    assert world.holder("t1") == "<already-done>"

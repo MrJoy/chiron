@@ -1463,12 +1463,19 @@ Synedrion service. The settings file is JSON:
 `worker` is the name the service knows this token by. `repos` maps ledger names to
 checkouts here, and work in any other repository is left for another machine.
 `handover_order` lists the files each handover folder holds, conversation first.
+The ledger names a handover folder by one path, which this machine must be able to
+read. Where it is mounted elsewhere, add `folders`, such as
+`{"/srv/handovers": "/Volumes/handovers"}`, to map the start of the path.
+A claim names the whole offer, so a task that changed since it was read starts nothing.
 A run that is waiting tells the ledger what it waits for, so it never looks idle.
 
 Keep the tasks file beside its writable claim records. Each pass reads the current
 owner without extending the lease. If another worker takes over, the keeper
 stops its local run and preserves the work. An expired lease alone or a source
-outage does not trigger a stop. Use a separate durable home per keeper and work source.
+outage does not trigger a stop. A run is restarted only under its claim: a lapsed one
+is taken back on the same terms first, and during an outage the run stays down.
+A task is done only when its required checks are green. A run closed without that
+gives its task back, and nothing that depends on it starts. Use a separate durable home per keeper and work source.
 The default is `~/.local/state/factory/keeper`. Set `FACTORY_KEEPER_HOME` or pass
 `--home DIR` on each command to change it. Use `--once` for one pass.
 
@@ -1482,6 +1489,9 @@ never grants trust or answers a prompt. Without prior trust, each new run pauses
 at its folder-trust question. The keeper reports it as `waiting` and names the
 seat so the operator can inspect its window. A waiting run keeps its slot until
 the operator accepts the explanation. Only then can it yield its slot to another task.
+
+A held run waits for you only once its explanation is open as a question. A silent
+one is asked, then restarted, like any other quiet run.
 
 Review the Validator's explanation before `factory keeper accept NAME --by WHO --source TEXT`.
 That releases the author hold. Use `factory keeper say -- NAME TEXT` for a single

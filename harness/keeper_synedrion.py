@@ -61,7 +61,8 @@ class SynedrionSource:
     Synedrion decides what is approved, in order and free of overlap. The
     keeper still checks each task itself before it starts one. `repos` maps the
     ledger's repository names to checkouts on this machine; work in any other
-    repository is left for a machine that has it.
+    repository is left for a machine that has it. `folders` maps the start of a
+    handover path in the ledger to where this machine mounts it.
     """
 
     def __init__(
@@ -72,11 +73,12 @@ class SynedrionSource:
         model: str,
         repos: Mapping[str, Path],
         handover_order: tuple[str, ...],
+        folders: Mapping[str, str] | None = None,
     ) -> None:
         self.call = call
         self.engineer, self.model = engineer, model
         self.repos, self.order = dict(repos), handover_order
-        self.digests: dict[str, str] = {}
+        self.folders = dict(folders or {})
 
     def _ask(self, path: str, **body: str) -> dict[str, Any]:
         answer = self.call(path, body or None)
@@ -91,13 +93,17 @@ class SynedrionSource:
     def ready(self) -> list[Task]:
         offers = self._ask("views/offers")
         try:
-            tasks = [
+            return [
                 self._task(row) for row in offers["offers"] if row["task"]["repo"] in self.repos
             ]
-            self.digests = {task.id: task.specification_sha256 for task in tasks}
         except (KeyError, TypeError) as error:
             raise SourceUnavailable(cause="service-unreachable") from error
-        return tasks
+
+    def _folder(self, path: str) -> Path:
+        for shared, local in self.folders.items():
+            if Path(path).is_relative_to(shared):
+                return Path(local) / Path(path).relative_to(shared)
+        return Path(path)
 
     def _task(self, row: dict[str, Any]) -> Task:
         task, spec, approval = row["task"], row["specification"], row["approval"]
@@ -114,9 +120,10 @@ class SynedrionSource:
             },
             specification_file=Path(spec["path"]).name,
             specification_sha256=spec["sha256"],
-            handover_dir=Path(row["handover_folder"]),
+            handover_dir=self._folder(row["handover_folder"]),
             handover_order=self.order,
             completion=self._completion(row),
+            revision=row["offer"],
         )
 
     @staticmethod
@@ -138,9 +145,17 @@ class SynedrionSource:
         claim = self._ask("task/show", task=task_id)["task"]["claim"]
         return claim["worker"] if claim else None
 
-    def claim(self, task_id: str, worker: str, *, branch: str, lease_seconds: int) -> None:
-        if task_id not in self.digests:
-            raise Refused("unknown-task")
+    def claim(
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        branch: str,
+        lease_seconds: int,
+        revision: str | None = None,
+    ) -> None:
+        if not revision:
+            raise Refused("offer-changed")
         fields = {
             "task": task_id,
             "worker": worker,
@@ -148,7 +163,7 @@ class SynedrionSource:
             "model": self.model,
             "branch": branch,
             "lease": str(lease_seconds),
-            "spec-sha256": self.digests[task_id],
+            "offer": revision,
         }
         self._ask("claim", **fields)
 
@@ -179,6 +194,7 @@ def load(path: Path) -> tuple[SynedrionSource, str]:
             model=settings["model"],
             repos={name: Path(folder) for name, folder in settings["repos"].items()},
             handover_order=tuple(settings["handover_order"]),
+            folders=settings.get("folders"),
         )
         return source, settings["worker"]
     except (KeyError, TypeError, AttributeError) as error:

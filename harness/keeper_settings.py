@@ -18,13 +18,18 @@ FREE = 5 * GIB
 SOCKET_TIMEOUT = 8
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
 WAITS = {
-    "held": "accept the run's explanation",
     "waiting": "answer the run's question",
     "parked": "answer the run's question",
     "limit": "the provider's usage limit resets",
 }
+ASK = "What are you waiting on? A reply in your own session is enough."
+ASK_HELD = (
+    "No question of yours is open, so nobody knows that this run waits for them. "
+    "Explain the job back as a question to the operator in your Validator inbox."
+)
 STARTUP_TAIL_BYTES = 64 * 1024
 MAX_WORKSTREAM_LENGTH = 64
+MARK = 12
 COMPLETION = (
     "The handover defines where this run ends. The keeper never merges, deploys or releases."
 )
