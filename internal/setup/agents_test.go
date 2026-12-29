@@ -162,6 +162,24 @@ func TestAgentLoadersFollowCodeDir(t *testing.T) {
 			if snapshot(t, env.Opts.Home) != before {
 				t.Fatal("checking the same checkout changed files")
 			}
+
+			path := filepath.Join(commands, "validate.md")
+			if id == AgentCodex {
+				path = filepath.Join(skills, "validate", "SKILL.md")
+			}
+			data, err := os.ReadFile(path)
+			must(t, err)
+			crlf := strings.ReplaceAll(string(data), "\n", "\r\n")
+			must(t, os.WriteFile(path, []byte(crlf), 0o644))
+			before = snapshot(t, env.Opts.Home)
+			check(StatusDone)
+			if snapshot(t, env.Opts.Home) != before {
+				t.Fatal("checking the same checkout changed CRLF files")
+			}
+			stale := strings.Replace(crlf, "$FACTORY_HOME on this machine is "+env.Opts.FactoryDir(),
+				"$FACTORY_HOME on this machine is "+old, 1)
+			must(t, os.WriteFile(path, []byte(stale), 0o644))
+			check(StatusMissing)
 		})
 	}
 }

@@ -412,7 +412,7 @@ func loaderPresent(path string, p FactoryPrompt, o Options) bool {
 	if err != nil {
 		return false
 	}
-	body := string(data)
+	body := strings.ReplaceAll(string(data), "\r\n", "\n")
 	return strings.Contains(body, "Read "+p.resolve(o)+" in full") &&
 		strings.Contains(body, "$FACTORY_HOME on this machine is "+o.FactoryDir()+".\n")
 }
