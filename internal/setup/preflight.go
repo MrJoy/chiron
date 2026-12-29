@@ -37,8 +37,9 @@ func (s *preflightStep) Check(ctx context.Context, env *Env) (Status, string, er
 	if len(gaps) == 0 {
 		return StatusDone, runtime.GOOS + "/" + runtime.GOARCH, nil
 	}
-	s.next = installGaps(env, gaps, runtime.GOOS)
-	return StatusBlocked, "missing " + strings.Join(gapNames(gaps), ", ") + " (" + strings.Join(s.next.Cmds, "; ") + ")", nil
+	var detail string
+	s.next, detail = installGaps(env, gaps, runtime.GOOS)
+	return StatusBlocked, detail, nil
 }
 
 func (*preflightStep) Apply(context.Context, *Env) error { return nil }
@@ -51,9 +52,8 @@ func gapNames(gaps []toolGap) []string {
 	return names
 }
 
-// installGaps is the next step that installs every gap at once: the macOS
-// commands, or one apt or dnf line.
-func installGaps(env *Env, gaps []toolGap, goos string) NextStep {
+// installGaps builds the next step and the blocked detail shown before it.
+func installGaps(env *Env, gaps []toolGap, goos string) (NextStep, string) {
 	var cmds, apt, dnf []string
 	needsBrew := false
 	for _, g := range gaps {
@@ -64,11 +64,14 @@ func installGaps(env *Env, gaps []toolGap, goos string) NextStep {
 		apt, dnf = appendNew(apt, g.apt...), appendNew(dnf, g.dnf...)
 	}
 	next := NextStep{Title: "Install the tools this machine is missing", Text: "Missing: " + listed(gapNames(gaps)) + "."}
+	detail := "missing " + strings.Join(gapNames(gaps), ", ")
 	if goos == "darwin" {
 		next.Cmds = cmds
 		if needsBrew {
 			if _, ok := env.Have("brew"); !ok {
-				next.Text += " Homebrew comes first: https://brew.sh."
+				const hint = " Homebrew comes first: https://brew.sh."
+				next.Text += hint
+				detail += "." + hint
 			}
 		}
 	} else if cmd := linuxInstall(env, apt, dnf); cmd != "" {
@@ -76,7 +79,7 @@ func installGaps(env *Env, gaps []toolGap, goos string) NextStep {
 	} else {
 		next.Text += " Install them with your package manager."
 	}
-	return next
+	return next, detail + " (" + strings.Join(next.Cmds, "; ") + ")"
 }
 
 func (s *preflightStep) gaps(ctx context.Context, env *Env, goos string) []toolGap {
