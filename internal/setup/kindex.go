@@ -17,7 +17,7 @@ import (
 // kindex and kinbase packages), so both routes run the same code.
 const (
 	PinnedKindexRev  = "75dde5adcd6b11759427e339009327b8d574fb30" // kindex 0.50.1 (the commit its v0.50.1 tag, which the flake pins, points at)
-	PinnedKinbaseRev = "c9267aee54dffa6f907be304bc70fbbe73ea93b3" // kinbase 0.1.2, the flake's kinbase input
+	PinnedKinbaseRev = "57a370c95ad281623c16156bb0858bb8708c8be8" // kinbase main, which takes its clock from a verified snapshot (wandercom/kinbase#84)
 
 	kindexRepoURL  = "https://github.com/wandercom/kindex"
 	kinbaseRepoURL = "https://github.com/wandercom/kinbase"
