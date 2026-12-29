@@ -61,6 +61,8 @@ public API is still pre-1.0.
 - The setup of the account for `factory receipts` proves the separation on a file without a secret.
   It tried to read the real token, which would have shown it where the separation failed. Making the
   token no longer writes over one that is there.
+- `factory-setup` installs the devshell of 2026-12-29, with Kindex 0.54.3 and the Kinbase that asks
+  Kindex for its notes instead of opening its database. That devshell has no Intel Mac build.
 - `factory receipts` also needs the names of the steps that run the tests, because a job is green
   when it skipped them. **`jobs` maps each job to its steps now**, such as
   `{"unit": ["Run the tests"]}`, and a list of jobs is refused. A step that was skipped, failed or
