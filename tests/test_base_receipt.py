@@ -1,6 +1,7 @@
 import json
 import unittest
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
+from threading import Lock
 
 from harness.base_receipt import BaseReceipt, freshness
 
@@ -12,6 +13,29 @@ class BaseReceiptTests(unittest.TestCase):
 
     def test_round_trip(self) -> None:
         self.assertEqual(freshness(self.saved, self.current), "fresh")
+
+    def test_64_digit_round_trip(self) -> None:
+        current = replace(self.current, base="a" * 64, head="b" * 64, tested_tree="c" * 64)
+        saved = json.loads(json.dumps(asdict(current)))
+        self.assertEqual(freshness(saved, current), "fresh")
+
+    def test_mixed_width_ids(self) -> None:
+        for key in ("base", "head", "tested_tree"):
+            with self.subTest(key=key):
+                mixed = replace(self.current, **{key: "d" * 64})
+                self.assertEqual(freshness(asdict(mixed), mixed), "unknown")
+
+    def test_uncopyable_current_field(self) -> None:
+        invalid = replace(self.current, command=Lock())
+        self.assertEqual(freshness(self.saved, invalid), "unknown")
+
+    def test_matching_subclass_fields(self) -> None:
+        @dataclass(frozen=True)
+        class ExtendedReceipt(BaseReceipt):
+            extra: str = "extra"
+
+        extended = ExtendedReceipt(**self.saved)
+        self.assertEqual(freshness(asdict(extended), extended), "unknown")
 
     def test_moved_base_with_same_head_and_tree(self) -> None:
         self.assertEqual(freshness(self.saved, replace(self.current, base="d" * 40)), "stale")

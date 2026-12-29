@@ -1,7 +1,7 @@
 """Compare a saved test observation with independently supplied current evidence."""
 
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, fields
 from typing import Literal
 
 
@@ -35,9 +35,9 @@ def _complete(record: BaseReceipt) -> bool:
 
 def freshness(saved: object, current: BaseReceipt) -> Literal["fresh", "stale", "unknown"]:
     """Compare a decoded JSON object to current facts. Freshness says nothing about success."""
-    if not isinstance(saved, dict) or not isinstance(current, BaseReceipt):
+    if not isinstance(saved, dict) or type(current) is not BaseReceipt:
         return "unknown"
-    if saved.keys() != asdict(current).keys():
+    if saved.keys() != {field.name for field in fields(BaseReceipt)}:
         return "unknown"
     recorded = BaseReceipt(**saved)
     if not _complete(recorded) or not _complete(current):
