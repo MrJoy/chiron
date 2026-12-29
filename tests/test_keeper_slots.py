@@ -102,6 +102,7 @@ def test_a_pause_lets_current_runs_carry_on(world):
         world.clock.advance(100)
         world.driver.progress("beta")
         keeper.tick()
+        world.driver.progress("alpha")
 
     assert world.driver.resumed == ["alpha"]
     assert world.driver.stopped == []
@@ -368,7 +369,7 @@ def test_a_held_run_with_an_open_question_shows_it_and_is_held_again_once_it_cle
     answer; being chased or restarted for it; losing its task; and, worst, coming out of
     the question as working, which would let a Coder and Tester start unaccepted."""
     world.add_task("t1", "alpha")
-    keeper = world.keeper(slots=1, lease_seconds=600, quiet_seconds=1000, answer_seconds=500)
+    keeper = world.keeper(slots=1, lease_seconds=2000, quiet_seconds=1000, answer_seconds=500)
     keeper.tick()
     run_root = world.home / "runs" / "alpha"
     assert world.run(keeper, "alpha")["state"] == "held"
@@ -438,7 +439,9 @@ def test_a_waiting_run_gives_its_slot_to_ready_work_and_works_again_when_answere
     world.driver.runs["alpha"].question = question
     keeper.tick()
     keeper.tick()
-    world.pass_time(keeper, 3000)
+    for _ in range(30):
+        world.driver.progress("beta")
+        world.pass_time(keeper, 100)
 
     assert world.driver.started_names() == ["alpha", "beta"]
     [parked] = world.events("parked")

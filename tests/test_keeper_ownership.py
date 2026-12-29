@@ -3,8 +3,9 @@
 Invariant: a task is started only by the keeper that got its claim; a keeper rebuilt on the
 same home continues the runs it has on record and starts none of them twice; a keeper whose
 claim went to another owner stops its local run, keeps the work and never takes the task
-back; and a claim is kept by progress or a declared wait, never by a process merely being
-alive.
+back; a claim is kept by progress or a declared wait, never by a process merely being
+alive; and a run whose claim cannot be renewed stops before the claim ends, so the next
+owner never works beside it.
 
 Real: the keeper, the file work source shared by every keeper in a test, git, the file
 system. Doubles: the run driver (it scripts what each run looks like and records starts,
@@ -16,7 +17,8 @@ from __future__ import annotations
 import pytest
 
 from harness.keeper import hold_state
-from tests.keeper_support import OvertakenSource, SwitchableSource, World
+from harness.keeper_prepare import claim_ending
+from tests.keeper_support import DroppedReplies, OvertakenSource, SwitchableSource, World
 
 OTHER = "host-b:keeper"
 
@@ -147,13 +149,22 @@ def test_the_restart_budget_is_not_refilled_by_rebuilding_the_keeper(world):
     assert world.run(rebuilt, "alpha")["state"] == "failed"
 
 
+def _lapse_and_lose(world: World, keeper) -> None:
+    """A build goes quiet, one late pass lets its lease run out, another machine takes it."""
+    world.pass_time(keeper, 400)
+    world.clock.advance(210)
+    assert world.source().holder("t1") is None, "the lease should have run out by now"
+    assert world.driver.stopped == []
+    world.source().claim("t1", OTHER, branch="keeper/alpha", lease_seconds=10**6)
+
+
 def _lose_the_claim(world: World, keeper, *, by_sleeping: bool) -> None:
     """Let the keeper's lease on t1 lapse and have another machine take the task."""
     if by_sleeping:
         world.clock.advance(4000)
+        world.source().claim("t1", OTHER, branch="keeper/alpha", lease_seconds=10**6)
     else:
-        world.pass_time(keeper, 900)
-    world.source().claim("t1", OTHER, branch="keeper/alpha", lease_seconds=10**6)
+        _lapse_and_lose(world, keeper)
 
 
 @pytest.mark.parametrize("by_sleeping", [False, True], ids=["refresh-refused", "after-a-sleep"])
@@ -192,24 +203,36 @@ def test_a_run_whose_claim_went_to_another_owner_is_stopped_and_its_work_kept(
     assert world.events("failure") == []
 
 
-def test_a_run_that_is_merely_alive_loses_its_claim(world):
-    """Catches a liveness heartbeat: a hung build whose process is still running would
-    hold its task forever. With no commit, message or test result for longer than the
-    lease, another machine must be able to take the task.
+def test_a_run_that_is_merely_alive_is_stopped_before_its_claim_ends(world):
+    """Catches a liveness heartbeat, where a hung build whose process is still running
+    holds its task forever, and catches the hung build still running when its claim ends,
+    so another machine works beside it. It is restarted from the ordinary budget, and once
+    that is spent another machine can take the task.
 
     The run is first held for a while, where its claim is rightly kept without a lease;
     that protection must end once it is accepted and working."""
     world.add_task("t1", "alpha")
-    keeper = world.keeper(lease_seconds=600, quiet_seconds=10**6)
+    keeper = world.keeper(lease_seconds=600, quiet_seconds=10**6, max_restarts=1)
     keeper.tick()
     world.pass_time(keeper, 300)
     keeper.accept("alpha", by="owner", source="explained back in the planning talk")
     keeper.tick()
     assert world.run(keeper, "alpha")["state"] == "working"
 
+    for _ in range(5):
+        world.pass_time(keeper, 100)
+        if world.driver.stopped:
+            break
+    assert world.driver.stopped == ["alpha"]
+    assert world.source().holder("t1") == world.worker, "stopped while the claim still held"
+    [restart] = world.events("restart")
+    assert (restart["detail"]["attempt"], restart["detail"]["why"]) == (1, "no-progress")
+
     world.pass_time(keeper, 1500)
 
-    assert world.driver.runs["alpha"].alive
+    assert not world.driver.runs["alpha"].alive
+    assert world.driver.resumed == ["alpha"]
+    assert len(world.events("failure")) == 1
     assert world.holder("t1") is None
 
 
@@ -355,19 +378,10 @@ def test_a_task_given_to_another_worker_stops_the_local_run_in_whatever_state_it
         ["alpha", "beta"] if state == "parked" else ["alpha"])
 
 
-def _lapse_and_lose(world: World, keeper) -> None:
-    """A working build makes no progress, its lease runs out, another machine takes it."""
-    world.pass_time(keeper, 700)
-    assert world.source().holder("t1") is None, "the lease should have run out by now"
-    assert world.driver.stopped == [], "a task with no holder is no reason to stop a run"
-    assert world.run(keeper, "alpha")["state"] == "working"
-    world.source().claim("t1", OTHER, branch="keeper/alpha", lease_seconds=10**6)
-
-
 def test_a_lapsed_claim_taken_by_another_is_noticed_on_the_next_pass_without_progress(
         world):
     """Catches the window in which a quiet build and the machine that took its task both
-    run: no new progress to trigger a refresh, and a gap between passes (100 s) far too
+    run: no new progress to trigger a refresh, and a gap between passes (290 s) too
     short to count as a sleep. The loss must still be acted on at that next pass, and the
     freed slot goes to the next task."""
     world.add_task("t1", "alpha")
@@ -376,7 +390,7 @@ def test_a_lapsed_claim_taken_by_another_is_noticed_on_the_next_pass_without_pro
     world.start_working(keeper, "alpha")
     _lapse_and_lose(world, keeper)
 
-    world.clock.advance(100)
+    world.clock.advance(80)
     keeper.tick()
 
     assert world.driver.stopped == ["alpha"]
@@ -399,7 +413,7 @@ def test_a_dead_run_whose_task_went_to_another_is_not_resumed(world):
     _lapse_and_lose(world, keeper)
     world.driver.kill("alpha")
 
-    world.clock.advance(100)
+    world.clock.advance(80)
     keeper.tick()
     keeper.tick()
     world.pass_time(keeper, 300)
@@ -483,9 +497,104 @@ def test_a_run_that_completes_after_its_lease_ran_out_still_finishes_its_task(wo
     world.add_task("t1", "alpha")
     keeper = world.keeper(lease_seconds=600, quiet_seconds=10**6)
     world.start_working(keeper, "alpha")
-    world.pass_time(keeper, 700)
+    world.clock.advance(700)
     assert world.source().holder("t1") is None
     world.driver.finish("alpha")
     keeper.tick()
     assert world.run(keeper, "alpha")["state"] == "finished"
     assert world.holder("t1") == "<already-done>"
+
+
+def test_a_run_stops_before_its_claim_ends_in_an_outage_and_carries_on_afterwards(world):
+    """Catches two machines building one task: the source is out of reach, so the claim
+    cannot be renewed, and the moment it ends another machine may take the task. The local
+    run must already have stopped by then. An outage is not the build's fault, so carrying
+    on afterwards spends no restart."""
+    world.add_task("t1", "alpha")
+    source = SwitchableSource(world.source())
+    keeper = world.keeper(source=source, lease_seconds=600, quiet_seconds=10**6)
+    world.start_working(keeper, "alpha")
+    source.reachable = False
+
+    for _ in range(11):
+        world.driver.progress("alpha")
+        world.pass_time(keeper, 50)
+    assert world.source().holder("t1") == world.worker
+    assert world.driver.stopped == ["alpha"], "stopped while the claim still held"
+    world.pass_time(keeper, 3000)
+    assert world.driver.stopped == ["alpha"] and world.driver.resumed == []
+
+    source.reachable = True
+    keeper.tick()
+
+    assert world.driver.resumed == ["alpha"]
+    assert world.holder("t1") == world.worker
+    listed = world.run(keeper, "alpha")
+    assert (listed["state"], listed["restarts"]) == ("working", 0)
+    [restart] = world.events("restart")
+    assert restart["detail"]["why"] == "claim-ended"
+
+
+def test_another_machine_takes_over_only_after_the_first_run_has_stopped(world):
+    """Catches overlap at every moment of an outage, with two real keepers on one list:
+    whenever the second machine's build is running, the first machine's is not."""
+    world.add_task("t1", "alpha")
+    second = world.sibling("keeper-home-b", OTHER)
+    second.clock = world.clock
+    source = SwitchableSource(world.source())
+    first_keeper = world.keeper(source=source, lease_seconds=600, quiet_seconds=10**6)
+    second_keeper = second.keeper(lease_seconds=600, quiet_seconds=10**6)
+    world.start_working(first_keeper, "alpha")
+    source.reachable = False
+
+    for _ in range(80):
+        world.clock.advance(10)
+        first_keeper.tick()
+        second_keeper.tick()
+        running = [w.driver.runs["alpha"].alive for w in (world, second)
+                   if "alpha" in w.driver.runs]
+        assert sum(running) <= 1
+    assert second.driver.started_names() == ["alpha"]
+
+    source.reachable = True
+    first_keeper.tick()
+    assert world.run(first_keeper, "alpha")["state"] == "lost"
+    assert world.driver.resumed == []
+
+
+def test_each_run_is_told_when_to_stop_by_itself(world):
+    """Catches a run left working while no keeper is there to stop it. The run's own
+    watcher reads this time, so it has to follow every renewal, and go once the task is
+    over so that nothing stops a run the owner carries on by hand."""
+    world.add_task("t1", "alpha")
+    keeper = world.keeper(lease_seconds=600, quiet_seconds=10**6)
+    world.start_working(keeper, "alpha")
+    root = world.home / "runs" / "alpha"
+
+    def ending(seconds):
+        return claim_ending(root, world.clock().timestamp() + seconds)
+
+    assert ending(600) and not ending(0)
+    world.pass_time(keeper, 400)
+    assert ending(200)
+    world.driver.progress("alpha")
+    keeper.tick()
+    assert not ending(200), "progress renewed the claim"
+    keeper.stop("alpha")
+    assert not ending(10**6)
+
+
+def test_a_finished_task_whose_answer_was_lost_is_finished_not_lost(world):
+    """Catches completed work being reported as taken away, because the source recorded
+    it and only the reply went missing."""
+    world.add_task("t1", "alpha")
+    source = DroppedReplies(world.source(), "done")
+    keeper = world.keeper(source=source)
+    world.start_working(keeper, "alpha")
+    world.driver.finish("alpha")
+
+    keeper.tick()
+    keeper.tick()
+
+    assert world.run(keeper, "alpha")["state"] == "finished"
+    assert len(world.events("finished")) == 1 and world.events("claim-lost") == []

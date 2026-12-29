@@ -23,6 +23,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -247,6 +248,50 @@ class SwitchableSource:
     def holder(self, task_id: str) -> str | None:
         self._gate()
         return self.inner.holder(task_id)
+
+
+class DroppedReplies(SwitchableSource):
+    """The real file work source, where one call per named step loses its connection.
+
+    By default the source acts on that call and only the answer goes missing. With
+    ``before=True`` the call never reaches it. The caller sees the same thing either way.
+    With ``killed=True`` the keeper's own process ends there instead of seeing an error."""
+
+    def __init__(self, inner: FileSource, *steps: str, before: bool = False,
+                 killed: bool = False) -> None:
+        super().__init__(inner)
+        self.killed = killed
+        self.steps = list(steps)
+        self.before = before
+        self.calls: list[tuple[str, str]] = []
+        self.revisions: list[str | None] = []
+
+    def _drop(self, step: str, call: Callable[[], None], task_id: str) -> None:
+        self.calls.append((step, task_id))
+        lost = step in self.steps
+        if lost:
+            self.steps.remove(step)
+        if not (lost and self.before):
+            call()
+        if lost and self.killed:
+            raise SystemExit
+        if lost:
+            raise SourceUnavailable("the connection was lost")
+
+    def claim(self, task_id: str, worker: str, *, branch: str, lease_seconds: int,
+              revision: str | None = None) -> None:
+        self.revisions.append(revision)
+        self._drop("claim", lambda: super(DroppedReplies, self).claim(
+            task_id, worker, branch=branch, lease_seconds=lease_seconds, revision=revision),
+            task_id)
+
+    def release(self, task_id: str, worker: str, *, note: str, branch: str) -> None:
+        self._drop("release", lambda: super(DroppedReplies, self).release(
+            task_id, worker, note=note, branch=branch), task_id)
+
+    def done(self, task_id: str, worker: str, *, evidence: str) -> None:
+        self._drop("done", lambda: super(DroppedReplies, self).done(
+            task_id, worker, evidence=evidence), task_id)
 
 
 class OvertakenSource(SwitchableSource):

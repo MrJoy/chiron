@@ -25,6 +25,7 @@ from tests.keeper_support import (
     ORDER,
     SPECIFICATION,
     TIMESTAMP,
+    DroppedReplies,
     World,
     git,
     handover_files,
@@ -434,3 +435,109 @@ def test_the_prepared_task_text_ends_where_the_task_says_and_nowhere_else(world,
     assert "pull request" not in call.task_text.casefold()
     assert all("pull request" not in text.casefold() for text in texts.values()), (
         "this fixture's handover must not mention one, or the check above proves nothing")
+
+
+@pytest.mark.parametrize("before", [False, True], ids=["reply-lost", "request-lost"])
+@pytest.mark.parametrize("rebuilt", [False, True], ids=["same-keeper", "rebuilt-keeper"])
+def test_a_claim_with_no_answer_becomes_one_claim_and_one_run(world, before, rebuilt):
+    """Catches a task held for good with nothing building it: the source recorded the
+    claim, its answer never came, and nobody offers a held task again. The keeper cannot
+    tell that from a claim that never arrived, so both must end the same way."""
+    world.add_task("t1", "alpha")
+    source = DroppedReplies(world.source(), "claim", before=before)
+    keeper = world.keeper(source=source)
+    keeper.tick()
+    assert world.driver.started == []
+
+    if rebuilt:
+        keeper = world.keeper(source=source)
+    keeper.tick()
+    keeper.tick()
+
+    assert world.driver.started_names() == ["alpha"]
+    assert world.source().holder("t1") == world.worker
+    assert world.states(keeper) == {"alpha": "held"}
+    assert source.calls == [("claim", "t1")] * 2, "the same claim is asked for once more"
+    assert world.events("claim-lost") == []
+
+
+def test_a_keeper_killed_while_it_claims_starts_that_task_once_when_it_is_back(world):
+    """Catches a claim remembered only in memory, which dies with the keeper."""
+    world.add_task("t1", "alpha")
+    source = DroppedReplies(world.source(), "claim", killed=True)
+    with pytest.raises(SystemExit):
+        world.keeper(source=source).tick()
+    assert world.holder("t1") == world.worker
+
+    rebuilt = world.keeper(source=source)
+    rebuilt.tick()
+    rebuilt.tick()
+    assert world.driver.started_names() == ["alpha"]
+    assert source.calls == [("claim", "t1")] * 2
+
+
+def test_a_claim_with_no_answer_is_left_to_the_worker_who_got_the_task(world):
+    world.add_task("t1", "alpha")
+    source = DroppedReplies(world.source(), "claim", before=True)
+    keeper = world.keeper(source=source)
+    keeper.tick()
+    world.source().claim("t1", "host-b:keeper", branch="keeper/alpha", lease_seconds=10**6)
+    world.pass_time(keeper, 300)
+
+    assert world.driver.started == []
+    assert world.holder("t1") == "host-b:keeper"
+    assert source.calls == [("claim", "t1")] * 2, "one retry, and no release of their claim"
+
+
+def test_a_claim_with_no_answer_is_handed_back_when_nothing_may_start(world):
+    """Catches a paused machine sitting on a task that another machine could build."""
+    world.add_task("t1", "alpha")
+    keeper = world.keeper(source=DroppedReplies(world.source(), "claim"))
+    keeper.tick()
+    assert world.holder("t1") == world.worker
+    keeper.pause()
+    keeper.tick()
+
+    assert world.holder("t1") is None
+    assert world.driver.started == []
+    keeper.unpause()
+    keeper.tick()
+    assert world.driver.started_names() == ["alpha"]
+
+
+def test_a_claim_with_no_answer_is_not_started_on_terms_that_changed_since(world):
+    """Catches a build of instructions the task no longer carries. The old claim is
+    dropped, and the task is claimed again as it now stands."""
+    entry = world.add_task("t1", "alpha")
+    source = DroppedReplies(world.source(), "claim", before=True)
+    keeper = world.keeper(source=source)
+    keeper.tick()
+    entry["title"] = "Build something else"
+    world.write_tasks()
+    keeper.tick()
+    keeper.tick()
+
+    assert world.driver.started_names() == ["alpha"]
+    lost, retried, fresh = source.revisions
+    assert lost == retried != fresh
+
+
+@pytest.mark.parametrize("before", [False, True], ids=["reply-lost", "request-lost"])
+def test_a_task_whose_build_would_not_start_is_handed_back_even_if_that_answer_is_lost(
+        world, before):
+    """Catches the same orphan one step later: the start failed, and giving the task back
+    went unanswered."""
+    world.add_task("t1", "alpha")
+    source = DroppedReplies(world.source(), "release", before=before)
+    keeper = world.keeper(source=source)
+    world.driver.faults.add(("start", "alpha"))
+    keeper.tick()
+    keeper.pause()
+    keeper.tick()
+    assert world.holder("t1") is None
+
+    world.driver.faults.clear()
+    keeper.unpause()
+    keeper.tick()
+    assert world.driver.started_names() == ["alpha"]
+    assert world.holder("t1") == world.worker

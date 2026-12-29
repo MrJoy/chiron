@@ -7,7 +7,7 @@ import os
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
@@ -57,6 +57,22 @@ class Task:
     completion: str | None = None
     # A digest of the terms as offered, so a claim can be refused if they moved since.
     revision: str | None = None
+
+    def packed(self) -> dict:
+        """The whole offer as JSON, so work claimed from it can start after a restart."""
+        paths = dict(repo=str(self.repo), handover_dir=str(self.handover_dir))
+        return {**asdict(self), **paths}
+
+    @classmethod
+    def unpacked(cls, row: dict) -> "Task":
+        return cls(
+            **{
+                **row,
+                "repo": Path(row["repo"]),
+                "handover_dir": Path(row["handover_dir"]),
+                "handover_order": tuple(row["handover_order"]),
+            }
+        )
 
 
 class WorkSource(Protocol):

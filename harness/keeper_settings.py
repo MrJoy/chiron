@@ -12,6 +12,10 @@ QUIET = 1800
 ANSWER = 600
 RESTARTS = 2
 LEASE = 3600
+# How long before its claim can lapse a run is stopped. It covers a pass, a slow
+# shutdown and clocks that differ, so nobody else can start while it still runs.
+FENCE = 120
+FENCE_SHARE = 4
 SLEEP_GAP = 300
 GIB = 2**30
 FREE = 5 * GIB
@@ -41,6 +45,7 @@ CLONES = "clones"
 HANDOVER = "handover"
 TASKS = "tasks"
 HOLDS = "holds"
+LEASES = "leases"
 STATE = "keeper.json"
 EVENTS = "events.jsonl"
 RUN_LOCK = "run.lock"

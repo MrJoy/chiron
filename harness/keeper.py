@@ -14,7 +14,15 @@ from typing import Protocol
 
 from harness import keeper_settings as defaults
 from harness.keeper_driver import FactoryDriver, Observation, StartBlocked
-from harness.keeper_prepare import checked, hold_path, hold_state, prepare, reminder
+from harness.keeper_prepare import (
+    checked,
+    hold_path,
+    hold_state,
+    lease_path,
+    prepare,
+    reminder,
+    set_stop_at,
+)
 from harness.keeper_source import (
     FileSource,
     Refused,
@@ -98,6 +106,7 @@ class Keeper:
         self.slots, self.floor, self.lease = slots, min_free_bytes, lease_seconds
         self.quiet, self.answer, self.maximum = quiet_seconds, answer_seconds, max_restarts
         self.gap = sleep_gap_seconds
+        self.margin = min(defaults.FENCE, lease_seconds / defaults.FENCE_SHARE)
 
     @contextmanager
     def _session(self):
@@ -105,10 +114,11 @@ class Keeper:
             self.data = read(self.path, dict(paused=False, slots=self.slots, runs={}, episodes=[]))
             self.conditions: list = []
             self.blocked = self.offline = False
-            # Runs with no claim, or none that could be read. Neither may carry on as it is.
-            self.unclaimed: set = set()
+            # Runs whose claim nobody could confirm in this pass.
             self.unverified: dict = {}
             self.runs = self.data["runs"]
+            # Claims asked for with no known answer, or whose return has not been confirmed.
+            self.pending = self.data.setdefault("pending", {})
             for run in self.runs.values():
                 run["since"] = stamp(datetime.fromisoformat(run["since"]))
             self.time = self.clock()
@@ -265,6 +275,9 @@ class Keeper:
     def _state(self, r, state):
         if r["state"] != state:
             r.update(state=state, since=stamp(self.time), changed=self.seconds)
+            if state in FINAL:
+                # The claim is over, so what an operator does with the run is their own.
+                lease_path(Path(r["run_root"])).unlink(missing_ok=True)
 
     def tick(self) -> None:
         with self._session():
@@ -289,6 +302,8 @@ class Keeper:
                     ready = self.source.ready()
                     if space >= self.floor and not self.data["paused"] and not self.blocked:
                         self._fill(ready)
+                    for key in list(self.pending):
+                        self._give_back(key, "not started")
             except Exception as exc:
                 self._error({}, exc)
             self.data["episodes"] = self.conditions
@@ -339,7 +354,7 @@ class Keeper:
     def _beat(self, r, waiting):
         try:
             self._own(r)
-            self.source.beat(r["task"], self.worker, note=r["note"], waiting=waiting)
+            self._renew(r, waiting)
             r["waiting"] = waiting
             r.pop("beat_due", None)
         except SourceUnavailable as exc:
@@ -347,30 +362,55 @@ class Keeper:
             self._error(r, exc)
 
     def _own(self, r):
-        """Take a lapsed claim back on the terms this run was started with, or raise."""
+        """Raise unless this pass confirmed that the claim is this keeper's."""
         if r["workstream"] in self.unverified:
             raise self.unverified[r["workstream"]]
-        if r["workstream"] in self.unclaimed:
-            self.source.claim(
-                r["task"],
-                self.worker,
-                branch=r["branch"],
-                lease_seconds=self.lease,
-                revision=r.get("revision"),
-            )
-            self.unclaimed.discard(r["workstream"])
+
+    def _held_from(self, r, time):
+        """Count a lease from before it was asked for, so it never ends sooner than thought."""
+        r["stop_at"] = time + self.lease - self.margin
+        set_stop_at(Path(r["run_root"]), r["stop_at"])
+
+    def _renew(self, r, waiting=False):
+        time = self.clock().timestamp()
+        self.source.beat(r["task"], self.worker, note=r["note"], waiting=waiting)
+        self._held_from(r, time)
 
     def _check_claim(self, r, slept):
+        """Confirm the claim, taking a lapsed one back on this run's own terms, or stop it."""
+        due = self.seconds >= r["stop_at"]
+        if due and slept:
+            # Nobody was here to renew the claim, which says nothing about the run.
+            r["excused"] = True
         try:
             holder = self.source.holder(r["task"])
+            if holder is None:
+                time = self.clock().timestamp()
+                self.source.claim(
+                    r["task"],
+                    self.worker,
+                    branch=r["branch"],
+                    lease_seconds=self.lease,
+                    revision=r.get("revision"),
+                )
+                self._held_from(r, time)
+            elif holder != self.worker:
+                raise Refused("held-by", {"holder": holder})
+            elif due and slept:
+                self._renew(r)
         except SourceUnavailable as exc:
             self.unverified[r["workstream"]] = exc
             self._error(r, exc)
-        else:
-            if holder is None:
-                self.unclaimed.add(r["workstream"])
-            elif holder != self.worker:
-                raise Refused("held-by", {"holder": holder})
+            if due and r["state"] != "dead":
+                r["excused"] = True
+                self._stop(r)
+                self._state(r, "dead")
+        except Refused as exc:
+            if exc.reason != "already-done" or "evidence" not in r:
+                raise
+            # The source recorded the work as done, and only its answer was lost.
+            self._finished(r)
+            return
         if slept:
             r["changed"] = self.seconds
             if r["state"] == "quiet":
@@ -382,6 +422,8 @@ class Keeper:
         r["question"] = question
 
     def _visit(self, r, slept):
+        if r["state"] in FINAL:
+            return
         obs = self._observe(r)
         if obs.final:
             self._finish(r, obs)
@@ -391,6 +433,8 @@ class Keeper:
             r.update(progress=obs.progress, changed=self.seconds)
             # A ledger that sees the same note twice counts the run as not moving.
             r["note"] = f"progress {obs.progress[: defaults.MARK]}"
+        if obs.alive:
+            r.pop("excused", None)
         previous = r["state"]
         self._question(r, obs.question)
         held = not _accepted(r)
@@ -413,7 +457,12 @@ class Keeper:
             self._beat(r, waiting)
         age = self.seconds - r["changed"]
         if r["state"] == "dead":
-            self._restart(r, "dead")
+            self._restart(r, "claim-ended" if r.get("excused") else "dead")
+        elif self.seconds >= r["stop_at"]:
+            # Nothing renewed the claim, so this run ends before anyone else can start.
+            self._stop(r)
+            self._state(r, "dead")
+            self._restart(r, "no-progress")
         # A held run with no open question is waiting for nobody, so it is asked too.
         elif r["state"] in {"held", "working"} and age >= self.quiet and not slept:
             text = defaults.ASK_HELD if held else defaults.ASK
@@ -434,24 +483,32 @@ class Keeper:
             r["note"] = "closed without completion evidence"
             self._fail(r)
             return
-        evidence = f"Run {r['workstream']}: {obs.completed}"
         self._own(r)
-        self.source.done(r["task"], self.worker, evidence=evidence)
+        r["evidence"] = f"Run {r['workstream']}: {obs.completed}"
+        save(self.path, self.data)
+        self.source.done(r["task"], self.worker, evidence=r["evidence"])
+        self._finished(r)
+
+    def _finished(self, r):
         self._state(r, "finished")
-        self.event("finished", r, evidence=evidence)
+        self.event("finished", r, evidence=r["evidence"])
 
     def _fail(self, r):
-        if r["workstream"] not in self.unclaimed:
-            self._release(r, r["note"])
+        self._own(r)
+        self._release(r, r["note"])
         self._state(r, "failed")
         self.event("failure", r, branch=r["branch"], note=r["note"], restarts=r["restarts"])
 
     def _restart(self, r, why):
         name = r["workstream"]
-        if r["restarts"] >= self.maximum:
+        # A run stopped only because its claim could not be renewed did nothing wrong.
+        spent = why != "claim-ended"
+        if spent and r["restarts"] >= self.maximum:
             self._fail(r)
             return
         self._own(r)
+        if self.seconds >= r["stop_at"] - self.lease / 2:
+            self._renew(r)
         with self._step(r, "resume"):
             try:
                 self.driver.resume(name)
@@ -461,14 +518,16 @@ class Keeper:
                     raise
                 self._finish(r, obs)
                 return
-        r["restarts"] += 1
+        r["restarts"] += spent
         self._state(r, "held" if hold_state(Path(r["run_root"])) == "held" else "working")
         self.event("restart", r, attempt=r["restarts"], why=why)
         self._deliver(r, reminder(self.home / defaults.HANDOVER / name, r["order"]))
 
     def _fill(self, ready: Sequence[Task]) -> None:
         foreign = self.driver.foreign()
-        for task in ready:
+        # A claim whose answer was lost comes first: nobody offers its task again.
+        asked = [Task.unpacked(p["task"]) for p in self.pending.values() if not p["note"]]
+        for task in [*asked, *ready]:
             if self.blocked or self.offline:
                 break
             if any(r["task"] == task.id for r in self.runs.values()):
@@ -496,30 +555,60 @@ class Keeper:
                 self._error(row, exc)
                 continue
             branch = defaults.BRANCH_PREFIX + task.workstream
-            try:
-                self.source.claim(
-                    task.id,
-                    self.worker,
-                    branch=branch,
-                    lease_seconds=self.lease,
-                    revision=task.revision,
-                )
-            except Refused:
+            time = self.clock().timestamp()
+            if not self._claim(task, branch):
                 continue
             try:
-                self._start(task, row, branch, contents)
+                self._start(task, row, branch, contents, time)
                 if park and row["state"] in {"held", "waiting"}:
                     self._state(park, "parked")
                     self.event("parked", park)
             except Refused as exc:
                 self._once("start-refused", row, reason=exc.reason, **exc.detail)
-                self._release(row, exc.reason)
+                self._give_back(task.id, exc.reason)
             except Exception as exc:
                 self._error(row, exc)
                 if task.workstream not in self.runs:
-                    self._release(row, "start failed")
+                    self._give_back(task.id, "start failed")
 
-    def _start(self, task, r, branch, contents):
+    def _claim(self, task, branch):
+        """Claim one task, first noting it down in case the answer never comes."""
+        repeated = task.id in self.pending
+        self.pending[task.id] = dict(task=task.packed(), branch=branch, note=None)
+        save(self.path, self.data)
+        try:
+            self.source.claim(
+                task.id,
+                self.worker,
+                branch=branch,
+                lease_seconds=self.lease,
+                revision=task.revision,
+            )
+        except Refused as exc:
+            if repeated and exc.detail.get("holder") == self.worker:
+                self.source.beat(task.id, self.worker, note="held")
+                return True
+            if repeated:
+                self._give_back(task.id, exc.reason)
+            else:
+                del self.pending[task.id]
+            return False
+        return True
+
+    def _give_back(self, key, note):
+        """Release a claim that starts nothing. It stays noted until the source confirms."""
+        self.pending[key]["note"] = note
+        save(self.path, self.data)
+        try:
+            if self.source.holder(key) == self.worker:
+                branch = self.pending[key]["branch"]
+                self.source.release(key, self.worker, note=note, branch=branch)
+        except Refused:
+            pass
+        del self.pending[key]
+        save(self.path, self.data)
+
+    def _start(self, task, r, branch, contents, time):
         name = task.workstream
         r.update(
             branch=branch,
@@ -536,13 +625,16 @@ class Keeper:
         )
         with self._step(r, "prepare"):
             file, repo = prepare(self.home, task, contents, branch)
+        self._held_from(r, time)
         self.runs[name] = r
+        asked = self.pending.pop(task.id)
         save(self.path, self.data)
         try:
             with self._step(r, "start"):
                 self.driver.start(name, task_file=file, repo=repo)
         except Exception:
             del self.runs[name]
+            self.pending[task.id] = asked
             save(self.path, self.data)
             raise
         Path(r["run_root"]).mkdir(parents=True, mode=0o700, exist_ok=True)

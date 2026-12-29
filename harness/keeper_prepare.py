@@ -28,6 +28,24 @@ def hold_state(run_root: Path) -> str:
     return state
 
 
+def lease_path(root: Path) -> Path:
+    return root.parent.parent / defaults.LEASES / (root.name + ".json")
+
+
+def set_stop_at(root: Path, time: float) -> None:
+    """Tell the run's own watcher when to stop it, so no keeper has to be running then."""
+    path = lease_path(root)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    save(path, {"stop_at": time})
+
+
+def claim_ending(root: Path, time: float) -> bool:
+    """Whether a keeper started this run and its claim is about to lapse."""
+    return root.parent.name == defaults.RUNS and time >= read(lease_path(root), {}).get(
+        "stop_at", float("inf")
+    )
+
+
 def checked(task: Task, names: Collection[str]) -> dict[str, bytes]:
     if not task.approval or not (task.approval.get("by") or "").strip():
         raise Refused("no-approval")

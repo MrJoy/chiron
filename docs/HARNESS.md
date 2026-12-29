@@ -1471,9 +1471,20 @@ A run that is waiting tells the ledger what it waits for, so it never looks idle
 
 Keep the tasks file beside its writable claim records. Each pass reads the current
 owner without extending the lease. If another worker takes over, the keeper
-stops its local run and preserves the work. An expired lease alone or a source
-outage does not trigger a stop. A run is restarted only under its claim: a lapsed one
-is taken back on the same terms first, and during an outage the run stays down.
+stops its local run and preserves the work.
+
+A claim lasts an hour from the last progress or declared wait. A run stops two minutes
+before its claim can end, so that nobody else can start the task while it still runs.
+The run's own watcher stops it when no keeper is there to do so. A source that stays
+out of reach for most of an hour therefore stops the builds that depend on it. They
+carry on once it answers and the claim is confirmed, and that restart is not counted.
+A run that shows no progress for the whole hour is stopped too, and that one is counted.
+A machine that sleeps past the end of a claim stops the run within seconds of waking.
+Nothing runs while it sleeps, so two copies can overlap only in those seconds.
+
+The keeper notes each claim before it asks for it. If the answer is lost, the next pass
+asks for the same claim again, then starts the task or hands it back.
+A run is restarted only under its claim: a lapsed one is taken back on the same terms first.
 A task is done only when its required checks are green. A run closed without that
 gives its task back, and nothing that depends on it starts. Use a separate durable home per keeper and work source.
 The default is `~/.local/state/factory/keeper`. Set `FACTORY_KEEPER_HOME` or pass

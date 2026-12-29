@@ -309,8 +309,11 @@ def _validator_terminal(
 ) -> tuple[str, dict[str, Any]] | None:
     """Call under lifecycle custody so a handoff cannot race a terminal decision."""
     if not kickoff:
-        return ("validator-exited", {"validator": native}) if (
-            native is not None and not _alive(native, table)
+        # Once a keeper's claim lapses another machine may start the same task. This watcher
+        # stops the run first, even with no keeper running, and leaves it resumable.
+        keeper = importlib.import_module("harness.keeper_prepare")
+        return ("validator-exited", {"validator": native}) if native is not None and (
+            not _alive(native, table) or keeper.claim_ending(root, time.time())
         ) else None
     inbox = importlib.import_module("harness.inbox_wake")
     if inbox.stopped(root):

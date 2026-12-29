@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from factory_runtime.storage import run_storage_lock
-from harness import lane_watchdog, run_lifecycle, run_record
+from harness import keeper_prepare, lane_watchdog, run_lifecycle, run_record
 
 BASE = Path(__file__).resolve().parents[1]
 URL = "https://github.com/example/project/pull/17"
@@ -69,7 +69,7 @@ def test_green_requires_exact_head_and_complete_checks(tmp_path, monkeypatch, fi
     assert bool(run_lifecycle.green(tmp_path)) == should_stop
 
 
-@pytest.mark.parametrize("trigger", ["exit", "green", "merged"])
+@pytest.mark.parametrize("trigger", ["exit", "green", "merged", "claim-ended"])
 def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
     if not shutil.which("tmux"):
         pytest.skip("tmux unavailable")
@@ -154,6 +154,7 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
         gh.chmod(0o700)
         monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
         run_lifecycle.track(first, URL, HEAD, ("CI/verify",) if trigger == "merged" else ())
+        keeper_prepare.set_stop_at(first, time.time() + 600)
         monitor = watcher()
         if trigger == "merged":
             wait_until(gh_polled.is_file)
@@ -173,13 +174,17 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
         with run_storage_lock(first, shared=True):
             if trigger == "exit":
                 os.kill(v, 15)
+            elif trigger == "claim-ended":
+                # No keeper is running to stop it, and its Validator is alive and well.
+                keeper_prepare.set_stop_at(first, time.time())
             else:
                 green_ready.touch()
 
             report = wait_until(stopped)
         monitor.join(timeout=2)
         assert not monitor.is_alive()
-        assert report["outcome"] == ("incomplete" if trigger == "exit" else "ci-green")
+        unfinished = trigger in ("exit", "claim-ended")
+        assert report["outcome"] == ("incomplete" if unfinished else "ci-green")
         assert tmux(doc, "has-session", "-t", f"={first.name}").returncode != 0
         assert tmux(sibling, "has-session", "-t", f"={other.name}").returncode == 0
         table = lane_watchdog.process_snapshot()

@@ -28,6 +28,7 @@ class Service:
         self.claims: dict[str, dict] = {}
         self.calls: list[tuple[str, dict | None, str | None]] = []
         self.override: tuple[int, dict] | None = None
+        self.drop: str | None = None
 
     def answer(self, path: str, body: dict | None) -> tuple[int, dict]:
         if self.override:
@@ -68,6 +69,10 @@ def service():
             path = self.path.removeprefix("/v1/")
             state.calls.append((path, body, self.headers.get("Authorization")))
             status, reply = state.answer(path, body)
+            if state.drop == path:
+                # The request took effect, and the connection closes with no answer.
+                state.drop = None
+                return
             data = json.dumps(reply).encode()
             self.send_response(status)
             if status == 302:
@@ -189,6 +194,21 @@ def test_an_offer_that_moved_before_the_claim_starts_nothing(world, service, sou
     keeper.tick()
     assert world.driver.started == []
     assert service.claims == {}
+
+
+def test_a_claim_whose_answer_is_lost_still_becomes_one_run(world, service, source):
+    """The ledger holds the task for this machine and stops offering it, so only asking
+    for the same claim again can find it."""
+    offer(world, service, "one")
+    service.drop = "claim"
+    keeper = world.keeper(source=source)
+    keeper.tick()
+    assert (set(service.claims), world.driver.started) == ({"one"}, [])
+    keeper.tick()
+    keeper.tick()
+    assert world.driver.started_names() == ["one"]
+    first, second = service.bodies("claim")
+    assert first == second
 
 
 def test_each_piece_of_progress_reads_as_new_to_the_ledger(world, service, source):
