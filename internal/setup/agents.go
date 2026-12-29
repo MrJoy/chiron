@@ -402,9 +402,24 @@ func writePromptFiles(env *Env, dir, argToken, host string) error {
 	return nil
 }
 
-func promptsPresent(dir string) bool {
+// Role loaders name the checkout twice. The generated /factory skill lives
+// outside it and has no FACTORY_HOME line.
+func loaderPresent(path string, p FactoryPrompt, o Options) bool {
+	if p.Path != nil {
+		return Exists(path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	body := string(data)
+	return strings.Contains(body, "Read "+p.resolve(o)+" in full") &&
+		strings.Contains(body, "$FACTORY_HOME on this machine is "+o.FactoryDir()+".\n")
+}
+
+func promptsPresent(dir string, o Options) bool {
 	for _, p := range FactoryPrompts {
-		if !Exists(filepath.Join(dir, p.Name+".md")) {
+		if !loaderPresent(filepath.Join(dir, p.Name+".md"), p, o) {
 			return false
 		}
 	}
@@ -425,9 +440,9 @@ func writeSkillDirs(env *Env, dir, host string) error {
 	return nil
 }
 
-func skillDirsPresent(dir string) bool {
+func skillDirsPresent(dir string, o Options) bool {
 	for _, p := range FactoryPrompts {
-		if !Exists(filepath.Join(dir, p.Name, "SKILL.md")) {
+		if !loaderPresent(filepath.Join(dir, p.Name, "SKILL.md"), p, o) {
 			return false
 		}
 	}
@@ -475,7 +490,7 @@ func configureClaude(_ context.Context, env *Env, a *Agent) error {
 func configuredClaude(env *Env, a *Agent) bool {
 	o := env.Opts
 	commands, settings, mcp := claudePaths(o)
-	if factoryReady(o) && (!promptsPresent(commands) || !loaderNamesHost(o, a) || !hasAllowRules(settings, claudeAllowRules(o))) {
+	if factoryReady(o) && (!promptsPresent(commands, o) || !loaderNamesHost(o, a) || !hasAllowRules(settings, claudeAllowRules(o))) {
 		return false
 	}
 	if len(mcpServers(o)) > 0 {
@@ -645,7 +660,7 @@ func codexConfigHas(config, table, key string, want ...string) bool {
 func configuredCodex(env *Env, a *Agent) bool {
 	o := env.Opts
 	skills, config := codexPaths(o)
-	if factoryReady(o) && (!skillDirsPresent(skills) || !loaderNamesHost(o, a)) {
+	if factoryReady(o) && (!skillDirsPresent(skills, o) || !loaderNamesHost(o, a)) {
 		return false
 	}
 	if len(mcpServers(o)) > 0 {
@@ -695,7 +710,7 @@ func configureOpenCode(_ context.Context, env *Env, a *Agent) error {
 func configuredOpenCode(env *Env, _ *Agent) bool {
 	o := env.Opts
 	commands, config := opencodePaths(o)
-	if factoryReady(o) && !promptsPresent(commands) {
+	if factoryReady(o) && !promptsPresent(commands, o) {
 		return false
 	}
 	if len(mcpServers(o)) > 0 {
@@ -743,7 +758,7 @@ func configurePiLike(env *Env, root, mcpFile, host string) error {
 func configuredPiLike(env *Env, a *Agent, root, mcpFile string) bool {
 	o := env.Opts
 	prompts, mcp := piLayout(o, root, mcpFile)
-	if factoryReady(o) && (!promptsPresent(prompts) || !loaderNamesHost(o, a)) {
+	if factoryReady(o) && (!promptsPresent(prompts, o) || !loaderNamesHost(o, a)) {
 		return false
 	}
 	if len(mcpServers(o)) > 0 {
@@ -814,7 +829,7 @@ func configureAntigravity(_ context.Context, env *Env, a *Agent) error {
 func configuredAntigravity(env *Env, a *Agent) bool {
 	o := env.Opts
 	skills, mcp := antigravityPaths(o)
-	if factoryReady(o) && (!skillDirsPresent(skills) || !loaderNamesHost(o, a) || !hasAllowRules(antigravitySettingsPath(o), antigravityAllowRules(o))) {
+	if factoryReady(o) && (!skillDirsPresent(skills, o) || !loaderNamesHost(o, a) || !hasAllowRules(antigravitySettingsPath(o), antigravityAllowRules(o))) {
 		return false
 	}
 	if len(mcpServers(o)) > 0 {

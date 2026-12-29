@@ -119,6 +119,53 @@ func TestPiMCPServersMergeIntoMCPJSON(t *testing.T) {
 	}
 }
 
+func TestAgentLoadersFollowCodeDir(t *testing.T) {
+	for _, id := range []AgentID{AgentCodex, AgentOpenCode} {
+		t.Run(string(id), func(t *testing.T) {
+			env := testEnv(t, Options{Components: []Component{ComponentFactory}})
+			a, _ := agentByID(id)
+			step := agentConfigureStep{agent: a}
+			ctx := context.Background()
+			check := func(want Status) {
+				t.Helper()
+				got, _, err := step.Check(ctx, env)
+				must(t, err)
+				if got != want {
+					t.Fatalf("check for %s got %v, want %v", env.Opts.FactoryDir(), got, want)
+				}
+			}
+
+			must(t, step.Apply(ctx, env))
+			check(StatusDone)
+			old := env.Opts.FactoryDir()
+			env.Opts.CodeDir = filepath.Join(env.Opts.Home, "other")
+			check(StatusMissing)
+			must(t, step.Apply(ctx, env))
+
+			skills, _ := codexPaths(env.Opts)
+			commands, _ := opencodePaths(env.Opts)
+			for _, p := range FactoryPrompts {
+				if p.Path != nil {
+					continue
+				}
+				path := filepath.Join(commands, p.Name+".md")
+				if id == AgentCodex {
+					path = filepath.Join(skills, p.Name, "SKILL.md")
+				}
+				if FileContains(path, old) || !FileContains(path, p.resolve(env.Opts)) ||
+					!FileContains(path, "$FACTORY_HOME on this machine is "+env.Opts.FactoryDir()+".") {
+					t.Errorf("%s does not point to the new checkout", path)
+				}
+			}
+			before := snapshot(t, env.Opts.Home)
+			check(StatusDone)
+			if snapshot(t, env.Opts.Home) != before {
+				t.Fatal("checking the same checkout changed files")
+			}
+		})
+	}
+}
+
 func TestPromptLoadersPointAtCheckout(t *testing.T) {
 	o := allComponents()
 	o.Agents = []AgentID{AgentCodex}
