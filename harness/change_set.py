@@ -1,0 +1,82 @@
+"""Track joint readiness across pinned pull requests without granting merge authority."""
+
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
+from graphlib import TopologicalSorter
+
+
+@dataclass(frozen=True)
+class Member:
+    name: str
+    commit: str
+    depends_on: tuple[str, ...] = ()
+    interfaces: tuple[str, ...] = ()
+    ready: bool = False
+    stale: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("missing member name")
+        if not isinstance(self.commit, str) or not re.fullmatch(
+            r"[0-9a-f]{40}(?:[0-9a-f]{24})?", self.commit
+        ) or not self.commit.strip("0"):
+            raise ValueError("expected a full nonzero Git object ID")
+        if type(self.ready) is not bool or type(self.stale) is not bool:
+            raise ValueError("review flags must be boolean")
+        for paths in (self.depends_on, self.interfaces):
+            if not isinstance(paths, tuple) or any(
+                not isinstance(item, str) or not item.strip() for item in paths
+            ):
+                raise ValueError("expected a tuple of nonempty strings")
+
+
+@dataclass(frozen=True)
+class ChangeSet:
+    members: tuple[Member, ...]
+
+    def __post_init__(self) -> None:
+        by_name = {member.name: member for member in self.members}
+        if not by_name or len(by_name) != len(self.members):
+            raise ValueError("expected a nonempty set of unique members")
+        graph = TopologicalSorter[str]()
+        for member in self.members:
+            for dependency in member.depends_on:
+                if dependency not in by_name:
+                    raise ValueError(f"unknown member: {dependency}")
+            graph.add(member.name, *member.depends_on)
+        # static_order raises CycleError (a ValueError) before publishing the record.
+        ordered = tuple(by_name[name] for name in graph.static_order())
+        object.__setattr__(self, "members", ordered)
+
+    @property
+    def ready(self) -> bool:
+        return all(member.ready and not member.stale for member in self.members)
+
+    def _lookup(self, name: str) -> Member:
+        for member in self.members:
+            if member.name == name:
+                return member
+        raise ValueError(f"unknown member: {name}")
+
+    def advance(self, name: str, commit: str, changed_files: Iterable[str]) -> "ChangeSet":
+        """Repin one member using the complete diff from its previous commit."""
+        old = self._lookup(name)
+        if commit == old.commit:
+            raise ValueError("expected a new commit")
+        if isinstance(changed_files, str):
+            raise ValueError("expected a collection of paths")
+        shared = not set(old.interfaces).isdisjoint(changed_files)
+        updated = replace(old, commit=commit, ready=False, stale=False)
+        return ChangeSet(tuple(
+            updated if member == old else replace(member, stale=True) if shared else member
+            for member in self.members
+        ))
+
+    def record_review(self, name: str, commit: str, *, ready: bool) -> "ChangeSet":
+        """Apply a fresh assessment against this snapshot only."""
+        old = self._lookup(name)
+        if commit != old.commit:
+            raise ValueError("review does not match pinned commit")
+        updated = replace(old, ready=ready, stale=False)
+        return ChangeSet(tuple(updated if m == old else m for m in self.members))
