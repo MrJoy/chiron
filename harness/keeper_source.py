@@ -95,6 +95,8 @@ class Task:
 
 
 class WorkSource(Protocol):
+    # Whether finishing takes receipts for the exact commit.
+    receipts: bool
     # Which ledger this is, so that no task of another one is taken for this one's.
     identity: str
 
@@ -135,6 +137,10 @@ class WorkSource(Protocol):
         self, task_id: str, worker: str, *, note: str, branch: str, stopped: str | None = None
     ) -> None:
         """Hand a task back. A kept claim needs the name of its run, verified as stopped."""
+        ...
+
+    def draft(self, task_id: str, worker: str, *, commit: str, link: str | None) -> None:
+        """Say which commit the holder's work stands at. Saying it again changes nothing."""
         ...
 
     def done(
@@ -204,6 +210,8 @@ def _task(row: dict, completion: str | None) -> Task:
 
 
 class FileSource:
+    receipts = False
+
     def __init__(self, path: Path, *, clock: Callable[[], datetime] = now) -> None:
         self.path = path.resolve()
         self.clock = clock
@@ -407,6 +415,9 @@ class FileSource:
             glass = record.get("break_glass", [])
             record.clear()
             record.update(note=note, branch=branch, stopped=stopped, break_glass=glass)
+
+    def draft(self, task_id: str, worker: str, *, commit: str, link: str | None) -> None:
+        """The file keeps no receipts. The run's record names its pull request."""
 
     def done(
         self, task_id: str, worker: str, *, evidence: str, stopped: str | None = None,

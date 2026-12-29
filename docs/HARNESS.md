@@ -1472,16 +1472,46 @@ read. Where it is mounted elsewhere, add `folders`, such as
 A claim names the whole offer, so a task that changed since it was read starts nothing.
 A run that is waiting tells the ledger what it waits for, so it never looks idle.
 
-For Synedrion completion, the stopped run sends the exact full commit from its
-recorded CI evidence, matching its tracked pull request. Descriptive evidence
-alone never supplies that commit. Synedrion still requires its own matching
-draft and independent validation receipts; the keeper cannot supply those by
-reporting green checks. If the commit or those receipts are missing or rejected,
-the keeper reports the specific refusal, retains the claim, and does not mark
-the run finished or make the task available for another build. The local
-file source retains its existing completion-record format; a legacy record
-without typed metadata can remain descriptive, but contradictory present
-metadata holds either source under `completion-evidence-invalid`.
+Synedrion finishes a task by receipts for one exact commit. The keeper asks GitHub for the
+pull request again, and records a `draft` receipt with its head and link once GitHub shows
+the commit the run recorded. It does so for a pull request that awaits review too, so whoever
+validates or takes over knows the commit. If the head moved, nothing is recorded for either commit.
+Then it asks to finish the task with that commit. A receipt sent again after a restart or a lost
+answer is recorded once. The file source keeps no receipts, and completes as before.
+
+The keeper never gives the `validated` receipt. Synedrion takes that only from somebody who never
+held the task, and the keeper holds it for the whole run. It also starts the Validator, on its own
+account. A result under `validation/` is an unsigned file there that names no seat, so the keeper
+or a Coder could have written the same one. It is evidence to look at, and proves nothing about
+who checked the work. Until somebody else has validated the commit the task stays claimed and
+`undecided`, and no other build of it starts. `factory keeper list`, the `undecided` event and the
+ledger give the reason, and the event lists the results that the run kept for the commit:
+
+| Reason | What the run's own Validator recorded |
+| --- | --- |
+| `needs-independent-validation` | Its checks passed on this commit |
+| `validation-failed` | A check failed or timed out, and has not passed since |
+| `not-validated` | No check ran on this commit |
+| `validated-another-commit` | Checks ran, on other commits only |
+| `validation-unreadable` | A result is damaged, or a check was cut off before it wrote one |
+
+An independent validator needs its own caller name at the service, with a token that the keeper's
+account cannot read. That takes another account, another machine or a build system. It takes the
+commit from the task's draft, runs the jobs itself and sends `receipt/validated` with each job it
+ran. The keeper finishes the task at its next look, about a minute later. The receipt then proves
+that the holder of that token vouched for this commit. It does not prove that the jobs ran. Two
+tokens on one account would satisfy the ledger and separate nothing.
+
+`receipts-unsupported` means that the service is older than receipts. The build waits for the
+upgrade, and other work goes on. A record without a typed commit is held as `commit-needed`, and
+contradictory check evidence holds either source under `completion-evidence-invalid`.
+`contract-not-landed` and `coding-waits` mean that the ledger still wants the contract that the
+task changes or builds to. To give a held task up, use `factory keeper stop NAME`.
+
+One refusal hands the build back. `decision-changed` means that a question the task rests on was
+asked again after the run began, and Synedrion takes that work only from a later claim. The
+keeper releases the task and says `claim-lost`. The handover names the drafted commit and its
+pull request, and no keeper builds it again while that pull request is open or merged.
 
 Keep the tasks file beside its writable claim records. Once a claim has been written, a
 claim file that is missing counts as an outage, because it no longer says who has what.

@@ -1,4 +1,4 @@
-"""A stopped keeper passes typed CI commit evidence, never creates validation receipts.
+"""A stopped keeper passes typed CI commit evidence and drafts it, never validates it.
 
 Only an in-memory call double and scripted run observations; no network or worker.
 """
@@ -85,8 +85,11 @@ def mocked(tmp_path):
     return world, service, state, keeper
 
 
-@pytest.mark.parametrize("reason", ["no-draft", "wrong-commit", "not-validated", "commit-needed"])
-def test_a_missing_ledger_receipt_holds_the_stopped_run_until_accepted(mocked, reason):
+@pytest.mark.parametrize("reason", [
+    "no-draft", "wrong-commit", "not-validated", "commit-needed", "contract-not-landed",
+    "coding-waits",
+])
+def test_what_the_ledger_still_lacks_holds_the_stopped_run_until_accepted(mocked, reason):
     world, service, state, keeper = mocked
     state["deny"] = reason
     world.driver.finish("one")
@@ -99,7 +102,8 @@ def test_a_missing_ledger_receipt_holds_the_stopped_run_until_accepted(mocked, r
     assert (held["state"], held["reason"]) == ("undecided", reason)
     assert world.events("finished") == []
     assert service.bodies("release") == []
-    assert not any(path.startswith("receipt") for path, _, _ in service.calls)
+    assert {path for path, _, _ in service.calls if path.startswith("receipt")} == {
+        "receipt/draft"}
 
     # Only the mock ledger's decision changes. Chiron did not record validation.
     state["deny"] = None
