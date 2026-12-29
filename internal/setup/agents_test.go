@@ -180,6 +180,16 @@ func TestAgentLoadersFollowCodeDir(t *testing.T) {
 				"$FACTORY_HOME on this machine is "+old, 1)
 			must(t, os.WriteFile(path, []byte(stale), 0o644))
 			check(StatusMissing)
+
+			stale = strings.ReplaceAll(crlf, env.Opts.FactoryDir(), old)
+			commented := stale + "\r\n<!--\r\n" + crlf + "-->\r\n"
+			must(t, os.WriteFile(path, []byte(commented), 0o644))
+			check(StatusMissing)
+			must(t, step.Apply(ctx, env))
+			check(StatusDone)
+			if FileContains(path, old) {
+				t.Fatal("stale instructions survived repair")
+			}
 		})
 	}
 }

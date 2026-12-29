@@ -413,6 +413,17 @@ func loaderPresent(path string, p FactoryPrompt, o Options) bool {
 		return false
 	}
 	body := strings.ReplaceAll(string(data), "\r\n", "\n")
+	// A commented copy of the current instructions cannot validate a stale loader.
+	var active strings.Builder
+	for {
+		before, comment, found := strings.Cut(body, "<!--")
+		active.WriteString(before)
+		if !found {
+			break
+		}
+		_, body, _ = strings.Cut(comment, "-->")
+	}
+	body = active.String()
 	return strings.Contains(body, "Read "+p.resolve(o)+" in full") &&
 		strings.Contains(body, "$FACTORY_HOME on this machine is "+o.FactoryDir()+".\n")
 }
