@@ -21,7 +21,7 @@ from harness import (
     seat_attention,
 )
 from harness import keeper_settings as defaults
-from harness.keeper_source import now, read, stamp
+from harness.keeper_source import read
 from harness.native_session import Journal
 
 
@@ -240,27 +240,7 @@ class FactoryDriver:
             return  # Nothing launches before the record is written.
         root, doc = run_record.load(self.runs, name)
         with run_storage_lock(root, lifecycle=True):
-            table = lane_watchdog.process_snapshot()
-            if table is None:
-                raise RuntimeError("cannot verify run processes")
-            owned = run_lifecycle._owned(root, doc, table)
-            identity = run_lifecycle._validator(root)
-            if identity and run_lifecycle._alive(identity, table):
-                owned = lane_watchdog.process_tree(table, [*owned, identity])
-            terminal = read(
-                root / run_lifecycle.TERMINAL,
-                dict(
-                    reason="validator-exited",
-                    outcome="incomplete",
-                    observed_at=stamp(now()),
-                    teardown="pending",
-                ),
-            )
-            terminal["owned"] = lane_watchdog.process_tree(
-                table, [*terminal.get("owned", []), *owned]
-            )
-            run_lifecycle.store(root / run_lifecycle.TERMINAL, terminal)
-            run_lifecycle._retire(root, doc, terminal)
+            run_lifecycle.stop_unfinished(root, doc)
 
     def foreign(self) -> int:
         # Read the kernel socket list without connecting to another run's server.

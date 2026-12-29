@@ -39,6 +39,11 @@ def set_stop_at(root: Path, time: float) -> None:
     save(path, {"stop_at": time})
 
 
+def claimed(root: Path) -> bool:
+    """Whether a keeper started this run under a claim that can end."""
+    return root.parent.name == defaults.RUNS and lease_path(root).is_file()
+
+
 def claim_ending(root: Path, time: float) -> bool:
     """Whether a keeper started this run and its claim is about to lapse."""
     return root.parent.name == defaults.RUNS and time >= read(lease_path(root), {}).get(

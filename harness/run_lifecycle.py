@@ -8,8 +8,11 @@ import json
 import math
 import os
 import re
+import secrets
+import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -25,6 +28,8 @@ run_record = importlib.import_module("harness.run_record")
 TERMINAL = "lifecycle-terminal.json"
 TRACK = "lifecycle-pr.json"
 VALIDATOR_MODE = "validator-mode.json"
+GUARD = "startup-guard.json"
+GUARD_READY_SECONDS = 60
 PR_URL = re.compile(r"https://github\.com/[^/]+/[^/]+/pull/[1-9][0-9]*")
 SHA = re.compile(r"[0-9a-f]{40}")
 
@@ -303,10 +308,45 @@ def _retire(root: Path, doc: dict[str, Any], terminal: dict[str, Any]) -> None:
     store(root / TERMINAL, {**terminal, "teardown": "stopped"})
 
 
+def _processes() -> dict[int, dict[str, Any]]:
+    table = lane_watchdog.process_snapshot()
+    if table is None:
+        raise RuntimeError("cannot verify run processes")
+    return table
+
+
+def _live(root: Path, doc: dict[str, Any],
+          table: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every process of this run still going, its seats' and its Validator's."""
+    owned = _owned(root, doc, table)
+    identity = _validator(root)
+    if identity and _alive(identity, table):
+        owned = lane_watchdog.process_tree(table, [*owned, identity])
+    return owned
+
+
+def stop_unfinished(root: Path, doc: dict[str, Any]) -> None:
+    """Stop a run so that it can be resumed. Returns only once nothing of it is left."""
+    table = _processes()
+    owned = _live(root, doc, table)
+    path = root / TERMINAL
+    terminal = run_record.read_json(path) if path.exists() else {
+        "reason": "validator-exited", "outcome": "incomplete",
+        "observed_at": dt.datetime.now(dt.UTC).isoformat(), "teardown": "pending",
+    }
+    terminal["owned"] = lane_watchdog.process_tree(table, [*terminal.get("owned", []), *owned])
+    store(path, terminal)
+    _retire(root, doc, terminal)
+
+
 def claim_ending(root: Path) -> bool:
     """Once a keeper's claim lapses, another machine may start the same task."""
     keeper = importlib.import_module("harness.keeper_prepare")
     return keeper.claim_ending(root, time.time())
+
+
+def claimed(root: Path) -> bool:
+    return importlib.import_module("harness.keeper_prepare").claimed(root)
 
 
 def _validator_terminal(
@@ -735,5 +775,98 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
         time.sleep(interval)
 
 
+
+class StartupGuard:
+    """The starter's side of the process that watches a keeper's run from before its first seat.
+
+    A keeper can be killed, or hang, between opening a seat and handing the run to a watcher.
+    Its claim then lapses and another machine starts the same task. So the watcher comes first:
+    no seat opens until it has answered, and it becomes the run's ordinary watcher at the end."""
+
+    def __init__(self, root: Path, spawn: Any) -> None:
+        # The newest start owns the run. An earlier start's guard sees this and leaves.
+        token = secrets.token_hex(16)
+        store(root / GUARD, {"token": token})
+        self.channel, theirs = socket.socketpair()
+        with theirs:
+            self.process = spawn(["--guard", str(theirs.fileno()), str(os.getpid()), token],
+                                 pass_fds=(theirs.fileno(),))
+        self.channel.settimeout(GUARD_READY_SECONDS)
+        try:
+            ready = self.channel.recv(1)
+        except OSError:
+            ready = b""
+        if not ready:
+            self.close()
+            raise ValueError("the run's watcher did not start; nothing was started")
+
+    def check(self) -> None:
+        if self.process.poll() is not None:
+            raise ValueError("the run's watcher ended during startup")
+
+    def hand_over(self) -> None:
+        self.channel.sendall(b"w")
+
+    def close(self) -> None:
+        self.channel.close()
+
+
+def guard(root: Path, channel: socket.socket, starter: int, token: str,
+          *, interval: float = 0.5) -> None:
+    """Watch a start from outside it, then the run. Stop what it opened if it dies or overstays."""
+    root, doc = run_record.load(root.parent, root.name)
+    channel.sendall(b"r")
+    starting = True  # the starter holds the run's locks for exactly this long
+    swept = False
+    said = ""
+    while True:
+        try:
+            if starting and select.select([channel], [], [], interval)[0]:
+                word = channel.recv(1)
+                if word and not swept and not claim_ending(root):
+                    watch(root)
+                    return
+                starting = starting and bool(word)
+            elif not starting:
+                time.sleep(interval)
+            if not (root / "harness.json").is_file() or (
+                    run_record.read_json(root / GUARD)["token"] != token):
+                return
+            orphaned = os.getppid() != starter
+            ending = claim_ending(root)
+            if orphaned or ending:
+                if _live(root, doc, _processes()):
+                    swept = True
+                    _sweep(root, doc, token, waiting=not starting or orphaned)
+                # A tmux command its starter left behind can still open a seat. Keep looking
+                # until the claim ends, and for as long as the starter is in there.
+                elif ending and (orphaned or not starting):
+                    return
+            elif not starting and (root / TERMINAL).exists() and (
+                    run_record.read_json(root / TERMINAL)["teardown"] == "stopped"):
+                return  # the start failed and its keeper stopped what it had opened
+        except (OSError, ValueError, KeyError, RuntimeError,
+                subprocess.SubprocessError) as error:
+            # It never gives up, so it says each thing once.
+            if said != (said := f"lifecycle: startup guard: {type(error).__name__}: {error}"):
+                print(said, file=sys.stderr, flush=True)
+            time.sleep(interval)
+
+
+def _sweep(root: Path, doc: dict[str, Any], token: str, *, waiting: bool) -> None:
+    if not waiting:
+        # The starter still holds the locks, so no other start can be under way, and a
+        # starter that hangs would hold them for ever.
+        stop_unfinished(root, doc)
+        return
+    with run_storage_lock(root, lifecycle=True):
+        if run_record.read_json(root / GUARD)["token"] == token:
+            stop_unfinished(root, doc)
+
+
 if __name__ == "__main__":
-    watch(Path(sys.argv[1]))
+    if sys.argv[1] == "--guard":
+        guard(Path(sys.argv[5]), socket.socket(fileno=int(sys.argv[2])), int(sys.argv[3]),
+              sys.argv[4])
+    else:
+        watch(Path(sys.argv[1]))

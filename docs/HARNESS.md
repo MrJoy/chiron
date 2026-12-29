@@ -1491,8 +1491,10 @@ A run is started or restarted only under a claim renewed just before, after any 
 clone, and startup looks at the claim again as it opens each seat. A launch that outlasts
 its claim is stopped. A lapsed claim is taken back on the same terms first.
 A task is handed back only once its run has verifiably stopped, also after a failed start.
-A run whose keeper ended while starting it is stopped and started again on the next pass.
-Until then it has no watcher, so run the keeper as a service that comes back by itself.
+The run's watcher is there before its first seat opens, and no seat opens without it. If the
+keeper dies during a start, the watcher stops what was opened. If the keeper hangs there, the
+watcher stops it two minutes before the claim ends. When the keeper comes back, it starts the
+run again, and that restart is not counted.
 A task is done only when its required checks are green. A run closed without that
 gives its task back, and nothing that depends on it starts. Use a separate durable home per keeper and work source.
 The default is `~/.local/state/factory/keeper`. Set `FACTORY_KEEPER_HOME` or pass

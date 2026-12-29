@@ -1980,7 +1980,33 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             dispatch.terminal = None
             print(f"Factory {run}: resuming a run its Validator left incomplete", file=sys.stderr)
     launched: list[str] = []
+
+    def watcher(words: list[str] | None = None, **options: Any) -> subprocess.Popen:
+        # The host watcher stays outside tmux so it can verify teardown after the session
+        # disappears. It inherits GitHub access and Factory telemetry settings.
+        lifecycle_env = {key: os.environ[key] for key in (
+            "HOME", "USER", "PATH", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME",
+            "GH_CONFIG_DIR", *GITHUB_ENV, *CA_ENV, *OTEL_ENV,
+            # A kickoff Validator's human is told through the desktop session.
+            "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
+        ) if key in os.environ}
+        lifecycle_env.update(FACTORY_TMUX=tmux[0], PYTHONPATH=str(home))
+        fd = os.open(root / "lifecycle.log", os.O_CREAT | os.O_APPEND | os.O_WRONLY
+                     | os.O_NOFOLLOW, 0o600)
+        try:
+            return subprocess.Popen(
+                [sys.executable, "-m", "harness.run_lifecycle", *(words or []), str(root)],
+                cwd=home, env=lifecycle_env, stdin=subprocess.DEVNULL, stdout=fd,
+                stderr=fd, start_new_session=True, **options,
+            )
+        finally:
+            os.close(fd)
+
+    startup = None
     try:
+        # A keeper that dies during this start must not leave seats that nobody would stop.
+        if not only and lifecycle.claimed(root):
+            startup = lifecycle.StartupGuard(root, watcher)
         if not only and not kickoff:
             if kept := importlib.import_module("harness.inbox_wake").reopen(root):
                 print(f"Factory {run}: inbox polling resumes; the earlier stop is kept as "
@@ -2029,6 +2055,8 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             # The checks above can take minutes. A keeper's claim must still be good here.
             if lifecycle.claim_ending(root):
                 raise ValueError("the keeper's claim on this run is ending; nothing was started")
+            if startup:
+                startup.check()
             creating = not created
             subprocess.run(
                 [*tmux, *args, "-n", role, "-c", doc["repository"], *otel_args, shell_command,
@@ -2079,26 +2107,13 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             # The host watcher is still running.
             print(f"Factory {run}: the {only} seat started again in the run's session")
             return
-        # The host watcher stays outside tmux so it can verify teardown after the session
-        # disappears. It inherits GitHub access and Factory telemetry settings.
+        if startup:
+            startup.check()
         if (root / "orchestrator-process.json").is_file():
-            lifecycle_env = {key: os.environ[key] for key in (
-                "HOME", "USER", "PATH", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME",
-                "GH_CONFIG_DIR", *GITHUB_ENV, *CA_ENV, *OTEL_ENV,
-                # A kickoff Validator's human is told through the desktop session.
-                "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
-            ) if key in os.environ}
-            lifecycle_env.update(FACTORY_TMUX=tmux[0], PYTHONPATH=str(home))
-            fd = os.open(root / "lifecycle.log", os.O_CREAT | os.O_APPEND | os.O_WRONLY
-                         | os.O_NOFOLLOW, 0o600)
-            try:
-                subprocess.Popen(
-                    [sys.executable, "-m", "harness.run_lifecycle", str(root)],
-                    cwd=home, env=lifecycle_env, stdin=subprocess.DEVNULL, stdout=fd,
-                    stderr=fd, start_new_session=True,
-                )
-            finally:
-                os.close(fd)
+            if startup:
+                startup.hand_over()
+            else:
+                watcher()
         # This marker only selects the printed hint; startup still uses the recorded tmux.
         if os.environ.get("FACTORY_ATTACH_VIA_CLI") == "1":
             hint = ["env", f"FACTORY_TMUX={tmux[0]}", "factory", "attach", run,
@@ -2172,6 +2187,9 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             message(root, "validator", "host", notice, log=doc["log"])
             raise ValueError(notice) from None
         raise
+    finally:
+        if startup:
+            startup.close()
 
 
 def _session_state(tmux: list[str], run: str, env: dict[str, str]) -> str:
