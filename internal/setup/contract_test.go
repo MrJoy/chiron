@@ -106,6 +106,18 @@ func TestFactoryContractWarnsWhenLocationNameGone(t *testing.T) {
 	}
 }
 
+// --tooling-devshell-ref can name a devshell from before its flake named the
+// default environment.
+func TestDevshellContractPassesOnTheOlderFlake(t *testing.T) {
+	env := testEnv(t, allComponents())
+	tree := goodDevshellTree()
+	tree["flake.nix"] = "default = pkgs.buildEnv { }; kindex"
+	writeTree(t, env.Opts.DevshellDir(), tree)
+	if st, detail, _ := (&contractStep{c: devshellContract()}).Check(context.Background(), env); st != StatusDone {
+		t.Fatalf("got %v %q", st, detail)
+	}
+}
+
 func TestDevshellContractBlocksOnFlakeRefactor(t *testing.T) {
 	env := testEnv(t, allComponents())
 	tree := goodDevshellTree()

@@ -62,7 +62,9 @@ public API is still pre-1.0.
   It tried to read the real token, which would have shown it where the separation failed. Making the
   token no longer writes over one that is there.
 - `factory-setup` installs the devshell of 2026-12-29, with Kindex 0.54.3 and the Kinbase that asks
-  Kindex for its notes instead of opening its database. That devshell has no Intel Mac build.
+  Kindex for its notes instead of opening its database. That devshell has no Intel Mac build, so
+  setup stops on an Intel Mac before moving its checkout and says what to run instead. Kindex and
+  Kinbase from an earlier `--components kindex` give way to that devshell unless they are at its pins.
 - `factory receipts` also needs the names of the steps that run the tests, because a job is green
   when it skipped them. **`jobs` maps each job to its steps now**, such as
   `{"unit": ["Run the tests"]}`, and a list of jobs is refused. A step that was skipped, failed or
@@ -98,6 +100,7 @@ public API is still pre-1.0.
 - Connecting Kinbase no longer writes into Kinbase's private store. `factory-setup` used to
   open that database and insert a clock; it now asks Kinbase whether it has one, which it does
   once it has verified a signed snapshot. A Kinbase without one stops the step with what to do.
+  A dry run does not ask, and a Kinbase that does not answer is no longer called too old.
 - `factory cleanup --compact` removes a disposable validation copy whose `.kin/` and
   `.factory/` files match the validated commit. It refused every copy of a target that
   tracks either folder. State a check added or changed there is still retained, and the

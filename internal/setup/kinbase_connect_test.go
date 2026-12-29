@@ -26,8 +26,8 @@ func flat(n NextStep) string {
 // kinbaseWorld is the machine around the connect step: Doppler as signed in
 // and as permitted as the test says, a kinbase whose `auth login` leaves a
 // Google session and whose status answers with a fresh snapshot once signed
-// in. That snapshot gives kinbase the clock it answers from when no --as-of is
-// given; before it, status refuses as kinbase does.
+// in. That snapshot gives kinbase the clock it answers from for
+// `--as-of snapshot`; before it, status refuses as kinbase does.
 type kinbaseWorld struct {
 	t          *testing.T
 	env        *Env
@@ -38,6 +38,7 @@ type kinbaseWorld struct {
 	ran        [][]string
 	noClock    bool // a kinbase too old to take its clock from the snapshot
 	snapshot   bool
+	silent     bool // kinbase stops without answering when asked for its clock
 }
 
 func newKinbaseWorld(t *testing.T, w kinbaseWorld) *kinbaseWorld {
@@ -92,11 +93,13 @@ func (w *kinbaseWorld) run(_ context.Context, c *exec.Cmd) error {
 				return errors.New("exit status 1")
 			}
 			must(w.t, os.WriteFile(filepath.Join(dir, "oidc.json"), []byte(`{"session":1}`), 0o600))
-		case slices.Contains(args, "--as-of") && nonEmpty(filepath.Join(dir, "oidc.json")):
+		case slices.Contains(args, "snapshot") && w.silent:
+			return errors.New("signal: killed")
+		case slices.Contains(args, "snapshot") && w.snapshot && !w.noClock:
+			fmt.Fprint(c.Stdout, `{"as_of": "2026-01-02T03:04:05.000Z"}`)
+		case !slices.Contains(args, "snapshot") && slices.Contains(args, "--as-of") && nonEmpty(filepath.Join(dir, "oidc.json")):
 			w.snapshot = true
 			fmt.Fprintf(c.Stdout, `{"as_of": %[1]q, "company": {"refreshed_at": %[1]q}}`, args[len(args)-1])
-		case slices.Equal(args, []string{"--json", "status"}) && w.snapshot && !w.noClock:
-			fmt.Fprint(c.Stdout, `{"as_of": "2026-01-02T03:04:05.000Z"}`)
 		case slices.Contains(args, "status"):
 			fmt.Fprint(c.Stdout, `{"error": {"code": "CONFIG_INVARIANT"}}`)
 			return errors.New("exit status 5")
@@ -120,7 +123,7 @@ func (w *kinbaseWorld) ranLogin() int {
 }
 
 func TestConnectingWaitsForWhatOnlyThePersonCanDo(t *testing.T) {
-	rerun := "~/.local/bin/factory-setup --components kindex --company-config '/fixture/config.json'"
+	rerun := "contents/install.sh | bash -s -- --components kindex --company-config '/fixture/config.json'"
 	for _, c := range []struct {
 		name  string
 		world kinbaseWorld
@@ -244,7 +247,7 @@ func TestAnEarlierSignInIsUsed(t *testing.T) {
 func TestAMissingClockIsReportedNotWritten(t *testing.T) {
 	w := newKinbaseWorld(t, kinbaseWorld{doppler: true, signedIn: true, access: true, noClock: true})
 	err := (&kinbaseConnectStep{}).Apply(context.Background(), w.env)
-	if err == nil || !strings.Contains(err.Error(), "has no clock") {
+	if err == nil || !strings.Contains(err.Error(), "has no clock") || !strings.Contains(err.Error(), "install.sh | bash -s -- --components kindex") {
 		t.Fatalf("expected the missing clock to be reported, got %v", err)
 	}
 	if st, _, _ := (&kinbaseConnectStep{}).Check(context.Background(), w.env); st == StatusDone {
@@ -255,6 +258,63 @@ func TestAMissingClockIsReportedNotWritten(t *testing.T) {
 			t.Fatalf("reached past kinbase's commands: %q", a)
 		}
 	}
+}
+
+// A kinbase that never answered is not one without a clock: replacing it would
+// not help.
+func TestAKinbaseThatDoesNotAnswerIsNotCalledTooOld(t *testing.T) {
+	w := newKinbaseWorld(t, kinbaseWorld{doppler: true, signedIn: true, access: true, silent: true})
+	err := (&kinbaseConnectStep{}).Apply(context.Background(), w.env)
+	if err == nil || !strings.Contains(err.Error(), "did not answer") || strings.Contains(err.Error(), "older") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// Asking Kinbase refreshes its cache, which a dry run must not do.
+func TestADryRunDoesNotAskKinbase(t *testing.T) {
+	w := newKinbaseWorld(t, kinbaseWorld{doppler: true, signedIn: true, access: true})
+	must(t, (&kinbaseConnectStep{}).Apply(context.Background(), w.env))
+	w.env.DryRun, w.ran = true, nil
+	if st, detail, _ := (&kinbaseConnectStep{}).Check(context.Background(), w.env); st != StatusDone {
+		t.Fatalf("got %v %q", st, detail)
+	}
+	if len(w.ran) != 0 {
+		t.Fatalf("a dry run ran %q", w.ran)
+	}
+}
+
+// Kindex and Kinbase from an earlier install without Nix give way to a devshell
+// at the current pins, for setup and for the agents alike. A default run does
+// not update them, and that Kinbase cannot do what connecting needs.
+func TestAnOlderKindexInstallGivesWayToTheCurrentDevshell(t *testing.T) {
+	o := allComponents()
+	o.Home = t.TempDir()
+	o.CodeDir = filepath.Join(o.Home, "Code")
+	install := func(kindexRev, kinbaseRev string) {
+		writeTree(t, filepath.Dir(o.LocalBin("kin")), map[string]string{
+			"kin-mcp": "#!/bin/sh\n" + kindexMarker + " (kindex " + shortRef(kindexRev) + ")\n",
+			"kinbase": "#!/bin/sh\n" + kinbaseMarker + " (kinbase " + shortRef(kinbaseRev) + ")\n",
+		})
+	}
+	check := func(name, kinbase, kindex string) {
+		t.Helper()
+		if got := kinbaseBin(o); got != kinbase {
+			t.Errorf("%s: setup runs %s, want %s", name, got, kinbase)
+		}
+		if got := kindexCommand(o); got != kindex {
+			t.Errorf("%s: agents run %s, want %s", name, got, kindex)
+		}
+	}
+	old := strings.Repeat("a", 40)
+	install(old, old)
+	check("beside an older devshell", o.LocalBin("kinbase"), o.LocalBin("kin-mcp"))
+	writeTree(t, o.DevshellDir(), map[string]string{"flake.nix": "github:wandercom/kinbase/" + PinnedKinbaseRev})
+	check("beside the current devshell", o.DevshellBin("kinbase"), o.DevshellBin("kin-mcp"))
+	if cmd := partConnect(o).Cmds[0]; !strings.Contains(cmd, "--components devshell") {
+		t.Errorf("reconnecting would install the pair this machine does not use: %s", cmd)
+	}
+	install(PinnedKindexRev, PinnedKinbaseRev)
+	check("at the same pins", o.LocalBin("kinbase"), o.LocalBin("kin-mcp"))
 }
 
 func TestASignInThatDidNotCompleteIsNotConnected(t *testing.T) {

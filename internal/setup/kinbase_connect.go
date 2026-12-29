@@ -52,8 +52,8 @@ oidc_client_secret_file = %q`, k.URL, filepath.Join(dir, "facts.token"), filepat
 		filepath.Join(dir, "cache-production"), k.OIDCClientID, filepath.Join(dir, "oidc-client.secret"))
 }
 
-// kinbaseBin is the kinbase this machine runs: the kindex component's, else
-// the devshell's.
+// kinbaseBin is the kinbase this machine runs: the kindex component's when that
+// one is in use (kindexReady), else the devshell's.
 func kinbaseBin(o Options) string {
 	if kindexReady(o) {
 		return o.LocalBin("kinbase")
@@ -72,14 +72,22 @@ func partDopplerAsk(o Options) NextStep {
 	}
 }
 
+// partConnect runs setup again for the component whose Kinbase this machine
+// uses. It goes through install.sh because loading the devshell turns
+// ~/.local/bin/factory-setup into the devshell's own command of that name,
+// which takes no --components.
 func partConnect(o Options) NextStep {
-	cmd := "~/.local/bin/factory-setup --components kindex"
+	component := ComponentDevshell
+	if kindexReady(o) {
+		component = ComponentKindex
+	}
+	cmd := `gh api -H "Accept: application/vnd.github.raw" repos/wandercom/chiron/contents/install.sh | bash -s -- --components ` + string(component)
 	if o.CompanyConfigPath != "" {
 		cmd += " --company-config '" + strings.ReplaceAll(o.CompanyConfigPath, "'", "'\"'\"'") + "'"
 	}
 	return NextStep{
 		Title: "Connect",
-		Text:  "A Google sign-in tab opens: choose the account authorized for the selected company store. It waits up to 5 minutes, then checks the connection with a fresh signed snapshot. Nothing else is reinstalled.",
+		Text:  "A Google sign-in tab opens: choose the account authorized for the selected company store. It waits up to 5 minutes, then checks the connection with a fresh signed snapshot. Steps that already finished are skipped.",
 		Cmds:  []string{cmd},
 	}
 }
@@ -212,7 +220,8 @@ func connected(ctx context.Context, env *Env) bool {
 			return false
 		}
 	}
-	return hasClock(ctx, env)
+	// Asking makes Kinbase refresh its cache, and a dry run changes nothing.
+	return env.DryRun || checkClock(ctx, env) == nil
 }
 
 func (s *kinbaseConnectStep) Check(ctx context.Context, env *Env) (Status, string, error) {
@@ -225,6 +234,9 @@ func (s *kinbaseConnectStep) Check(ctx context.Context, env *Env) (Status, strin
 		return s.skip(NextStep{Title: "Verify the selected Kinbase profile", Text: err.Error()})
 	}
 	if connected(ctx, env) {
+		if env.DryRun {
+			return StatusDone, "set up for " + k.URL + "; a dry run does not ask Kinbase", nil
+		}
 		return StatusDone, "connected to " + k.URL, nil
 	}
 	if !env.Interactive {
@@ -291,10 +303,7 @@ func (*kinbaseConnectStep) Apply(ctx context.Context, env *Env) error {
 			return fmt.Errorf("the store did not return a fresh signed snapshot; run it once more, and if it repeats, contact the company store administrator")
 		}
 	}
-	if !hasClock(ctx, env) {
-		return fmt.Errorf("this kinbase holds a fresh signed snapshot but has no clock; run factory-setup again to install the pinned kinbase, then run this step once more")
-	}
-	return nil
+	return checkClock(ctx, env)
 }
 
 // writeCompany keeps a matching existing company section intact. The caller
@@ -351,22 +360,44 @@ func freshSnapshot(ctx context.Context, env *Env, kinbase string) bool {
 			RefreshedAt string `json:"refreshed_at"`
 		} `json:"company"`
 	}
-	return json.Unmarshal([]byte(statusJSON(ctx, env, repo, kinbase, "--as-of", asOf)), &got) == nil && got.Company.RefreshedAt == asOf
+	out, _ := kinbaseStatus(ctx, env, repo, kinbase, "--as-of", asOf)
+	return json.Unmarshal([]byte(out), &got) == nil && got.Company.RefreshedAt == asOf
 }
 
-// hasClock asks Kinbase whether it can date an answer without being told the
-// time, which `kinbase project` needs. It can once it holds a verified snapshot
-// or a recorded clock. Only Kinbase opens its private store.
-func hasClock(ctx context.Context, env *Env) bool {
+// checkClock asks Kinbase to answer as of its newest verified snapshot, the way
+// kindex reads it. It returns nil when Kinbase could, and otherwise what went
+// wrong: only a refusal from Kinbase itself means that it is too old to do so.
+// Only Kinbase opens its private store.
+func checkClock(ctx context.Context, env *Env) error {
 	repo, err := scratchRepo(ctx, env)
 	if err != nil {
-		return false
+		return fmt.Errorf("could not make a repository to ask kinbase from: %w", err)
 	}
 	defer os.RemoveAll(repo)
+	kinbase := kinbaseBin(env.Opts)
+	out, runErr := kinbaseStatus(ctx, env, repo, kinbase, "--as-of", "snapshot")
 	var got struct {
-		AsOf string `json:"as_of"`
+		AsOf  string `json:"as_of"`
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
 	}
-	return json.Unmarshal([]byte(statusJSON(ctx, env, repo, kinbaseBin(env.Opts))), &got) == nil && got.AsOf != ""
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		if runErr != nil {
+			err = runErr
+		}
+		return fmt.Errorf("%s did not answer, so its clock was not checked; run this step once more (%w)", kinbase, err)
+	}
+	switch {
+	case got.AsOf != "":
+		return nil
+	case got.Error.Code == "CONFIG_INVARIANT":
+		return fmt.Errorf("%s has no clock: it cannot answer as of its signed snapshot (%s), so it is older than the one setup installs. To replace it, run: %s",
+			kinbase, got.Error.Message, partConnect(env.Opts).Cmds[0])
+	default:
+		return fmt.Errorf("%s could not answer as of its signed snapshot: %s %s", kinbase, got.Error.Code, got.Error.Message)
+	}
 }
 
 // scratchRepo is an empty repository: status refuses to run outside one.
@@ -382,9 +413,9 @@ func scratchRepo(ctx context.Context, env *Env) (string, error) {
 	return repo, nil
 }
 
-// statusJSON is what `kinbase --json status` prints, exit status aside: it
+// kinbaseStatus is what `kinbase --json status` prints, and how it exited: it
 // reports a refusal in the document as well.
-func statusJSON(ctx context.Context, env *Env, dir, kinbase string, args ...string) string {
+func kinbaseStatus(ctx context.Context, env *Env, dir, kinbase string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	var out bytes.Buffer
@@ -392,8 +423,11 @@ func statusJSON(ctx context.Context, env *Env, dir, kinbase string, args ...stri
 	c.Dir = dir
 	c.Env = env.childEnv()
 	c.Stdout = &out
-	_ = env.run(ctx, c)
-	return strings.TrimSpace(out.String())
+	err := env.run(ctx, c)
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	return strings.TrimSpace(out.String()), err
 }
 
 func nonEmpty(path string) bool {

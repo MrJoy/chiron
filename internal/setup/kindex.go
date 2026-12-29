@@ -55,8 +55,20 @@ func (o Options) KindexVenv() string {
 	return filepath.Join(o.Home, ".local", "share", "wander", "kindex")
 }
 
+// kindexReady reports whether this machine uses the kindex component's Kindex
+// and Kinbase rather than the devshell's. Ones left by an earlier install give
+// way to a devshell at the current pins: only selecting the component updates
+// them, so agents would go on using the old pair beside the new one.
 func kindexReady(o Options) bool {
-	return o.Has(ComponentKindex) || FileContains(o.LocalBin("kin-mcp"), kindexMarker)
+	if o.Has(ComponentKindex) {
+		return true
+	}
+	if !FileContains(o.LocalBin("kin-mcp"), kindexMarker) {
+		return false
+	}
+	atPins := FileContains(o.LocalBin("kin-mcp"), "(kindex "+shortRef(PinnedKindexRev)+")") &&
+		FileContains(o.LocalBin("kinbase"), "(kinbase "+shortRef(PinnedKinbaseRev)+")")
+	return atPins || !FileContains(filepath.Join(o.DevshellDir(), "flake.nix"), PinnedKinbaseRev)
 }
 
 // cargoFor finds a cargo that runs, at Rust 1.minor or newer (0 for any),
