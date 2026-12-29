@@ -55,15 +55,22 @@ func gapNames(gaps []toolGap) []string {
 // commands, or one apt or dnf line.
 func installGaps(env *Env, gaps []toolGap, goos string) NextStep {
 	var cmds, apt, dnf []string
+	needsBrew := false
 	for _, g := range gaps {
 		if g.macCmd != "" && !slices.Contains(cmds, g.macCmd) {
 			cmds = append(cmds, g.macCmd)
+			needsBrew = needsBrew || strings.HasPrefix(g.macCmd, "brew ")
 		}
 		apt, dnf = appendNew(apt, g.apt...), appendNew(dnf, g.dnf...)
 	}
 	next := NextStep{Title: "Install the tools this machine is missing", Text: "Missing: " + listed(gapNames(gaps)) + "."}
 	if goos == "darwin" {
 		next.Cmds = cmds
+		if needsBrew {
+			if _, ok := env.Have("brew"); !ok {
+				next.Text += " Homebrew comes first: https://brew.sh."
+			}
+		}
 	} else if cmd := linuxInstall(env, apt, dnf); cmd != "" {
 		next.Cmds = []string{cmd}
 	} else {

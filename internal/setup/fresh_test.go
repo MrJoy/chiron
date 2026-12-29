@@ -115,6 +115,30 @@ func TestPreflightOnAMacAsksForTheCommandLineTools(t *testing.T) {
 	}
 }
 
+func TestPreflightHomebrewPrerequisite(t *testing.T) {
+	const missingPython = "Missing: Python 3.12 or newer."
+	for _, tc := range []struct {
+		name, goos string
+		tools      fakeMachine
+		want       string
+	}{
+		{"no brew", "darwin", fakeMachine{"xcode-select": nil}, missingPython + " Homebrew comes first: https://brew.sh."},
+		{"with brew", "darwin", fakeMachine{"xcode-select": nil, "brew": nil}, missingPython},
+		{"only Command Line Tools", "darwin", fakeMachine{"python3.12": python312(nil)}, "Missing: the Xcode Command Line Tools (a C compiler and make)."},
+		{"Linux", "linux", fakeMachine{"cc": nil, "make": nil, "apt-get": nil}, missingPython},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testEnv(t, kindexOptions())
+			tc.tools["git"], tc.tools["curl"], tc.tools["bash"] = nil, nil, nil
+			tc.tools.install(t, env)
+			gaps := (&preflightStep{}).gaps(context.Background(), env, tc.goos)
+			if got := installGaps(env, gaps, tc.goos).Text; got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestPreflightPassesAReadyMachine(t *testing.T) {
 	env := testEnv(t, kindexOptions())
 	fakeMachine{"git": nil, "curl": nil, "bash": nil, "cc": nil, "make": nil, "python3.12": python312(nil)}.install(t, env)
