@@ -20,8 +20,13 @@ and command independently, and verify the count and exit code against the
 run output. Copying values from the saved object cannot verify them.
 
 All six fields must match exactly for **fresh**. A valid difference is
-**stale**. An incomplete or malformed saved object is **unknown**. Use full
-lowercase Git IDs of the same length (40 or 64 hex digits), a nonblank command,
+**stale**. The saved object must have exactly six keys
+(`base`, `head`, `tested_tree`, `command`, `count` and `exit_code`), and
+the current record must be a `BaseReceipt`. Extra keys, subclasses of
+`BaseReceipt`, or missing or invalid values on either side yield **unknown**.
+The comparison reads current fields directly without copying them.
+
+Use full lowercase Git IDs of the same length (40 or 64 hex digits), a nonblank command,
 a nonnegative integer count and an integer exit code.
 
 A failed run or a run with zero tests can still be fresh. This helper only
