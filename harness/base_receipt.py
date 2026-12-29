@@ -19,13 +19,13 @@ def _complete(record: BaseReceipt) -> bool:
     ids = (record.base, record.head, record.tested_tree)
     return (
         all(
-            isinstance(oid, str)
+            type(oid) is str
             and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid)
             and oid.strip("0")
             for oid in ids
         )
         and len(record.base) == len(record.head) == len(record.tested_tree)
-        and isinstance(record.command, str)
+        and type(record.command) is str
         and bool(record.command.strip())
         and type(record.count) is int
         and record.count >= 0
@@ -35,7 +35,9 @@ def _complete(record: BaseReceipt) -> bool:
 
 def freshness(saved: object, current: BaseReceipt) -> Literal["fresh", "stale", "unknown"]:
     """Compare a decoded JSON object to current facts. Freshness says nothing about success."""
-    if not isinstance(saved, dict) or type(current) is not BaseReceipt:
+    if type(saved) is not dict or type(current) is not BaseReceipt:
+        return "unknown"
+    if any(type(key) is not str for key in saved):
         return "unknown"
     if saved.keys() != {field.name for field in fields(BaseReceipt)}:
         return "unknown"

@@ -40,6 +40,30 @@ class BaseReceiptTests(unittest.TestCase):
     def test_moved_base_with_same_head_and_tree(self) -> None:
         self.assertEqual(freshness(self.saved, replace(self.current, base="d" * 40)), "stale")
 
+    def test_prefix_equality_cannot_hide_different_strings(self) -> None:
+        class PrefixString(str):
+            def __eq__(self, other: object) -> bool:
+                return isinstance(other, str) and self[:7] == other[:7]
+
+        for key in ("base", "head", "tested_tree", "command"):
+            with self.subTest(key=key):
+                original = self.saved[key]
+                changed = PrefixString(original[:7] + "f" * (len(original) - 7))
+                current = replace(self.current, **{key: changed})
+                self.assertEqual(freshness(self.saved, current), "unknown")
+                self.assertEqual(freshness({**self.saved, key: changed}, self.current), "unknown")
+
+    def test_saved_object_and_keys_must_be_plain_types(self) -> None:
+        class CustomDict(dict):
+            pass
+
+        class CustomKey(str):
+            pass
+
+        self.assertEqual(freshness(CustomDict(self.saved), self.current), "unknown")
+        saved = {CustomKey(key): value for key, value in self.saved.items()}
+        self.assertEqual(freshness(saved, self.current), "unknown")
+
     def test_another_head(self) -> None:
         self.assertEqual(freshness(self.saved, replace(self.current, head="d" * 40)), "stale")
 

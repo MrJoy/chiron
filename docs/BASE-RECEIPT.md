@@ -24,7 +24,10 @@ All six fields must match exactly for **fresh**. A valid difference is
 (`base`, `head`, `tested_tree`, `command`, `count` and `exit_code`), and
 the current record must be a `BaseReceipt`. Extra keys, subclasses of
 `BaseReceipt`, or missing or invalid values on either side yield **unknown**.
-The comparison reads current fields directly without copying them.
+Use a plain Python `dict` with plain `str` keys. IDs and commands on both
+sides must be plain `str` values. Subclasses return **unknown** because
+custom equality could hide a changed value. The comparison reads current
+fields directly without copying them.
 
 Use full lowercase Git IDs of the same length (40 or 64 hex digits), a nonblank command,
 a nonnegative integer count and an integer exit code.
