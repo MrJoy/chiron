@@ -9,7 +9,9 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
+import types
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -201,11 +203,12 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
         tmux(sibling, "kill-session", "-t", f"={other.name}")
 
 
-def test_the_next_worker_starts_only_after_the_watcher_has_verified_the_stop(
+def test_a_silent_run_is_stopped_in_time_and_its_task_waits_for_its_own_keeper(
         tmp_path, monkeypatch, fixture_coordinator_env):
     """The first keeper starts a run and is never heard from again. Its real watcher, at its
-    real pace, has to end a Validator that ignores the first signal before the claim lapses,
-    while a second keeper keeps asking for the task.
+    real pace, has to end a Validator that ignores the first signal before the claim lapses.
+    A second keeper keeps asking for the task, and gets it only once the first one is back
+    and has handed it over.
 
     Real: both keepers, the tasks file, tmux, the processes, the watcher as startup launches
     it, the shortest claim and its margin. The first keeper's clock is set back so that its
@@ -266,8 +269,9 @@ def test_the_next_worker_starts_only_after_the_watcher_has_verified_the_stop(
         wait_until(stopped, timeout=margin)
         assert not alive()
         assert time.time() < lapses - margin / 2, "a slower machine has as long again"
-        assert ask(lapses - 5) == []
-        assert ask(lapses + 1) == ["alpha"]
+        assert ask(lapses - 5) == [] == ask(lapses + 1) == ask(lapses + 10**6)
+        world.keeper(lease_seconds=lease).stop("alpha")
+        assert ask(lapses + 10**6) == ["alpha"]
     finally:
         for watcher in watchers:
             watcher.kill()
@@ -310,14 +314,108 @@ marker.touch()
 """
 
 
+def _kill_watcher(root):
+    """End the process that would have stopped this run, and only that one."""
+    listed = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,command="], check=True,
+                            capture_output=True, text=True).stdout.splitlines()
+    [watcher] = [int(line.split()[0]) for line in listed
+                 if "harness.run_lifecycle" in line and line.rstrip().endswith(str(root))]
+    os.kill(watcher, 9)
+
+
+@pytest.fixture
+def busy(tmp_path, monkeypatch):
+    """A run whose seats ignore every request to leave and fork without pause."""
+    if not shutil.which("tmux"):
+        pytest.skip("tmux unavailable")
+    monkeypatch.setenv("TMUX_TMPDIR", "/tmp")
+    monkeypatch.setattr(run_lifecycle, "ASK_SECONDS", 2.0)
+    root = run_record.create(tmp_path / "runs", "busy", make_repository(tmp_path / "repo"), b"x")
+    _, doc = run_record.load(root.parent, root.name)
+    mark = f"sleep 0.0{os.getpid()}"
+    seat = f"exec sh -c 'trap \"\" TERM HUP; while :; do {mark}; done'"
+    tmux = run_lifecycle._tmux
+    tmux(doc, "new-session", "-d", "-s", "busy", seat).check_returncode()
+    tmux(doc, "set-option", "-g", "remain-on-exit", "on").check_returncode()
+
+    def left():
+        listed = subprocess.run(["ps", "-A", "-ww", "-o", "command="], check=True,
+                                capture_output=True, text=True).stdout
+        return mark in listed
+
+    def verified():
+        return json.loads((root / run_lifecycle.TERMINAL).read_text())["teardown"] == "stopped"
+
+    yield types.SimpleNamespace(
+        root=root, doc=doc, left=left, verified=verified,
+        open=lambda: tmux(doc, "new-window", "-d", "-t", "=busy:", seat))
+    tmux(doc, "kill-session", "-t", "=busy")
+    subprocess.run(["pkill", "-9", "-f", mark], check=False)
+
+
+def test_a_stop_ends_seats_that_open_and_fork_while_it_looks(busy):
+    """Catches a stop that gives up, or calls itself done, with a seat of the run still
+    going. More of them open all the time, the last ones when the stop is nearly over."""
+    done = threading.Event()
+
+    def open_more():
+        end = time.monotonic() + 4
+        while time.monotonic() < end and not done.wait(0.15):
+            busy.open()
+
+    more = threading.Thread(target=open_more)
+    more.start()
+    try:
+        run_lifecycle.stop_unfinished(busy.root, busy.doc)
+    finally:
+        done.set()
+        more.join()
+    assert busy.verified() and not busy.left()
+    assert run_lifecycle._tmux(busy.doc, "has-session", "-t", "=busy").returncode != 0
+
+
+def test_a_seat_that_opens_after_the_last_look_is_not_lost_with_its_session(busy, monkeypatch):
+    """Catches a session closed over a seat nobody had seen yet. The seat ignores the
+    hang-up, and with its session gone nothing could find it again."""
+    tmux = run_lifecycle._tmux
+    opened = []
+
+    def late(doc, *args):
+        answer = tmux(doc, *args)
+        if args[0] == "has-session" and not opened:
+            opened.append(busy.open())
+            time.sleep(0.5)  # until it ignores the hang-up
+        return answer
+
+    monkeypatch.setattr(run_lifecycle, "_tmux", late)
+    run_lifecycle.stop_unfinished(busy.root, busy.doc)
+    assert opened[0].returncode == 0
+    assert busy.verified() and not busy.left()
+
+
+def test_a_run_that_cannot_be_looked_at_is_never_called_stopped(busy, monkeypatch):
+    """Catches silence from tmux read as proof that nothing is left."""
+    monkeypatch.setattr(run_lifecycle, "ASK_SECONDS", 0.2)
+    monkeypatch.setattr(run_lifecycle, "FORCE_SECONDS", 1.0)
+    terminal = {"teardown": "pending", "owned": []}
+    run_lifecycle.store(busy.root / run_lifecycle.TERMINAL, terminal)
+    monkeypatch.setattr(run_lifecycle, "_tmux", lambda _doc, *args: subprocess.CompletedProcess(
+        args, 1, "", "error connecting: Permission denied"))
+    with pytest.raises(ValueError, match="cannot be observed"):
+        run_lifecycle._retire(busy.root, busy.doc, terminal)
+    assert not busy.verified() and busy.left()
+
+
 @pytest.mark.parametrize(("ends", "when"), [
-    ("killed", "one-seat"), ("hung", "all-seats"), ("gone", "started"),
+    ("killed", "one-seat"), ("hung", "all-seats"), ("gone", "started"), ("alone", "started"),
 ])
 def test_a_keeper_that_never_comes_back_does_not_leave_its_seats_to_the_next_worker(
         tmp_path, monkeypatch, fixture_coordinator_env, ends, when):
     """The first keeper opens a seat and is killed, or hangs, before startup is over, or it
     finishes the start and goes. It never comes back. Its seats ignore the first signal, and
-    have to be gone before the claim ends and a second keeper is given the task.
+    are gone before the claim ends. In the last case its watcher is killed too, so nothing is
+    left to stop them. In no case does a second keeper get the task when the claim ends: it
+    says whose word the task waits for, and starts it once a person has given that.
 
     Real: both keepers, the tasks file, the first keeper's process, startup, tmux, the seats'
     processes and the watcher. The first keeper's clock is set back so that its run's time to
@@ -352,12 +450,22 @@ def test_a_keeper_that_never_comes_back_does_not_leave_its_seats_to_the_next_wor
 
     def seats():
         _, doc = run_record.load(root.parent, root.name)
-        return run_lifecycle._live(root, doc, wait_until(lane_watchdog.process_snapshot))
+
+        def look():
+            try:
+                return [run_lifecycle._live(root, doc, wait_until(lane_watchdog.process_snapshot))]
+            except ValueError:
+                return None  # a seat opened or closed between two looks
+
+        return wait_until(look)[0]
 
     def open_a_seat():
+        """Returns its process, because the watcher may end it before anyone can look."""
         _, doc = run_record.load(root.parent, root.name)
-        run_lifecycle._tmux(doc, "new-session", "-d", "-s", root.name,
-                            str(binary / "codex")).check_returncode()
+        late = run_lifecycle._tmux(doc, "new-session", "-d", "-P", "-F", "#{pane_pid}",
+                                   "-s", root.name, str(binary / "codex"))
+        late.check_returncode()
+        return int(late.stdout)
 
     log = (tmp_path / "keeper.log").open("w")
     first = subprocess.Popen(
@@ -382,15 +490,30 @@ def test_a_keeper_that_never_comes_back_does_not_leave_its_seats_to_the_next_wor
         if ends == "gone":
             time.sleep(2)
             assert not stopped(), "a run that started well outlives its keeper"
-        wait_until(stopped, timeout=soon + 30)
-        if ends != "gone":
-            open_a_seat()  # by a command the first keeper had already sent
-            assert (opened := seats())
-            wait_until(stopped, timeout=30)
+        if ends == "alone":
+            _kill_watcher(root)
+            time.sleep(max(0, begun + soon + 5 - time.time()))
+            assert seats(), "nothing is left to stop them"
+        else:
+            wait_until(stopped, timeout=soon + 30)
+        if ends in ("killed", "hung"):
+            late = open_a_seat()  # by a command the first keeper had already sent
+
+            def reaped():
+                row = wait_until(lane_watchdog.process_snapshot).get(late)
+                return (row is None or row["state"].startswith("Z")) and not seats()
+
+            wait_until(reaped, timeout=30)
         assert time.time() < lapses - margin / 2, "a slower machine has as long again"
-        assert ask(lapses - 5) == []
-        assert ask(lapses + 1) == ["alpha"]
+        assert ask(lapses - 5) == [] == ask(lapses + 1) == ask(lapses + 10**6)
+        [waits] = second.events("not-confirmed-stopped")
+        assert (waits["task"], waits["detail"]["holder"]) == ("t1", "host-a:keeper")
+        if ends == "alone":
+            _, doc = run_record.load(root.parent, root.name)
+            run_lifecycle.stop_unfinished(root, doc)
         assert not seats()
+        rival.free("t1", by="ada", why="I looked, and nothing of it is running")
+        assert ask(lapses + 10**6) == ["alpha"]
     finally:
         if first.poll() is None:
             first.kill()

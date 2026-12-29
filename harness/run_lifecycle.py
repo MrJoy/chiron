@@ -30,6 +30,9 @@ TRACK = "lifecycle-pr.json"
 VALIDATOR_MODE = "validator-mode.json"
 GUARD = "startup-guard.json"
 GUARD_READY_SECONDS = 60
+# How long a stop waits for a run to end by itself, and then for the forced end to be seen.
+ASK_SECONDS = 12.0
+FORCE_SECONDS = 15.0
 PR_URL = re.compile(r"https://github\.com/[^/]+/[^/]+/pull/[1-9][0-9]*")
 SHA = re.compile(r"[0-9a-f]{40}")
 
@@ -244,6 +247,16 @@ def _tmux(doc: dict[str, Any], *args: str) -> subprocess.CompletedProcess[str]:
 
 def _owned(root: Path, doc: dict[str, Any],
            table: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+    owned, unseen = _seen(root, doc, table)
+    if unseen:
+        raise ValueError("run pane changed during observation")
+    return owned
+
+
+def _seen(root: Path, doc: dict[str, Any],
+          table: dict[int, dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+    """The run's processes in the table, and whether it has a seat the table is too old for."""
+    unseen = False
     sessions = _tmux(doc, "list-sessions", "-F", "#{session_name} #{pid}")
     if sessions.returncode:
         if "no server running" in sessions.stderr or "No such file" in sessions.stderr:
@@ -260,7 +273,8 @@ def _owned(root: Path, doc: dict[str, Any],
         server_id = int(server)
         panes = _tmux(doc, "list-panes", "-s", "-t", f"={root.name}", "-F",
                       "#{pane_dead} #{pane_pid}")
-        panes.check_returncode()
+        if panes.returncode:
+            raise ValueError("run session changed during observation")
         pids = []
         for line in panes.stdout.splitlines():
             dead, _, pid = line.strip().partition(" ")
@@ -269,42 +283,63 @@ def _owned(root: Path, doc: dict[str, Any],
             if dead != "0" or not pid.isdigit():
                 raise ValueError("run pane identity cannot be established")
             pids.append(int(pid))
-        if any(pid not in table for pid in pids):
-            raise ValueError("run pane changed during observation")
+        unseen = any(pid not in table for pid in pids)
+        pids = [pid for pid in pids if pid in table]
         # Capture pipe-pane helpers owned directly by the private server as well as
         # the pane trees, but leave the server itself to exact-session teardown.
         pids.extend(pid for pid, row in table.items() if row["ppid"] == server_id)
     identities = [{"pid": pid, "started": table[pid]["started"]} for pid in pids]
-    return lane_watchdog.process_tree(table, identities)
+    return lane_watchdog.process_tree(table, identities), unseen
+
+
+def _close_ended_panes(root: Path, doc: dict[str, Any]) -> None:
+    """Close what a finished run left on screen; its session goes with the last pane.
+
+    Killing the session instead could take a seat that opened a moment ago out of sight
+    while its process, which may ignore the hang-up, goes on."""
+    panes = _tmux(doc, "list-panes", "-s", "-t", f"={root.name}", "-F", "#{pane_dead} #{pane_id}")
+    for line in panes.stdout.splitlines():
+        ended, _, pane = line.strip().partition(" ")
+        if ended == "1":
+            _tmux(doc, "kill-pane", "-t", pane)
 
 
 def _retire(root: Path, doc: dict[str, Any], terminal: dict[str, Any]) -> None:
+    """End every process of the run, with force if asking is not enough, and see them gone.
+
+    A seat can open or fork while this looks, so each look signals whatever it finds. All of
+    them go by that one look: another before every signal could not keep up with the forks."""
     owned = terminal.get("owned", [])
-    for signum, grace in ((signal.SIGTERM, 12.0), (signal.SIGKILL, 3.0)):
-        for identity in reversed(owned):
-            lane_watchdog.signal_identity(identity, signum)
-        deadline = time.monotonic() + grace
-        while True:
-            table = lane_watchdog.process_snapshot()
-            if table is None:
-                raise ValueError("run process state cannot be verified")
-            new = _owned(root, doc, table)
-            merged = lane_watchdog.process_tree(table, [*owned, *new])
-            if merged != owned:
-                owned = merged
-                terminal = {**terminal, "owned": owned}
-                store(root / TERMINAL, terminal)
-            if not any(_alive(p, table) for p in owned) or time.monotonic() >= deadline:
+    begun = time.monotonic()
+    asked: set[tuple[int, str]] = set()
+    while True:
+        forced = time.monotonic() - begun >= ASK_SECONDS
+        table = _processes()
+        failure: ValueError | None = None
+        try:
+            seen, unseen = _seen(root, doc, table)
+        except ValueError as error:  # a window closed between two looks, or tmux won't say
+            seen, unseen, failure = [], True, error
+        merged = lane_watchdog.process_tree(table, [*owned, *seen])
+        if merged != owned:
+            owned = merged
+            terminal = {**terminal, "owned": owned}
+            store(root / TERMINAL, terminal)
+        living = [p for p in owned if _alive(p, table)]
+        for identity in reversed(living):
+            key = (identity["pid"], identity["started"])
+            if forced or key not in asked:
+                asked.add(key)
+                lane_watchdog.signal_identity(
+                    identity, signal.SIGKILL if forced else signal.SIGTERM,
+                    processes=lambda now=table: now)
+        if not living and not unseen:
+            if _tmux(doc, "has-session", "-t", f"={root.name}").returncode:
                 break
-            time.sleep(0.2)
-        if not any(_alive(p, table) for p in owned):
-            break
-    session = _tmux(doc, "has-session", "-t", f"={root.name}")
-    if session.returncode == 0:
-        _tmux(doc, "kill-session", "-t", f"={root.name}").check_returncode()
-    table = lane_watchdog.process_snapshot()
-    if table is None or any(_alive(p, table) for p in [*owned, *_owned(root, doc, table)]):
-        raise ValueError("run process exit not verified")
+            _close_ended_panes(root, doc)
+        if time.monotonic() - begun >= ASK_SECONDS + FORCE_SECONDS:
+            raise failure or ValueError("run process exit not verified")
+        time.sleep(0.2)
     store(root / TERMINAL, {**terminal, "teardown": "stopped"})
 
 
@@ -319,16 +354,19 @@ def _live(root: Path, doc: dict[str, Any],
           table: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
     """Every process of this run still going, its seats' and its Validator's."""
     owned = _owned(root, doc, table)
+    return lane_watchdog.process_tree(table, [*owned, *_live_validator(root, table)])
+
+
+def _live_validator(root: Path, table: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
     identity = _validator(root)
-    if identity and _alive(identity, table):
-        owned = lane_watchdog.process_tree(table, [*owned, identity])
-    return owned
+    return [identity] if identity and _alive(identity, table) else []
 
 
 def stop_unfinished(root: Path, doc: dict[str, Any]) -> None:
     """Stop a run so that it can be resumed. Returns only once nothing of it is left."""
     table = _processes()
-    owned = _live(root, doc, table)
+    owned, _ = _seen(root, doc, table)
+    owned = [*owned, *_live_validator(root, table)]
     path = root / TERMINAL
     terminal = run_record.read_json(path) if path.exists() else {
         "reason": "validator-exited", "outcome": "incomplete",
@@ -340,7 +378,7 @@ def stop_unfinished(root: Path, doc: dict[str, Any]) -> None:
 
 
 def claim_ending(root: Path) -> bool:
-    """Once a keeper's claim lapses, another machine may start the same task."""
+    """A keeper confirms its runs before its claim ends. This one has gone quiet too long."""
     keeper = importlib.import_module("harness.keeper_prepare")
     return keeper.claim_ending(root, time.time())
 

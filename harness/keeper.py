@@ -141,7 +141,8 @@ class Keeper:
             stream.write(json.dumps(entry) + "\n")
 
     def _once(self, kind, run=None, **detail):
-        task = (run or {}).get("task") if kind == "start-refused" else None
+        about_one = kind in {"start-refused", "not-confirmed-stopped"}
+        task = (run or {}).get("task") if about_one else None
         key = [kind, task, detail.get("reason")]
         if key not in self.data["episodes"] and key not in self.conditions:
             self.event(kind, run, **detail)
@@ -205,6 +206,7 @@ class Keeper:
                 slots=self.data["slots"],
                 foreign=foreign,
                 occupied=self._occupied(foreign),
+                silent=self.data.get("silent", []),
                 runs=[{k: r[k] for k in fields} for r in self.runs.values()],
             )
 
@@ -270,6 +272,13 @@ class Keeper:
             return
         run.pop("release_pending", None)
 
+    def free(self, task: str, *, by: str, why: str) -> None:
+        with self._session():
+            if task in self.pending or any(r["task"] == task for r in self._live().values()):
+                raise Refused("running-here")
+            self.source.free(task, by=by, why=why)
+            self.event("freed", dict(task=task), by=by, why=why)
+
     def _release(self, r, note):
         self.source.release(r["task"], self.worker, note=note, branch=r["branch"])
 
@@ -301,6 +310,7 @@ class Keeper:
                 # Keep source outage episodes accurate even while starts are paused.
                 if not self.offline:
                     ready = self.source.ready()
+                    self._report_silent()
                     if space >= self.floor and not self.data["paused"] and not self.blocked:
                         self._fill(ready)
                     for key in list(self.pending):
@@ -308,6 +318,18 @@ class Keeper:
             except Exception as exc:
                 self._error({}, exc)
             self.data["episodes"] = self.conditions
+
+    def _report_silent(self):
+        """Say whose word a task waits for when nobody can tell that its run has stopped."""
+        mine = {*self.pending, *(r["task"] for r in self._live().values())}
+        self.data["silent"] = [row for row in self.source.silent() if row["task"] not in mine]
+        for row in self.data["silent"]:
+            self._once(
+                "not-confirmed-stopped",
+                dict(task=row["task"]),
+                holder=row["holder"],
+                since=row["since"],
+            )
 
     def _reconcile(self, run, operation, *args):
         try:
@@ -349,6 +371,12 @@ class Keeper:
 
     def _lost(self, r):
         self._stop(r)
+        try:
+            # Refused for another reason than a new holder, such as changed terms.
+            if self.source.holder(r["task"]) == self.worker:
+                self._release(r, f"stopped: {r['lost_to']}")
+        except Refused:
+            pass
         self._state(r, "lost")
         self.event("claim-lost", r, holder=r["lost_to"])
 
@@ -374,7 +402,8 @@ class Keeper:
 
     def _renew(self, r, waiting=False):
         time = self.clock().timestamp()
-        self.source.beat(r["task"], self.worker, note=r["note"], waiting=waiting)
+        # Kept, because from here on the run can outlive its keeper, its watcher and its lease.
+        self.source.beat(r["task"], self.worker, note=r["note"], waiting=waiting, keep=True)
         self._held_from(r, time)
 
     def _due(self, r):
@@ -389,7 +418,8 @@ class Keeper:
             r["excused"] = True
         try:
             holder = self.source.holder(r["task"])
-            if holder is None:
+            lapsed = self.clock().timestamp() >= r["stop_at"] + defaults.FENCE
+            if holder is None or (holder == self.worker and lapsed):
                 time = self.clock().timestamp()
                 self.source.claim(
                     r["task"],

@@ -1470,11 +1470,33 @@ A claim names the whole offer, so a task that changed since it was read starts n
 A run that is waiting tells the ledger what it waits for, so it never looks idle.
 
 Keep the tasks file beside its writable claim records. Each pass reads the current
-owner without extending the lease. If another worker takes over, the keeper
+owner without extending the lease. If a person gave the task to another worker, the keeper
 stops its local run and preserves the work.
 
+A started task goes to nobody else until its run is confirmed stopped. The end of a lease
+shows only that a machine went quiet. Its keeper and its watcher may both be dead while the
+seats work on, and nothing on another machine can tell. So the keeper marks the claim as kept
+before it opens the first seat, and from then on time alone never frees the task. Two things
+do: the keeper that started the run hands it back once it has seen every process of the run
+gone, or a person says that the run has stopped. A claim that never led to a start still
+lapses with its lease.
+
+Until one of those happens, the other keepers start nothing for that task. They record
+`not-confirmed-stopped` once, and `factory keeper list` names the machine it waits for and
+since when. When that machine is back, its keeper carries the run on or hands the task back.
+When it is gone for good, make sure that nothing of the run is left, then say so:
+
+```sh
+factory keeper free TASK --by ada --why "that laptop was wiped"
+```
+
+Synedrion takes that word only from a listed approver, and records it. Nobody can give it
+while the lease still runs, nor on the machine that has the run, where `stop NAME` checks
+for real. The cost of this rule is that a machine that dies takes its started tasks out of
+play until it is back or somebody speaks for it.
+
 A claim lasts an hour from the last progress or declared wait. A run stops two minutes
-before its claim can end, so that nobody else can start the task while it still runs.
+before its claim can end, so a task is rarely left waiting for a machine that is still up.
 Those two minutes hold a launch that has just begun, the watcher's next look and a
 shutdown that has to be forced. `--lease-seconds` sets the hour, and refuses less than
 480, because a shorter claim could end before its run has stopped.
@@ -1483,7 +1505,6 @@ out of reach for most of an hour therefore stops the builds that depend on it. T
 carry on once it answers and the claim is confirmed, and that restart is not counted.
 A run that shows no progress for the whole hour is stopped too, and that one is counted.
 A machine that sleeps past the end of a claim stops the run within seconds of waking.
-Nothing runs while it sleeps, so two copies can overlap only in those seconds.
 
 The keeper notes each claim before it asks for it. If the answer is lost, the next pass
 asks for the same claim again, then starts the task or hands it back.

@@ -51,7 +51,7 @@ EVENT_KINDS = frozenset({
     "keeper-started", "keeper-stopped", "start", "start-refused", "accepted", "question",
     "restart", "parked", "unparked", "limit", "finished", "failure", "claim-lost", "stop",
     "paused", "unpaused", "say", "sign-in-needed", "disk-low", "source-unreachable",
-    "keeper-error",
+    "keeper-error", "not-confirmed-stopped", "freed",
 })
 LIVE_STATES = frozenset({"held", "working", "quiet", "waiting", "parked", "limit", "dead"})
 TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
@@ -244,9 +244,18 @@ class SwitchableSource:
         self.inner.claim(task_id, worker, branch=branch, lease_seconds=lease_seconds,
                          revision=revision)
 
-    def beat(self, task_id: str, worker: str, *, note: str, waiting: bool = False) -> None:
+    def beat(self, task_id: str, worker: str, *, note: str, waiting: bool = False,
+             keep: bool = False) -> None:
         self._gate()
-        self.inner.beat(task_id, worker, note=note, waiting=waiting)
+        self.inner.beat(task_id, worker, note=note, waiting=waiting, keep=keep)
+
+    def silent(self) -> list[dict[str, str]]:
+        self._gate()
+        return self.inner.silent()
+
+    def free(self, task_id: str, *, by: str, why: str) -> None:
+        self._gate()
+        self.inner.free(task_id, by=by, why=why)
 
     def release(self, task_id: str, worker: str, *, note: str, branch: str) -> None:
         self._gate()

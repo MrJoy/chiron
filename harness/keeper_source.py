@@ -87,7 +87,18 @@ class WorkSource(Protocol):
         lease_seconds: int,
         revision: str | None = None,
     ) -> None: ...
-    def beat(self, task_id: str, worker: str, *, note: str, waiting: bool = False) -> None: ...
+    def beat(
+        self, task_id: str, worker: str, *, note: str, waiting: bool = False, keep: bool = False
+    ) -> None:
+        """Renew a claim. Once kept, it goes to nobody else until its worker releases it or a
+        person frees it, because an ended lease does not show that the worker's run stopped."""
+        ...
+    def silent(self) -> list[dict[str, str]]:
+        """Tasks kept by a worker whose lease ended: the task, its holder and since when."""
+        ...
+    def free(self, task_id: str, *, by: str, why: str) -> None:
+        """A person's word that a silent worker's run has stopped."""
+        ...
     def release(self, task_id: str, worker: str, *, note: str, branch: str) -> None: ...
     def done(self, task_id: str, worker: str, *, evidence: str) -> None: ...
 
@@ -213,7 +224,34 @@ class FileSource:
 
     @staticmethod
     def _leased(record, time):
-        return record.get("waiting") or record.get("until", 0) > time
+        return record.get("waiting") or record.get("keep") or record.get("until", 0) > time
+
+    @staticmethod
+    def _silent(record, time):
+        return bool(record.get("keep") and not record.get("evidence") and record["until"] <= time)
+
+    def silent(self) -> list[dict[str, str]]:
+        with self._transaction(write=False) as (rows, records, time):
+            return [
+                dict(
+                    task=key,
+                    holder=record["worker"],
+                    since=stamp(datetime.fromtimestamp(record["until"], UTC)),
+                )
+                for key, record in records.items()
+                if key in rows and self._silent(record, time)
+            ]
+
+    def free(self, task_id: str, *, by: str, why: str) -> None:
+        with self._transaction() as (rows, records, time):
+            if task_id not in rows:
+                raise Refused("unknown-task")
+            record = records.get(task_id, {})
+            if not record.get("keep"):
+                raise Refused("nothing-kept")
+            if not self._silent(record, time):
+                raise Refused("held-by", {"holder": record["worker"]})
+            records[task_id] = dict(note=why, by=by, branch=record["branch"])
 
     def holder(self, task_id: str) -> str | None:
         """Read ownership without turning a liveness check into a lease refresh."""
@@ -251,6 +289,9 @@ class FileSource:
             if revision and revision != rows[task_id][0].revision:
                 raise Refused("offer-changed")
             record = records.get(task_id, {})
+            if record.get("keep") and record["worker"] == worker:
+                record.update(waiting=False, lease=lease_seconds, until=time + lease_seconds)
+                return
             if self._leased(record, time):
                 raise Refused("held-by", {"holder": record["worker"]})
             records[task_id] = dict(
@@ -272,9 +313,12 @@ class FileSource:
                 raise Refused("not-holder")
             yield record, time
 
-    def beat(self, task_id: str, worker: str, *, note: str, waiting: bool = False) -> None:
+    def beat(
+        self, task_id: str, worker: str, *, note: str, waiting: bool = False, keep: bool = False
+    ) -> None:
         with self._owned(task_id, worker) as (record, time):
             record.update(note=note, waiting=waiting, until=time + record["lease"])
+            record["keep"] = keep or record.get("keep", False)
 
     def release(self, task_id: str, worker: str, *, note: str, branch: str) -> None:
         with self._owned(task_id, worker) as (record, _):

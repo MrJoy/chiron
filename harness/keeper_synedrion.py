@@ -167,13 +167,31 @@ class SynedrionSource:
         }
         self._ask("claim", **fields)
 
-    def beat(self, task_id: str, worker: str, *, note: str, waiting: bool = False) -> None:
+    def beat(
+        self, task_id: str, worker: str, *, note: str, waiting: bool = False, keep: bool = False
+    ) -> None:
         fields = {"task": task_id, "worker": worker, "note": note}
+        if keep:
+            fields["keep"] = "yes"
         if waiting:
             # A run that cannot go on must name what it waits for, or it counts as idle.
             fields["waits-on"] = "usage limit" if note == "limit" else self.engineer
             fields["why"] = defaults.WAITS.get(note, note)
         self._ask("beat", **{key: value for key, value in fields.items() if value})
+
+    def silent(self) -> list[dict[str, str]]:
+        answer = self._ask("views/stopped")
+        try:
+            return [
+                dict(task=row["task"], holder=row["worker"], since=row["since"])
+                for row in answer["waiting"]
+                if row["why"] == "not-confirmed-stopped" and row["repo"] in self.repos
+            ]
+        except (KeyError, TypeError) as error:
+            raise SourceUnavailable(cause="service-unreachable") from error
+
+    def free(self, task_id: str, *, by: str, why: str) -> None:
+        self._ask("task/free", task=task_id, by=by, why=why)
 
     def release(self, task_id: str, worker: str, *, note: str, branch: str) -> None:
         # The claim already names the branch, and the ledger hands it to the next worker.

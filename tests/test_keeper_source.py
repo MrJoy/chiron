@@ -241,6 +241,27 @@ def test_a_claim_declared_waiting_does_not_lapse(world):
     assert world.source().ready() == []
 
 
+def test_a_kept_claim_stays_kept_until_its_worker_releases_it(world):
+    """Catches time alone freeing a task whose run may still be going, also after an ordinary
+    refresh, and a release that leaves the next claim kept."""
+    world.add_task("t1", "alpha")
+    source = world.source()
+    claim(source, "t1", A, lease_seconds=600)
+    source.beat("t1", A, note="starting", keep=True)
+    source.beat("t1", A, note="a commit landed")
+    assert world.source().silent() == []
+
+    world.clock.advance(30 * 24 * 3600)
+    assert refusal_of(lambda: claim(world.source(), "t1", B)).detail["holder"] == A
+    assert world.source().ready() == []
+    assert [(row["task"], row["holder"]) for row in world.source().silent()] == [("t1", A)]
+
+    source.release("t1", A, note="stopped", branch="keeper/alpha")
+    claim(world.source(), "t1", B, lease_seconds=600)
+    world.clock.advance(601)
+    claim(world.source(), "t1", C)
+
+
 def test_a_claim_no_longer_declared_waiting_can_lapse_again(world):
     """Catches a build that once waited, went back to work and then died, holding its task
     forever.

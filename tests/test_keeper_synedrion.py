@@ -29,6 +29,7 @@ class Service:
         self.calls: list[tuple[str, dict | None, str | None]] = []
         self.override: tuple[int, dict] | None = None
         self.drop: str | None = None
+        self.stopped: list[dict] = []
 
     def answer(self, path: str, body: dict | None) -> tuple[int, dict]:
         if self.override:
@@ -36,6 +37,10 @@ class Service:
         if path == "views/offers":
             free = [o for o in self.offers if o["task"]["id"] not in self.claims]
             return 200, {"ok": True, "offers": free, "goals": []}
+        if path == "views/stopped":
+            return 200, {"ok": True, "waiting": self.stopped, "idle": []}
+        if path == "task/free":
+            return 200, {"ok": True}
         task = body["task"]
         claim = self.claims.get(task)
         if path == "task/show":
@@ -52,6 +57,8 @@ class Service:
             del self.claims[task]
             if path == "done":
                 self.offers = [o for o in self.offers if o["task"]["id"] != task]
+        if path == "beat" and body.get("keep"):
+            claim["keep"] = True
         return 200, {"ok": True}
 
     def bodies(self, path: str) -> list[dict]:
@@ -183,6 +190,32 @@ def test_a_waiting_run_names_what_it_waits_for(world, service, source, condition
     world.driver.progress("one")
     keeper.tick()
     assert "waits-on" not in service.bodies("beat")[-1]
+
+
+def test_a_claim_is_kept_before_its_run_starts(world, service, source):
+    """Catches a run whose task the ledger could give away at the end of a lease."""
+    offer(world, service, "one")
+    kept_at_start = []
+    start = world.driver.start
+    world.driver.start = lambda *a, **k: [
+        kept_at_start.append(service.claims["one"].get("keep")), start(*a, **k)][1]
+    world.keeper(source=source).tick()
+    assert kept_at_start == [True]
+
+
+def test_a_task_that_waits_for_another_machine_says_so(world, service, source):
+    row = {"task": "one", "repo": "shop", "worker": "mac-2", "since": "2026-12-28T20:00:00Z",
+           "why": "not-confirmed-stopped", "on": "worker"}
+    service.stopped = [row, {**row, "task": "far", "repo": "elsewhere"},
+                       {**row, "task": "two", "why": "needs-answer"}]
+    keeper = world.keeper(source=source)
+    keeper.tick()
+    keeper.tick()
+    [said] = world.events("not-confirmed-stopped")
+    assert (said["task"], said["detail"]["holder"]) == ("one", "mac-2")
+    keeper.free("one", by="ada", why="that Mac is gone")
+    [sent] = service.bodies("task/free")
+    assert sent == {"task": "one", "by": "ada", "why": "that Mac is gone"}
 
 
 def test_an_offer_that_moved_before_the_claim_starts_nothing(world, service, source):

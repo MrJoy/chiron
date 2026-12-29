@@ -29,11 +29,15 @@ def parser() -> Parser:
     root = Parser(prog="factory keeper")
     commands = root.add_subparsers(dest="action", required=True)
     default = os.getenv("FACTORY_KEEPER_HOME") or defaults.DEFAULT_HOME
-    for action in ("run", "list", "pause", "unpause", "stop", "say", "accept"):
+    for action in ("run", "list", "pause", "unpause", "stop", "say", "accept", "free"):
         cmd = commands.add_parser(action)
         cmd.add_argument("--home", type=Path, default=default)
         if action in {"stop", "say", "accept"}:
             cmd.add_argument("workstream")
+        if action == "free":
+            cmd.add_argument("task")
+            cmd.add_argument("--by", required=True)
+            cmd.add_argument("--why", required=True)
         if action == "say":
             cmd.add_argument("text")
         if action == "accept":
@@ -84,8 +88,9 @@ def _display(status, as_json):
     if as_json:
         print(json.dumps(status))
         return
-    runs = status.pop("runs")
-    for row in [status, *runs]:
+    runs, silent = status.pop("runs"), status.pop("silent")
+    waiting = [dict(waits_for=row.pop("holder"), **row) for row in silent]
+    for row in [status, *runs, *waiting]:
         print(" ".join(f"{key}={value}" for key, value in row.items()).replace("\n", "\\n"))
 
 
@@ -138,6 +143,8 @@ def _command(args):
             k.stop(args.workstream)
         case "say":
             k.say(args.workstream, args.text)
+        case "free":
+            k.free(args.task, by=args.by, why=args.why)
         case "accept":
             k.accept(args.workstream, by=args.by, source=args.source)
 
