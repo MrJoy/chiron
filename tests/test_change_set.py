@@ -24,27 +24,27 @@ class ChangeSetTests(unittest.TestCase):
     def test_every_member_required(self) -> None:
         for member in self.group.members:
             self.assertFalse(self.group.record_review(
-                member.name, member.commit, ready=False
+                member.name, member.commit, generation=self.group.generation, ready=False
             ).ready)
 
     def test_interface_invalidates_even_independent_peer(self) -> None:
         current = self.group.advance("api", B, ["schema.json"])
         self.assertEqual({m.name for m in current.members if m.stale}, {"client", "docs"})
         self.assertTrue(self.group.ready)
-        current = current.record_review("api", B, ready=True)
+        current = current.record_review("api", B, generation=current.generation, ready=True)
         self.assertFalse(current.ready)
         current = current.advance("api", C, ["notes"])
-        current = current.record_review("api", C, ready=True)
-        current = current.record_review("client", B, ready=True)
+        current = current.record_review("api", C, generation=current.generation, ready=True)
+        current = current.record_review("client", B, generation=current.generation, ready=True)
         self.assertFalse(current.ready)
-        self.assertTrue(current.record_review("docs", C, ready=True).ready)
+        self.assertTrue(current.record_review("docs", C, generation=current.generation, ready=True).ready)
 
     def test_private_change_requires_only_new_pin_review(self) -> None:
         current = self.group.advance("api", C, ["other/schema.json"])
         self.assertFalse(current.ready)
         with self.assertRaises(ValueError):
-            current.record_review("api", A, ready=True)
-        self.assertTrue(current.record_review("api", C, ready=True).ready)
+            current.record_review("api", A, generation=current.generation, ready=True)
+        self.assertTrue(current.record_review("api", C, generation=current.generation, ready=True).ready)
 
     def test_unknown_member(self) -> None:
         with self.assertRaises(ValueError):
@@ -52,7 +52,7 @@ class ChangeSetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.group.advance("missing", C, [])
         with self.assertRaises(ValueError):
-            self.group.record_review("missing", C, ready=True)
+            self.group.record_review("missing", C, generation=self.group.generation, ready=True)
 
     def test_cycles(self) -> None:
         with self.assertRaises(ValueError):
@@ -70,3 +70,43 @@ class ChangeSetTests(unittest.TestCase):
         for pin in ("main", "abc1234", "0" * 40, "z" * 40, A + "a", A):
             with self.subTest(pin=pin), self.assertRaises(ValueError):
                 self.group.advance("api", pin, [])
+
+    def test_delayed_review_for_unchanged_peer(self) -> None:
+        pending = self.group.generation
+        current = self.group.advance("api", B, ["schema.json"])
+        fresh = current.generation
+        current = current.record_review("api", B, generation=fresh, ready=True)
+        current = current.record_review("docs", C, generation=fresh, ready=True)
+        with self.assertRaisesRegex(ValueError, "generation"):
+            current.record_review("client", B, generation=pending, ready=True)
+        self.assertFalse(current.ready)
+        self.assertTrue(current.record_review("client", B, generation=fresh, ready=True).ready)
+
+    def test_rename_by_peer_and_later_edit(self) -> None:
+        moved = self.group.advance(
+            "client", C, ["schema.json", "new.json"], interfaces={"api": ("new.json",)}
+        )
+        self.assertEqual({m.name for m in moved.members if m.stale}, {"api", "docs"})
+        for member in moved.members:
+            moved = moved.record_review(
+                member.name, member.commit, generation=moved.generation, ready=True
+            )
+        self.assertTrue(moved.ready)
+        edited = moved.advance("api", B, ["new.json"])
+        self.assertEqual({m.name for m in edited.members if m.stale}, {"client", "docs"})
+        unrelated = moved.advance("api", B, ["schema.json"])
+        self.assertFalse(any(m.stale for m in unrelated.members))
+
+    def test_match_paths_by_repository(self) -> None:
+        group = ChangeSet((
+            Member("one", A, interfaces=("contract",), repository="alpha"),
+            Member("two", B, repository="alpha"),
+            Member("three", C, repository="beta"),
+        ))
+        local = group.advance("two", A, ["contract"])
+        self.assertEqual({m.name for m in local.members if m.stale}, {"one", "three"})
+        remote = group.advance("three", A, ["contract"])
+        self.assertFalse(any(m.stale for m in remote.members))
+        for owner in ("missing", "three"):
+            with self.subTest(owner=owner), self.assertRaises(ValueError):
+                group.advance("two", A, [], interfaces={owner: ()})

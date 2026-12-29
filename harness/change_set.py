@@ -1,9 +1,10 @@
 """Track joint readiness across pinned pull requests without granting merge authority."""
 
 import re
-from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from graphlib import TopologicalSorter
+from uuid import UUID, uuid4
 
 
 @dataclass(frozen=True)
@@ -14,8 +15,11 @@ class Member:
     interfaces: tuple[str, ...] = ()
     ready: bool = False
     stale: bool = False
+    repository: str = "default"
 
     def __post_init__(self) -> None:
+        if not isinstance(self.repository, str) or not self.repository.strip():
+            raise ValueError("missing repository")
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("missing member name")
         if not isinstance(self.commit, str) or not re.fullmatch(
@@ -34,6 +38,7 @@ class Member:
 @dataclass(frozen=True)
 class ChangeSet:
     members: tuple[Member, ...]
+    generation: UUID = field(default_factory=uuid4)
 
     def __post_init__(self) -> None:
         by_name = {member.name: member for member in self.members}
@@ -59,24 +64,48 @@ class ChangeSet:
                 return member
         raise ValueError(f"unknown member: {name}")
 
-    def advance(self, name: str, commit: str, changed_files: Iterable[str]) -> "ChangeSet":
+    def advance(
+        self, name: str, commit: str, changed_files: Iterable[str], *,
+        interfaces: Mapping[str, tuple[str, ...]] | None = None,
+    ) -> "ChangeSet":
         """Repin one member using the complete diff from its previous commit."""
         old = self._lookup(name)
         if commit == old.commit:
             raise ValueError("expected a new commit")
         if isinstance(changed_files, str):
             raise ValueError("expected a collection of paths")
-        shared = not set(old.interfaces).isdisjoint(changed_files)
-        updated = replace(old, commit=commit, ready=False, stale=False)
+        declarations = dict(interfaces) if interfaces is not None else {}
+        for owner in declarations:
+            if self._lookup(owner).repository != old.repository:
+                raise ValueError("cannot update interfaces in another repository")
+
+        paths = set(changed_files)
+        members = []
+        shared = False
+        for member in self.members:
+            updated = replace(member, interfaces=declarations.get(member.name, member.interfaces))
+            if member.repository == old.repository and (
+                paths.intersection(member.interfaces)
+                or set(updated.interfaces) != set(member.interfaces)
+            ):
+                shared = True
+            if member.name == name:
+                updated = replace(updated, commit=commit, ready=False, stale=False)
+            members.append(updated)
+
         return ChangeSet(tuple(
-            updated if member == old else replace(member, stale=True) if shared else member
-            for member in self.members
+            replace(member, stale=True) if shared and member.name != name else member
+            for member in members
         ))
 
-    def record_review(self, name: str, commit: str, *, ready: bool) -> "ChangeSet":
+    def record_review(
+        self, name: str, commit: str, *, generation: UUID, ready: bool,
+    ) -> "ChangeSet":
         """Apply a fresh assessment against this snapshot only."""
         old = self._lookup(name)
+        if generation != self.generation:
+            raise ValueError("review does not match current generation")
         if commit != old.commit:
             raise ValueError("review does not match pinned commit")
         updated = replace(old, ready=ready, stale=False)
-        return ChangeSet(tuple(updated if m == old else m for m in self.members))
+        return replace(self, members=tuple(updated if m == old else m for m in self.members))
