@@ -53,6 +53,11 @@ public API is still pre-1.0.
 
 - `/build` reviews with the code passes and challenge lenses in `docs/standards/REVIEW.md`. It no
   longer calls the `advocate` command.
+- `factory receipts` validates a build only if it can show that it runs on another account than the
+  keeper, with a token that only it can read. It needs `name`, `builders` and, for an `http` ledger,
+  `ledger_account` in its settings, and `--check` says whether they hold. It now also leaves builds
+  to somebody else that change existing tests or how they are tested. See
+  [Validating from GitHub's jobs](docs/CI-RECEIPTS.md).
 
 ### Fixed
 
