@@ -234,15 +234,27 @@ def _kindex_check(path_env: str) -> Check:
     fix = "pip install 'kindex[mcp,kinbase]>=0.48.1' (reinstall if kindex-lite is missing)"
     lite = shutil.which("kindex-lite", path=path_env)
     if lite is None:
-        return Check("warn", "kindex", "kindex-lite not found; Coder and Tester lanes refuse to "
-                     f"launch without it. Fix: {fix}")
+        return Check("fail", "kindex", "kindex-lite not found; Coder and Tester lanes refuse to "
+                     "launch without it", fix)
     kin = Path(lite).resolve().parent / "kin"
-    done = subprocess.run([str(kin), "--version"], capture_output=True, text=True, check=False)
+    try:
+        done = subprocess.run([str(kin), "--version"], capture_output=True, text=True, check=False)
+    except OSError as exc:
+        return Check("fail", "kindex", f"cannot run {kin}: {exc}", fix)
     match = re.search(r"(\d+)\.(\d+)\.(\d+)", done.stdout)
     if done.returncode != 0 or match is None or tuple(map(int, match.groups())) < (0, 48, 0):
-        return Check("warn", "kindex", f"Kindex beside {lite} is older than 0.48.0 or unreadable; "
-                     f"lanes will refuse to launch. Fix: {fix}")
+        return Check("fail", "kindex", f"Kindex beside {lite} is older than 0.48.0 or unreadable",
+                     fix)
     return Check("ok", "kindex", f"kindex-lite {match.group(0)} at {lite}")
+
+
+def _tmux_check(path_env: str) -> Check:
+    executable = os.environ.get("FACTORY_TMUX") or "tmux"
+    found = shutil.which(executable, path=path_env)
+    if found is None:
+        return Check("fail", "tmux", f"{executable} not found or not executable",
+                     "install tmux and unset FACTORY_TMUX, or set it to the tmux executable")
+    return Check("ok", "tmux", found)
 
 
 def _timeout_check(path_env: str) -> Check:
@@ -260,6 +272,7 @@ def doctor(layout: Layout, path_env: str) -> list[Check]:
     checks += _launcher_check(layout, path_env)
     checks += _loader_checks(layout)
     checks.append(_kindex_check(path_env))
+    checks.append(_tmux_check(path_env))
     checks.append(_timeout_check(path_env))
     if shutil.which("claude", path=path_env) is None:
         checks.append(Check("warn", "claude", "Claude Code CLI not found; the /commands need it "

@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -36,8 +37,11 @@ def _layout(tmp_path: Path) -> inst.Layout:
 def _path_env(layout: inst.Layout, tmp_path: Path) -> str:
     claude_dir = tmp_path / "claude-bin"
     claude_dir.mkdir(exist_ok=True)
-    (claude_dir / "claude").write_text("#!/bin/sh\n", encoding="utf-8")
-    (claude_dir / "claude").chmod(0o755)
+    for name in ("claude", "tmux", "kindex-lite", "kin", "timeout"):
+        tool = claude_dir / name
+        body = "echo 0.48.0\n" if name == "kin" else ""
+        tool.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        tool.chmod(0o755)
     return os.pathsep.join([str(layout.bindir), str(claude_dir)])
 
 
@@ -45,6 +49,57 @@ def _failing(checks: list[inst.Check]) -> set[str]:
     return {c.name for c in checks if c.status == "fail"}
 
 
+@patch.dict(os.environ, FACTORY_TMUX="")
+def test_doctor_requires_kindex(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    inst.install(layout)
+    path = _path_env(layout, tmp_path)
+    tools = tmp_path / "claude-bin"
+    for tool in ("kindex-lite", "kin"):
+        hidden = (tools / tool).rename(tools / "hidden")
+        text, ready = inst.report(inst.doctor(layout, path))
+        assert not ready and "NOT READY" in text and "pip install" in text
+        hidden.rename(tools / tool)
+
+
+@patch.dict(os.environ, FACTORY_TMUX="")
+def test_doctor_rejects_old_kindex(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    inst.install(layout)
+    path = _path_env(layout, tmp_path)
+    (tmp_path / "claude-bin" / "kin").write_text("#!/bin/sh\necho 0.47.9\n", encoding="utf-8")
+    text, ready = inst.report(inst.doctor(layout, path))
+    assert not ready and "0.48.0" in text and "pip install" in text
+
+
+@patch.dict(os.environ, FACTORY_TMUX="")
+def test_doctor_requires_selected_tmux(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    inst.install(layout)
+    path = _path_env(layout, tmp_path)
+    os.environ["FACTORY_TMUX"] = "custom-tmux"
+    text, ready = inst.report(inst.doctor(layout, path))
+    assert not ready and "custom-tmux" in text and "FACTORY_TMUX" in text
+    tools = tmp_path / "claude-bin"
+    (tools / "tmux").rename(tools / "custom-tmux")
+    assert inst.report(inst.doctor(layout, path))[1]
+    del os.environ["FACTORY_TMUX"]
+    assert _failing(inst.doctor(layout, path)) == {"tmux"}
+
+
+@patch.dict(os.environ, FACTORY_TMUX="")
+def test_doctor_optional_tools_only_warn(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    inst.install(layout)
+    path = _path_env(layout, tmp_path)
+    for tool in ("timeout", "claude"):
+        (tmp_path / "claude-bin" / tool).unlink()
+    checks = inst.doctor(layout, path)
+    assert {c.name for c in checks if c.status == "warn"} == {"timeout", "claude"}
+    assert inst.report(checks)[1]
+
+
+@patch.dict(os.environ, FACTORY_TMUX="")
 def test_install_then_doctor_is_ready(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
     inst.install(layout)
@@ -107,6 +162,7 @@ def test_doctor_names_each_missing_piece(tmp_path: Path) -> None:
     assert not ready and "make install" in text
 
 
+@patch.dict(os.environ, FACTORY_TMUX="")
 def test_normal_install_is_ready_without_historical_signer(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
     inst.install(layout)
