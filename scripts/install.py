@@ -243,8 +243,9 @@ def _kindex_check(path_env: str) -> Check:
                      "launch without it", fix)
     kin = Path(lite).resolve().parent / "kin"
     try:
-        done = subprocess.run([str(kin), "--version"], capture_output=True, text=True, check=False)
-    except OSError as exc:
+        done = subprocess.run([str(kin), "--version"], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, check=False, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
         return Check("fail", "kindex", f"cannot run {kin}: {exc}", fix)
     match = re.search(r"(\d+)\.(\d+)\.(\d+)", done.stdout)
     if done.returncode != 0 or match is None or tuple(map(int, match.groups())) < (0, 48, 0):

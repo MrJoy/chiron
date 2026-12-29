@@ -101,6 +101,20 @@ def test_doctor_rejects_old_kindex_override_despite_valid_path(tmp_path: Path) -
     assert not ready and str(lite) in text and "pip install" in text
 
 
+def test_doctor_rejects_slow_kindex_override(tmp_path: Path) -> None:
+    lite = tmp_path / "kindex-lite"
+    lite.touch(mode=0o755)
+    command = [str(tmp_path.resolve() / "kin"), "--version"]
+    with patch.dict(os.environ, FACTORY_KINDEX_LITE_BIN=str(lite)), patch.object(
+        subprocess, "run", side_effect=subprocess.TimeoutExpired(command, 10)
+    ) as run:
+        text, ready = inst.report([inst._kindex_check("")])
+    assert run.call_args.args[0] == command
+    assert run.call_args.kwargs["timeout"] == 10
+    assert not ready and "NOT READY" in text and "timed out" in text
+    assert "FACTORY_KINDEX_LITE_BIN" in text
+
+
 @patch.dict(os.environ, FACTORY_TMUX="")
 def test_doctor_rejects_unusable_kindex_override(tmp_path: Path) -> None:
     layout = _layout(tmp_path)
