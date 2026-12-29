@@ -38,7 +38,8 @@ type kinbaseWorld struct {
 	ran        [][]string
 	noClock    bool // a kinbase too old to take its clock from the snapshot
 	snapshot   bool
-	silent     bool // kinbase stops without answering when asked for its clock
+	refusal    string // what kinbase answers instead, asked for its clock
+	silent     bool   // kinbase stops without answering when asked for its clock
 }
 
 func newKinbaseWorld(t *testing.T, w kinbaseWorld) *kinbaseWorld {
@@ -95,7 +96,13 @@ func (w *kinbaseWorld) run(_ context.Context, c *exec.Cmd) error {
 			must(w.t, os.WriteFile(filepath.Join(dir, "oidc.json"), []byte(`{"session":1}`), 0o600))
 		case slices.Contains(args, "snapshot") && w.silent:
 			return errors.New("signal: killed")
-		case slices.Contains(args, "snapshot") && w.snapshot && !w.noClock:
+		case slices.Contains(args, "snapshot") && w.refusal != "":
+			fmt.Fprint(c.Stdout, w.refusal)
+			return errors.New("exit status 5")
+		case slices.Contains(args, "snapshot") && w.noClock:
+			fmt.Fprint(c.Stdout, `{"error": {"code": "CONFIG_INVARIANT", "message": "premature end of input", "remediation": "Pass --as-of as RFC 3339 UTC with millisecond precision."}}`)
+			return errors.New("exit status 5")
+		case slices.Contains(args, "snapshot") && w.snapshot:
 			fmt.Fprint(c.Stdout, `{"as_of": "2026-01-02T03:04:05.000Z"}`)
 		case !slices.Contains(args, "snapshot") && slices.Contains(args, "--as-of") && nonEmpty(filepath.Join(dir, "oidc.json")):
 			w.snapshot = true
@@ -267,6 +274,29 @@ func TestAKinbaseThatDoesNotAnswerIsNotCalledTooOld(t *testing.T) {
 	err := (&kinbaseConnectStep{}).Apply(context.Background(), w.env)
 	if err == nil || !strings.Contains(err.Error(), "did not answer") || strings.Contains(err.Error(), "older") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// Kinbase uses one code for a version too old to ask and for a bad token file.
+// Only the first is cured by a newer Kinbase.
+func TestAnotherRefusalIsNotCalledAnOldKinbase(t *testing.T) {
+	w := newKinbaseWorld(t, kinbaseWorld{doppler: true, signedIn: true, access: true,
+		refusal: `{"error": {"code": "CONFIG_INVARIANT", "message": "facts token file does not hold a bare bearer token", "remediation": "Write the token alone."}}`})
+	err := (&kinbaseConnectStep{}).Apply(context.Background(), w.env)
+	if err == nil || !strings.Contains(err.Error(), "bare bearer token") || strings.Contains(err.Error(), "older") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// Kinbase answers from its cache while the store is out of reach, with as_of
+// beside the error. That is neither connected nor a reason to sign in again.
+func TestAnUnreachableStoreIsNotCalledConnected(t *testing.T) {
+	w := newKinbaseWorld(t, kinbaseWorld{doppler: true, signedIn: true, access: true})
+	must(t, (&kinbaseConnectStep{}).Apply(context.Background(), w.env))
+	w.refusal = `{"as_of": "2026-01-02T03:04:05.000Z", "error": {"code": "COMPANY_UNREACHABLE", "message": "no answer"}}`
+	st, detail, _ := (&kinbaseConnectStep{}).Check(context.Background(), w.env)
+	if st != StatusDone || !strings.Contains(detail, "did not answer") || strings.Contains(detail, "connected") {
+		t.Fatalf("got %v %q", st, detail)
 	}
 }
 
