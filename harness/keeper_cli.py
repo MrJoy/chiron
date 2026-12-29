@@ -60,10 +60,10 @@ def parser() -> Parser:
 def _run(k, args):
     with locked(k.home / defaults.RUN_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB):
         with k._session():
-            for name in ("tasks", "synedrion"):
+            for name, path in (("tasks", args.tasks), ("synedrion", args.synedrion)):
                 k.data.pop(name, None)
-                if getattr(args, name):
-                    k.data[name] = str(getattr(args, name).resolve())
+                if path:
+                    k.data[name] = str(path.resolve())
         stopped = threading.Event()
         previous = signal.signal(signal.SIGTERM, lambda *_: stopped.set())
         detail = dict(slots=k.slots, temporary=keeper.temporary(k.home))
