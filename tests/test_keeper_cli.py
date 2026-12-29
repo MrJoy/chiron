@@ -163,6 +163,8 @@ USAGE_ERRORS = {
     "run-without-tasks": ("run", "--home", "{home}"),
     "run-slots-not-a-number": ("run", "--tasks", "{tasks}", "--home", "{home}",
                                "--slots", "many"),
+    "run-lease-too-short": ("run", "--tasks", "{tasks}", "--home", "{home}", "--once",
+                            "--allow-temporary-home", "--lease-seconds", "479"),
     "unknown-subcommand": ("frobnicate", "--home", "{home}"),
     "say-without-text": ("say", "--home", "{home}", "alpha"),
     "stop-without-a-name": ("stop", "--home", "{home}"),

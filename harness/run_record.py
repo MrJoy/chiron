@@ -2026,6 +2026,9 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             # Manifest and script creation must not stretch the authenticated deadline.
             if readiness is not None and readiness.remaining() <= 0:
                 raise ValueError("expired prelaunch proof")
+            # The checks above can take minutes. A keeper's claim must still be good here.
+            if lifecycle.claim_ending(root):
+                raise ValueError("the keeper's claim on this run is ending; nothing was started")
             creating = not created
             subprocess.run(
                 [*tmux, *args, "-n", role, "-c", doc["repository"], *otel_args, shell_command,

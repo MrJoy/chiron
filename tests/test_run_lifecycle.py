@@ -7,13 +7,16 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from factory_runtime.storage import run_storage_lock
-from harness import keeper_prepare, lane_watchdog, run_lifecycle, run_record
+from harness import keeper_prepare, keeper_settings, lane_watchdog, run_lifecycle, run_record
+from tests.keeper_support import Clock, ScriptedDriver, World
 
 BASE = Path(__file__).resolve().parents[1]
 URL = "https://github.com/example/project/pull/17"
@@ -195,6 +198,82 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
     finally:
         tmux(doc, "kill-session", "-t", f"={first.name}")
         tmux(sibling, "kill-session", "-t", f"={other.name}")
+
+
+def test_the_next_worker_starts_only_after_the_watcher_has_verified_the_stop(
+        tmp_path, monkeypatch, fixture_coordinator_env):
+    """The first keeper starts a run and is never heard from again. Its real watcher, at its
+    real pace, has to end a Validator that ignores the first signal before the claim lapses,
+    while a second keeper keeps asking for the task.
+
+    Real: both keepers, the tasks file, tmux, the processes, the watcher as startup launches
+    it, the shortest claim and its margin. The first keeper's clock is set back so that its
+    run's time to stop is seconds away. The second's leaps to the end of the claim."""
+    if not shutil.which("tmux"):
+        pytest.skip("tmux unavailable")
+    monkeypatch.setenv("TMUX_TMPDIR", "/tmp")
+    lease, margin = keeper_settings.SHORTEST_LEASE, keeper_settings.FENCE
+    begun = time.time()
+    world = World(tmp_path)
+    world.clock.now = datetime.fromtimestamp(begun - (lease - margin) + 3, UTC)
+    lapses = begun + margin + 3
+    second = world.sibling("keeper-home-b", "host-b:keeper")
+    second.clock = Clock()
+    world.add_task("t1", "alpha")
+    root = world.home / "runs" / "alpha"
+
+    class RealRun(ScriptedDriver):
+        def start(self, name, *, task_file, repo):
+            run_record.create(self.home / "runs", name, repo, task_file.read_bytes())
+            _, doc = run_record.load(root.parent, name)
+            run_lifecycle._tmux(
+                doc, "new-session", "-d", "-s", name, "-n", "validator",
+                "exec sh -c 'trap \"\" TERM HUP; while :; do sleep 1; done'",
+            ).check_returncode()
+            pid = int(run_lifecycle._tmux(
+                doc, "list-panes", "-t", name, "-F", "#{pane_pid}").stdout)
+            table = wait_until(lane_watchdog.process_snapshot)
+            identity.update(pid=pid, started=table[pid]["started"])
+            (root / "validator-process.json").write_text(json.dumps({
+                "schema": "factory-worker-process/1", "slot": "validator", "worker": identity,
+            }))
+            watchers.append(subprocess.Popen(
+                [sys.executable, "-m", "harness.run_lifecycle", str(root)], cwd=BASE,
+                env={**os.environ, "PYTHONPATH": str(BASE)}, start_new_session=True))
+
+    identity: dict = {}
+    watchers: list = []
+    world.driver = RealRun(world.home)
+    rival = second.keeper()
+
+    def ask(at):
+        second.clock.now = datetime.fromtimestamp(at, UTC)
+        rival.tick()
+        return second.driver.started_names()
+
+    def alive():
+        return run_lifecycle._alive(identity, wait_until(lane_watchdog.process_snapshot))
+
+    def stopped():
+        assert ask(time.time()) == [], "the claim still stands"
+        path = root / run_lifecycle.TERMINAL
+        return path.exists() and json.loads(path.read_text())["teardown"] == "stopped"
+
+    try:
+        world.keeper(lease_seconds=lease).tick()
+        assert alive()
+        wait_until(stopped, timeout=margin)
+        assert not alive()
+        assert time.time() < lapses - margin / 2, "a slower machine has as long again"
+        assert ask(lapses - 5) == []
+        assert ask(lapses + 1) == ["alpha"]
+    finally:
+        for watcher in watchers:
+            watcher.kill()
+            watcher.wait()
+        if root.exists():
+            _, doc = run_record.load(root.parent, root.name)
+            run_lifecycle._tmux(doc, "kill-session", "-t", f"={root.name}")
 
 
 @pytest.mark.parametrize("trigger", ["close", "exit", "handoff", "expired-handoff"])

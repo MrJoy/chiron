@@ -236,6 +236,8 @@ class FactoryDriver:
         run_record.message(run_record.run_root(self.runs, name), "validator", "founder", text)
 
     def stop(self, name: str) -> None:
+        if not (run_record.run_root(self.runs, name) / defaults.RECORD).exists():
+            return  # Nothing launches before the record is written.
         root, doc = run_record.load(self.runs, name)
         with run_storage_lock(root, lifecycle=True):
             table = lane_watchdog.process_snapshot()

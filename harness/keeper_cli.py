@@ -93,7 +93,8 @@ def _command(args):
     home = args.home.expanduser().resolve()
     if args.action == "run":
         if (
-            min(args.slots, args.every, args.lease_seconds) <= 0
+            min(args.slots, args.every) <= 0
+            or args.lease_seconds < defaults.SHORTEST_LEASE
             or min(args.quiet_minutes, args.answer_minutes, args.max_restarts, args.min_free_gb) < 0
         ):
             raise SystemExit(64)

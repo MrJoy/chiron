@@ -16,9 +16,15 @@ from __future__ import annotations
 
 import pytest
 
-from harness.keeper import hold_state
+from harness.keeper import Refused, hold_state
 from harness.keeper_prepare import claim_ending
-from tests.keeper_support import DroppedReplies, OvertakenSource, SwitchableSource, World
+from tests.keeper_support import (
+    DroppedReplies,
+    OvertakenSource,
+    SlowAfterClaim,
+    SwitchableSource,
+    World,
+)
 
 OTHER = "host-b:keeper"
 
@@ -560,6 +566,202 @@ def test_another_machine_takes_over_only_after_the_first_run_has_stopped(world):
     first_keeper.tick()
     assert world.run(first_keeper, "alpha")["state"] == "lost"
     assert world.driver.resumed == []
+
+
+def _rival(world: World) -> World:
+    second = world.sibling("keeper-home-b", OTHER)
+    second.clock = world.clock
+    return second
+
+
+def _running(*worlds: World) -> int:
+    return sum(w.driver.runs["alpha"].alive for w in worlds if "alpha" in w.driver.runs)
+
+
+def test_a_start_that_took_too_long_to_prepare_does_not_join_the_next_owner(world):
+    """Catches a launch on an old claim: the clone outlasts it, another machine gets the
+    task and starts it, and then the first machine finishes cloning and starts it too."""
+    world.add_task("t1", "alpha")
+    second = _rival(world)
+    second_keeper = second.keeper(lease_seconds=600)
+
+    def meanwhile():
+        world.clock.advance(601)
+        second_keeper.tick()
+        assert second.driver.started_names() == ["alpha"]
+
+    keeper = world.keeper(source=SlowAfterClaim(world.source(), meanwhile), lease_seconds=600)
+    keeper.tick()
+    keeper.tick()
+
+    assert world.driver.start_attempts == []
+    assert _running(world, second) == 1
+    assert world.holder("t1") == OTHER, "their claim is left alone"
+
+
+@pytest.mark.parametrize("after", [599, 601], ids=["claim-good", "claim-lapsed"])
+def test_a_slow_preparation_nobody_overtook_starts_once_under_a_whole_claim(world, after):
+    world.add_task("t1", "alpha")
+    source = SlowAfterClaim(world.source(), lambda: world.clock.advance(after))
+    keeper = world.keeper(source=source, lease_seconds=600)
+    keeper.tick()
+    keeper.tick()
+
+    assert world.driver.started_names() == ["alpha"]
+    assert not claim_ending(world.home / "runs" / "alpha", world.clock().timestamp() + 400)
+
+
+def test_nothing_starts_when_the_claim_cannot_be_checked_after_preparing(world):
+    world.add_task("t1", "alpha")
+
+    def meanwhile():
+        source.reachable = False
+
+    source = SlowAfterClaim(world.source(), meanwhile)
+    keeper = world.keeper(source=source, lease_seconds=600)
+    keeper.tick()
+    assert world.driver.start_attempts == []
+
+    source.reachable = True
+    keeper.tick()
+    keeper.tick()
+    assert world.driver.started_names() == ["alpha"]
+
+
+@pytest.mark.parametrize("step", ["start", "resume"])
+def test_a_launch_that_outlasted_its_claim_is_stopped_in_the_same_pass(world, step):
+    """Catches a run left going because its launch, and not its preparation, was slow."""
+    world.add_task("t1", "alpha")
+    second = _rival(world)
+    second_keeper = second.keeper(lease_seconds=600)
+    keeper = world.keeper(lease_seconds=600, max_restarts=1)
+    if step == "resume":
+        world.start_working(keeper, "alpha")
+        world.driver.kill("alpha")
+    world.driver.meanwhile["alpha"] = lambda: world.clock.advance(500)
+    keeper.tick()
+
+    assert world.driver.stopped == ["alpha"] and _running(world) == 0
+    keeper.tick()
+    second_keeper.tick()
+    assert _running(world) == 1 and second.driver.started == []
+    assert world.run(keeper, "alpha")["restarts"] == (step == "resume"), "being slow is free"
+
+
+def test_a_resume_renews_its_claim_first_however_old_the_pass_is(world):
+    """Catches a resume that trusts the time its pass began. Here a slow start of one
+    build uses up most of the claim of another that is waiting to be resumed."""
+    world.add_task("t1", "alpha")
+    keeper = world.keeper(lease_seconds=600, quiet_seconds=10**6)
+    world.start_working(keeper, "alpha")
+    root = world.home / "runs" / "alpha"
+    world.pass_time(keeper, 200)
+    world.driver.kill("alpha")
+    seen = []
+    world.driver.meanwhile["alpha"] = lambda: seen.append(
+        claim_ending(root, world.clock().timestamp() + 400))
+    keeper.tick()
+    assert seen == [False]
+
+
+def test_a_failed_start_is_stopped_before_its_task_is_handed_back(world):
+    """Catches a start that breaks after its agent is already running: handing the task
+    back at once lets another machine start beside what is still going here."""
+    world.add_task("t1", "alpha")
+    second = _rival(world)
+    second_keeper = second.keeper()
+    world.driver.half_launched.add("alpha")
+    keeper = world.keeper()
+    keeper.tick()
+    second_keeper.tick()
+
+    assert world.driver.stopped == ["alpha"]
+    assert second.driver.started_names() == ["alpha"]
+    assert _running(world, second) == 1
+
+
+def test_a_failed_start_that_cannot_be_stopped_keeps_its_claim_until_it_is(world):
+    """Catches a hand-back on hope. The claim is kept for as long as the stop fails."""
+    world.add_task("t1", "alpha")
+    second = _rival(world)
+    second_keeper = second.keeper(lease_seconds=600)
+    world.driver.half_launched.add("alpha")
+    world.driver.faults.add(("stop", "alpha"))
+    keeper = world.keeper(lease_seconds=600)
+    for _ in range(20):
+        keeper.tick()
+        second_keeper.tick()
+        world.clock.advance(100)
+    assert second.driver.started == [] and world.driver.resumed == []
+
+    world.driver.faults.clear()
+    world.driver.half_launched.clear()
+    keeper.tick()
+    second_keeper.tick()
+    assert world.driver.stopped == ["alpha"] and world.driver.resumed == ["alpha"]
+    assert _running(world, second) == 1 and second.driver.started == []
+    assert world.events("failure") == []
+
+
+def test_what_a_failed_resume_left_running_is_stopped_in_an_outage_too(world):
+    """Catches a run on record as dead that is not, so its claim ending is ignored."""
+    world.add_task("t1", "alpha")
+    source = SwitchableSource(world.source())
+    keeper = world.keeper(source=source, lease_seconds=600, quiet_seconds=10**6)
+    world.start_working(keeper, "alpha")
+    world.driver.kill("alpha")
+    world.driver.half_launched.add("alpha")
+    keeper.tick()
+    assert _running(world) == 1 and world.run(keeper, "alpha")["state"] == "dead"
+
+    source.reachable = False
+    world.pass_time(keeper, 500)
+    assert _running(world) == 0
+
+
+def test_a_run_whose_keeper_died_while_starting_it_is_stopped_and_started_again(world):
+    """Catches a run with no watcher: the watcher is the last thing a start brings up, so
+    a run whose start was cut short has nothing to stop it when its claim ends."""
+    world.add_task("t1", "alpha")
+
+    def killed():
+        world.driver.runs["alpha"].alive = True
+        raise SystemExit
+
+    world.driver.meanwhile["alpha"] = killed
+    with pytest.raises(SystemExit):
+        world.keeper().tick()
+    assert _running(world) == 1
+
+    keeper = world.keeper()
+    keeper.tick()
+    keeper.tick()
+    assert world.driver.stopped == ["alpha"] and world.driver.resumed == ["alpha"]
+    assert world.run(keeper, "alpha")["restarts"] == 0
+
+
+def test_a_run_given_up_on_is_stopped_before_its_task_is_handed_back(world):
+    """Catches a dead Validator taken for a dead run. Its other agents may still work."""
+    world.add_task("t1", "alpha")
+    keeper = world.keeper(max_restarts=0)
+    world.start_working(keeper, "alpha")
+    world.driver.kill("alpha")
+    world.driver.faults.add(("stop", "alpha"))
+    keeper.tick()
+    assert world.holder("t1") == world.worker and world.events("failure") == []
+
+    world.driver.faults.clear()
+    keeper.tick()
+    assert world.driver.stopped == ["alpha"]
+    assert world.holder("t1") is None and len(world.events("failure")) == 1
+
+
+def test_a_claim_too_short_to_stop_a_run_in_is_refused(world):
+    """Catches a promise that cannot be kept: stopping a run takes the watcher's next
+    look and a slow shutdown, and a claim shorter than that ends first."""
+    with pytest.raises(Refused, match="lease-too-short"):
+        world.keeper(lease_seconds=479)
+    world.keeper(lease_seconds=480)
 
 
 def test_each_run_is_told_when_to_stop_by_itself(world):

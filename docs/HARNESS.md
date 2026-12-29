@@ -1475,6 +1475,9 @@ stops its local run and preserves the work.
 
 A claim lasts an hour from the last progress or declared wait. A run stops two minutes
 before its claim can end, so that nobody else can start the task while it still runs.
+Those two minutes hold a launch that has just begun, the watcher's next look and a
+shutdown that has to be forced. `--lease-seconds` sets the hour, and refuses less than
+480, because a shorter claim could end before its run has stopped.
 The run's own watcher stops it when no keeper is there to do so. A source that stays
 out of reach for most of an hour therefore stops the builds that depend on it. They
 carry on once it answers and the claim is confirmed, and that restart is not counted.
@@ -1484,7 +1487,12 @@ Nothing runs while it sleeps, so two copies can overlap only in those seconds.
 
 The keeper notes each claim before it asks for it. If the answer is lost, the next pass
 asks for the same claim again, then starts the task or hands it back.
-A run is restarted only under its claim: a lapsed one is taken back on the same terms first.
+A run is started or restarted only under a claim renewed just before, after any slow
+clone, and startup looks at the claim again as it opens each seat. A launch that outlasts
+its claim is stopped. A lapsed claim is taken back on the same terms first.
+A task is handed back only once its run has verifiably stopped, also after a failed start.
+A run whose keeper ended while starting it is stopped and started again on the next pass.
+Until then it has no watcher, so run the keeper as a service that comes back by itself.
 A task is done only when its required checks are green. A run closed without that
 gives its task back, and nothing that depends on it starts. Use a separate durable home per keeper and work source.
 The default is `~/.local/state/factory/keeper`. Set `FACTORY_KEEPER_HOME` or pass

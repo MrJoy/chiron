@@ -713,6 +713,30 @@ def test_a_restarted_claude_orchestrator_gets_its_inbox_wake_back_once(launch, m
         assert [c[c.index("-n") + 1] for c in calls if "new-window" in c] == opened
 
 
+@pytest.mark.parametrize("ends", ["before", "between"])
+def test_no_seat_starts_once_the_keepers_claim_is_ending(launch, monkeypatch, ends):
+    """The checks before a launch can take minutes, and another machine may then own the
+    task. The claim is looked at again right before each seat."""
+    from harness import keeper_prepare
+
+    root = launch[0]
+    calls = _seats(monkeypatch)
+    keeper_prepare.set_stop_at(root, time.time() + 600 if ends == "between" else 0)
+    fixture = subprocess.run
+
+    def slow(argv, **kwargs):
+        if "new-session" in argv:
+            keeper_prepare.set_stop_at(root, 0)
+        return fixture(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    with pytest.raises(ValueError, match="claim on this run is ending"):
+        run_record.start(root.parent, "task")
+    opened = [c for c in calls if "new-session" in c or "new-window" in c]
+    assert len(opened) == (ends == "between")
+    assert any("kill-session" in c for c in calls) == (ends == "between")
+
+
 def test_a_resumed_run_wakes_its_seats_despite_an_earlier_completion_stop(launch, monkeypatch):
     # chiron#196: a stop left by an earlier seat kept a resumed run's Validator from being woken.
     from harness import inbox_wake

@@ -12,10 +12,11 @@ QUIET = 1800
 ANSWER = 600
 RESTARTS = 2
 LEASE = 3600
-# How long before its claim can lapse a run is stopped. It covers a pass, a slow
-# shutdown and clocks that differ, so nobody else can start while it still runs.
+# How long before its claim can lapse a run is stopped. It covers a launch that has just
+# begun, the watcher's next look, a slow shutdown and clocks that differ, so nobody else
+# can start while it still runs. A claim too short to hold that much is refused.
 FENCE = 120
-FENCE_SHARE = 4
+SHORTEST_LEASE = 4 * FENCE
 SLEEP_GAP = 300
 GIB = 2**30
 FREE = 5 * GIB

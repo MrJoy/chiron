@@ -303,17 +303,21 @@ def _retire(root: Path, doc: dict[str, Any], terminal: dict[str, Any]) -> None:
     store(root / TERMINAL, {**terminal, "teardown": "stopped"})
 
 
+def claim_ending(root: Path) -> bool:
+    """Once a keeper's claim lapses, another machine may start the same task."""
+    keeper = importlib.import_module("harness.keeper_prepare")
+    return keeper.claim_ending(root, time.time())
+
+
 def _validator_terminal(
     root: Path, kickoff: bool, native: dict[str, Any] | None,
     table: dict[int, dict[str, Any]],
 ) -> tuple[str, dict[str, Any]] | None:
     """Call under lifecycle custody so a handoff cannot race a terminal decision."""
     if not kickoff:
-        # Once a keeper's claim lapses another machine may start the same task. This watcher
-        # stops the run first, even with no keeper running, and leaves it resumable.
-        keeper = importlib.import_module("harness.keeper_prepare")
+        # This watcher stops the run first, even with no keeper running, and leaves it resumable.
         return ("validator-exited", {"validator": native}) if native is not None and (
-            not _alive(native, table) or keeper.claim_ending(root, time.time())
+            not _alive(native, table) or claim_ending(root)
         ) else None
     inbox = importlib.import_module("harness.inbox_wake")
     if inbox.stopped(root):

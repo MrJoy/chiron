@@ -135,10 +135,20 @@ class ScriptedDriver:
         self.unobservable: set[str] = set()
         # (step, run name) pairs whose call fails with an unexpected error
         self.faults: set[tuple[str, str]] = set()
+        # What happens elsewhere while a start or resume of the named run is under way.
+        self.meanwhile: dict[str, Callable[[], None]] = {}
+        # Runs whose launch fails only after something of theirs is already running.
+        self.half_launched: set[str] = set()
 
     def _fault(self, step: str, name: str) -> None:
         if (step, name) in self.faults:
             raise ScriptedFault(f"{FAULT_MARKER}: {step} of {name} broke; token=s3cr3t-value")
+
+    def _launch(self, name: str) -> None:
+        self.meanwhile.pop(name, lambda: None)()
+        self.runs.setdefault(name, RunScript()).alive = True
+        if name in self.half_launched:
+            raise ScriptedFault(f"{FAULT_MARKER}: {name} broke after it had begun")
 
     # -- the declared seam ------------------------------------------------------------------
     def start(self, name: str, *, task_file: Path, repo: Path) -> None:
@@ -151,15 +161,15 @@ class ScriptedDriver:
         text = Path(task_file).read_text(encoding="utf-8")
         (self.home / "runs" / name).mkdir(parents=True, exist_ok=True)
         self.started.append(StartCall(name, Path(task_file), Path(repo), text))
-        self.runs[name] = RunScript()
+        self.runs[name] = RunScript(alive=False)
+        self._launch(name)
 
     def resume(self, name: str) -> None:
         if self.sign_in_needed:
             raise StartBlocked("sign-in")
         self._fault("resume", name)
         self.resumed.append(name)
-        if name in self.runs:
-            self.runs[name].alive = True
+        self._launch(name)
 
     def observe(self, name: str) -> Observation:
         if name in self.unobservable:
@@ -178,9 +188,10 @@ class ScriptedDriver:
 
     def stop(self, name: str) -> None:
         self._fault("stop", name)
+        if name not in self.runs:
+            return  # like the real driver: a run that never launched has nothing to stop
         self.stopped.append(name)
-        if name in self.runs:
-            self.runs[name].alive = False
+        self.runs[name].alive = False
 
     def foreign(self) -> int:
         return self.foreign_count
@@ -248,6 +259,22 @@ class SwitchableSource:
     def holder(self, task_id: str) -> str | None:
         self._gate()
         return self.inner.holder(task_id)
+
+
+class SlowAfterClaim(SwitchableSource):
+    """The real file work source, where getting ready takes a while after the next claim."""
+
+    def __init__(self, inner: FileSource, meanwhile: Callable[[], None]) -> None:
+        super().__init__(inner)
+        self.meanwhile: Callable[[], None] | None = meanwhile
+
+    def claim(self, task_id: str, worker: str, *, branch: str, lease_seconds: int,
+              revision: str | None = None) -> None:
+        super().claim(task_id, worker, branch=branch, lease_seconds=lease_seconds,
+                      revision=revision)
+        meanwhile, self.meanwhile = self.meanwhile, None
+        if meanwhile:
+            meanwhile()
 
 
 class DroppedReplies(SwitchableSource):

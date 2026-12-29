@@ -99,6 +99,8 @@ class Keeper:
         self.home = home.resolve()
         if temporary(self.home) and not allow_temporary_home:
             raise Refused("temporary-home")
+        if lease_seconds < defaults.SHORTEST_LEASE:
+            raise Refused("lease-too-short", {"shortest": defaults.SHORTEST_LEASE})
         self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = self.home / defaults.STATE
         self.source, self.driver, self.worker = source, driver, worker
@@ -106,7 +108,6 @@ class Keeper:
         self.slots, self.floor, self.lease = slots, min_free_bytes, lease_seconds
         self.quiet, self.answer, self.maximum = quiet_seconds, answer_seconds, max_restarts
         self.gap = sleep_gap_seconds
-        self.margin = min(defaults.FENCE, lease_seconds / defaults.FENCE_SHARE)
 
     @contextmanager
     def _session(self):
@@ -368,7 +369,7 @@ class Keeper:
 
     def _held_from(self, r, time):
         """Count a lease from before it was asked for, so it never ends sooner than thought."""
-        r["stop_at"] = time + self.lease - self.margin
+        r["stop_at"] = time + self.lease - defaults.FENCE
         set_stop_at(Path(r["run_root"]), r["stop_at"])
 
     def _renew(self, r, waiting=False):
@@ -376,9 +377,13 @@ class Keeper:
         self.source.beat(r["task"], self.worker, note=r["note"], waiting=waiting)
         self._held_from(r, time)
 
+    def _due(self, r):
+        """Read the clock again each time: one pass can clone or start for many minutes."""
+        return self.clock().timestamp() >= r["stop_at"]
+
     def _check_claim(self, r, slept):
         """Confirm the claim, taking a lapsed one back on this run's own terms, or stop it."""
-        due = self.seconds >= r["stop_at"]
+        due = self._due(r)
         if due and slept:
             # Nobody was here to renew the claim, which says nothing about the run.
             r["excused"] = True
@@ -401,7 +406,7 @@ class Keeper:
         except SourceUnavailable as exc:
             self.unverified[r["workstream"]] = exc
             self._error(r, exc)
-            if due and r["state"] != "dead":
+            if due and (r["state"] != "dead" or r.get("launching")):
                 r["excused"] = True
                 self._stop(r)
                 self._state(r, "dead")
@@ -427,6 +432,12 @@ class Keeper:
         obs = self._observe(r)
         if obs.final:
             self._finish(r, obs)
+            return
+        if r.get("launching"):
+            # That launch never finished, so nothing may be watching what it left running.
+            self._own(r)
+            self._state(r, "dead")
+            self._restart(r, r["launching"])
             return
         changed = obs.progress != r["progress"]
         if changed:
@@ -458,7 +469,7 @@ class Keeper:
         age = self.seconds - r["changed"]
         if r["state"] == "dead":
             self._restart(r, "claim-ended" if r.get("excused") else "dead")
-        elif self.seconds >= r["stop_at"]:
+        elif self._due(r):
             # Nothing renewed the claim, so this run ends before anyone else can start.
             self._stop(r)
             self._state(r, "dead")
@@ -495,30 +506,49 @@ class Keeper:
 
     def _fail(self, r):
         self._own(r)
+        # Whoever takes the task next must not find any part of this run still going.
+        self._stop(r)
         self._release(r, r["note"])
         self._state(r, "failed")
         self.event("failure", r, branch=r["branch"], note=r["note"], restarts=r["restarts"])
 
+    def _launch(self, r, step, why, begin):
+        """Start a run under the claim just renewed, and stop it if that outlasted the claim."""
+        r["launching"] = why
+        save(self.path, self.data)
+        with self._step(r, step):
+            begin()
+        late = self._due(r)
+        if late:
+            self._stop(r)
+            r["excused"] = True
+            self._state(r, "dead")
+        del r["launching"]
+        return not late
+
     def _restart(self, r, why):
         name = r["workstream"]
-        # A run stopped only because its claim could not be renewed did nothing wrong.
-        spent = why != "claim-ended"
+        # A run stopped only because its claim could not be renewed did nothing wrong, and
+        # neither did one whose keeper ended while starting it.
+        spent = why not in {"claim-ended", "interrupted"}
         if spent and r["restarts"] >= self.maximum:
             self._fail(r)
             return
         self._own(r)
-        if self.seconds >= r["stop_at"] - self.lease / 2:
-            self._renew(r)
-        with self._step(r, "resume"):
-            try:
-                self.driver.resume(name)
-            except ValueError:
-                obs = self._observe(r)
-                if not obs.final:
-                    raise
-                self._finish(r, obs)
-                return
+        self._renew(r)
+        if r.get("launching"):
+            self._stop(r)
+        try:
+            launched = self._launch(r, "resume", why, lambda: self.driver.resume(name))
+        except ValueError:
+            obs = self._observe(r)
+            if not obs.final:
+                raise
+            self._finish(r, obs)
+            return
         r["restarts"] += spent
+        if not launched:
+            return
         self._state(r, "held" if hold_state(Path(r["run_root"])) == "held" else "working")
         self.event("restart", r, attempt=r["restarts"], why=why)
         self._deliver(r, reminder(self.home / defaults.HANDOVER / name, r["order"]))
@@ -555,11 +585,10 @@ class Keeper:
                 self._error(row, exc)
                 continue
             branch = defaults.BRANCH_PREFIX + task.workstream
-            time = self.clock().timestamp()
             if not self._claim(task, branch):
                 continue
             try:
-                self._start(task, row, branch, contents, time)
+                self._start(task, row, branch, contents)
                 if park and row["state"] in {"held", "waiting"}:
                     self._state(park, "parked")
                     self.event("parked", park)
@@ -608,7 +637,7 @@ class Keeper:
         del self.pending[key]
         save(self.path, self.data)
 
-    def _start(self, task, r, branch, contents, time):
+    def _start(self, task, r, branch, contents):
         name = task.workstream
         r.update(
             branch=branch,
@@ -625,17 +654,28 @@ class Keeper:
         )
         with self._step(r, "prepare"):
             file, repo = prepare(self.home, task, contents, branch)
-        self._held_from(r, time)
+        # A slow clone can outlast the claim, and then another worker may have the task.
+        self._renew(r)
         self.runs[name] = r
         asked = self.pending.pop(task.id)
         save(self.path, self.data)
         try:
-            with self._step(r, "start"):
-                self.driver.start(name, task_file=file, repo=repo)
+            self._launch(
+                r,
+                "start",
+                "interrupted",
+                lambda: self.driver.start(name, task_file=file, repo=repo),
+            )
         except Exception:
-            del self.runs[name]
-            self.pending[task.id] = asked
-            save(self.path, self.data)
+            try:
+                self._stop(r)
+            except Exception as exc:
+                # Part of it may still run, so the claim stays and the next pass tries again.
+                self._error(r, exc)
+            else:
+                del self.runs[name]
+                self.pending[task.id] = asked
+                save(self.path, self.data)
             raise
         Path(r["run_root"]).mkdir(parents=True, mode=0o700, exist_ok=True)
         self.event("start", r, branch=branch, run_root=r["run_root"])
