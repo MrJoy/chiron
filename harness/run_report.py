@@ -481,8 +481,11 @@ def message(folders: list[str], now: Callable[[], datetime] = lambda: datetime.n
 
     body: Row = {"schema": SCHEMA, "from": {"tool": "factory", "version": __version__},
             "said_at": stamp(now()), "runs": []}
-    # What is left over holds the ID and the line's own end.
-    body["runs"] = _fitted(list(scan(folders)), LARGEST - len(json.dumps(body)) - 100)
+    # _fitted counts the list brackets in its row sizes. Reserve everything
+    # outside [] including the fixed-width hex ID and the trailing newline.
+    envelope = json.dumps({"id": "0" * 64, **body})
+    overhead = len(envelope) - len("[]") + len("\n")
+    body["runs"] = _fitted(list(scan(folders)), LARGEST - overhead)
     return {"id": hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest(), **body}
 
 

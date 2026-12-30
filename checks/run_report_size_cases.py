@@ -59,3 +59,13 @@ class ReportSize(unittest.TestCase):
         rows = [{"run": "x" * 200}, {"run": "small"}]
         self.assertEqual(run_report._fitted(rows, 100),
                          [{"run": "small", "seats": None, "why": "too large"}])
+
+    def test_warning_rows_fit_with_all_repository_names(self):
+        row = {"run": "harness", "repo": "orchard-app", "seats": [], "why": "missing: TASK.md"}
+        rows = [row] * 215_089 + [{**row, "run": "h"}]
+        now = datetime(2030, 1, 1, microsecond=1, tzinfo=UTC)
+        with patch.object(run_report, "scan", return_value=rows), patch.object(run_report, "__version__", "1"):
+            message = run_report.message([], lambda: now)
+        self.assertEqual(len(message["runs"]), len(rows))
+        self.assertEqual(sum(r["repo"] != "orchard-app" for r in message["runs"]), 0)
+        self.assertLessEqual(len((json.dumps(message) + "\n").encode()), 16 * 1024 * 1024)
