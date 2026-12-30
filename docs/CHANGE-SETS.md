@@ -67,6 +67,16 @@ even if only a peer moved. Recording a review preserves the generation so
 other results from the same assessment round can still arrive. Never
 substitute the latest generation for the one the reviewer saw.
 
+To control review identities, pass `generation_factory` to `ChangeSet`.
+This optional keyword takes a zero-argument callable that returns a fresh
+`uuid.UUID` each time. It defaults to `uuid.uuid4`. Construction requests
+one UUID unless you supply an initial `generation`. Each successful
+`advance` or `reopen_review` requests one more from the same callable.
+`record_review` requests none. A snapshot retains earlier generation IDs
+so a repeated ID in its history or a non-UUID result raises `ValueError`.
+Factory exceptions propagate. Keep IDs unique across independent groups
+and branches as well, since they do not share history.
+
 Record one terminal result per member per generation. The initial flags
 and results carried over from an earlier generation are starting values.
 The first result for a member in this generation replaces those values.

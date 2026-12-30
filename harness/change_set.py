@@ -1,7 +1,7 @@
 """Track joint readiness across pinned pull requests without granting merge authority."""
 
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sized
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sized
 from dataclasses import dataclass, field, replace
 from graphlib import TopologicalSorter
 from uuid import UUID, uuid4
@@ -63,22 +63,43 @@ class Member:
 @dataclass(frozen=True)
 class ChangeSet:
     members: tuple[Member, ...]
-    generation: UUID = field(default_factory=uuid4)
+    generation: UUID
     _reviewed: frozenset[str] = field(default_factory=frozenset, repr=False)
+    generation_factory: Callable[[], UUID] = field(repr=False, compare=False, kw_only=True)
+    _prior: frozenset[UUID] = field(repr=False, compare=False, kw_only=True)
 
-    def __post_init__(self) -> None:
-        by_name = {member.name: member for member in self.members}
-        if not by_name or len(by_name) != len(self.members):
+    def __init__(
+        self, members: tuple[Member, ...], generation: UUID | None = None,
+        _reviewed: frozenset[str] = frozenset(), *,
+        generation_factory: Callable[[], UUID] = uuid4,
+        _prior: frozenset[UUID] = frozenset(),
+    ) -> None:
+        by_name = {member.name: member for member in members}
+        if not by_name or len(by_name) != len(members):
             raise ValueError("expected a nonempty set of unique members")
         graph = TopologicalSorter[str]()
-        for member in self.members:
+        for member in members:
             for dependency in member.depends_on:
                 if dependency not in by_name:
                     raise ValueError(f"unknown member: {dependency}")
             graph.add(member.name, *member.depends_on)
         # static_order raises CycleError (a ValueError) before publishing the record.
         ordered = tuple(by_name[name] for name in graph.static_order())
+        if generation is None:
+            generation = generation_factory()
+        if not isinstance(generation, UUID) or generation in _prior:
+            raise ValueError("expected a fresh generation UUID")
         object.__setattr__(self, "members", ordered)
+        object.__setattr__(self, "generation", generation)
+        object.__setattr__(self, "generation_factory", generation_factory)
+        object.__setattr__(self, "_reviewed", _reviewed)
+        object.__setattr__(self, "_prior", _prior)
+
+    def _new_round(self, members: tuple[Member, ...]) -> "ChangeSet":
+        return ChangeSet(
+            members, generation_factory=self.generation_factory,
+            _prior=self._prior | {self.generation},
+        )
 
     @property
     def ready(self) -> bool:
@@ -119,7 +140,7 @@ class ChangeSet:
             )
             for member, updated in zip(self.members, members, strict=True)
         )
-        return ChangeSet(tuple(
+        return self._new_round(tuple(
             replace(member, stale=True) if shared and member.name != name else member
             for member in members
         ))
@@ -128,7 +149,7 @@ class ChangeSet:
         """Start a new generation so delayed retries cannot override a reassessment."""
         old = self._lookup(name)
         pending = replace(old, ready=False, stale=True)
-        return ChangeSet(tuple(pending if m == old else m for m in self.members))
+        return self._new_round(tuple(pending if m == old else m for m in self.members))
 
     def record_review(
         self, name: str, commit: str, *, generation: UUID, ready: bool,
