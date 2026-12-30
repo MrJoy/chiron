@@ -1,165 +1,256 @@
-"""Joint readiness must survive neither a moved pin nor a stale peer review."""
+"""C7 / T-F6. Exercise real snapshots and decisions through the caller API.
 
+The brief gives operations but omits keyword spellings. Bind synthetic inputs
+by public signature only. No failed operation is retried with different data.
+"""
+
+import sys
 import unittest
+from collections.abc import Mapping
+from contextlib import chdir, redirect_stderr, redirect_stdout
+from inspect import signature
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from harness.change_set import ChangeSet, Member
+# Safe-path unittest discovery adds tests/, but may omit the checkout.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+try:
+    from factory_core.change_set import ChangeSet, Member
+finally:
+    sys.path.pop(0)
 
-A, B, C = "a" * 40, "b" * 40, "c" * 64
+BASE = "a" * 40
+CLIENT = "b" * 40
+NEXT = "c" * 40
+INTERFACE = "api/schema.json"
+INTERNAL = "src/cache.py"
+
+
+def arguments(operation, **facts):
+    """Only supply fixture fields accepted by the public callable."""
+    parameters = signature(operation).parameters
+    return {key: value for key, value in facts.items() if key in parameters}
+
+
+def member(name, head, dependencies=(), number=11):
+    repo = f"fixture/{name}"
+    paths = (INTERFACE,) if name == "service" else ()
+    return Member(**arguments(
+        Member, name=name, repo=repo, repository=repo, pr=number, number=number,
+        pr_number=number, pull_request=number, head=head, sha=head, head_sha=head,
+        commit=head, commit_sha=head, depends_on=dependencies, dependencies=dependencies,
+        interface_paths=paths, interfaces=paths, ready=False,
+    ))
+
+
+def group(*members):
+    create = getattr(ChangeSet, "create", ChangeSet)
+    return create(**arguments(create, members=members, interface_paths=(INTERFACE,)))
+
+
+def pair():
+    return group(member("client", CLIENT, ("service",), 12), member("service", BASE))
+
+
+def ordered(state):
+    return state.members.values() if isinstance(state.members, Mapping) else state.members
+
+
+def named(state, name):
+    return next(item for item in ordered(state) if item.name == name)
+
+
+def generation(state, name):
+    item = named(state, name)
+    return item.generation if hasattr(item, "generation") else state.generation
+
+
+def review(state, name, head, decision, epoch=None):
+    if epoch is None:
+        epoch = generation(state, name)
+    return state.record_review(**arguments(
+        state.record_review, name=name, head=head, sha=head, head_sha=head,
+        commit=head, commit_sha=head, reviewed_head=head, reviewed_sha=head,
+        generation=epoch, ready=decision, approved=decision,
+    ))
+
+
+def approved():
+    partial = review(pair(), "service", BASE, True)
+    return review(partial, "client", CLIENT, True)
+
+
+def advance(state, paths, head=NEXT, name="service"):
+    return state.advance(**arguments(
+        state.advance, name=name, head=head, sha=head, head_sha=head, commit=head,
+        new_head=head, new_sha=head, new_head_sha=head, new_commit=head,
+        changed_paths=paths, paths=paths,
+    ))
 
 
 class ChangeSetTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.group = ChangeSet((
-            Member("client", B, depends_on=("api",), ready=True),
-            Member("api", A, interfaces=("schema.json",), ready=True),
-            Member("docs", C, ready=True),
-        ))
+    def test_dependency_precedes_client_and_both_decisions_count(self):
+        initial = pair()
+        self.assertEqual([m.name for m in ordered(initial)], ["service", "client"])
+        self.assertFalse(initial.ready)
+        for service in (False, True):
+            partial = review(initial, "service", BASE, service)
+            self.assertFalse(partial.ready)
+            for client in (False, True):
+                with self.subTest(service=service, client=client):
+                    result = review(partial, "client", CLIENT, client)
+                    self.assertIs(result.ready, service and client)
+                    self.assertIs(named(result, "client").ready, client)
+                    self.assertFalse(partial.ready)
 
-    def test_order_and_pins(self) -> None:
-        pins = {m.name: m.commit for m in self.group.members}
-        self.assertEqual(pins, {"api": A, "client": B, "docs": C})
-        self.assertLess(list(pins).index("api"), list(pins).index("client"))
-        self.assertTrue(self.group.ready)
+    def test_reopening_revokes_approval_before_refusal(self):
+        """C7 regression. A pending reassessment must immediately block the group."""
+        before = approved()
+        self.assertTrue(before.ready)
+        old = generation(before, "client")
+        pending = before.reopen_review("client")
+        self.assertNotEqual(generation(pending, "client"), old)
+        self.assertTrue(named(pending, "client").stale)
+        self.assertFalse(named(pending, "client").ready)
+        self.assertFalse(pending.ready)
+        refused = review(pending, "client", CLIENT, False)
+        self.assertFalse(named(refused, "client").ready)
+        self.assertFalse(refused.ready)
+        self.assertTrue(before.ready)
+        self.assertFalse(named(before, "client").stale)
+        self.assertEqual(generation(before, "client"), old)
 
-    def test_every_member_required(self) -> None:
-        for member in self.group.members:
-            self.assertFalse(self.group.record_review(
-                member.name, member.commit, generation=self.group.generation, ready=False
-            ).ready)
+    def test_refusal_can_be_replaced_without_moving_either_pin(self):
+        """C7 regression. A refusal cannot permanently lock the current commit."""
+        partial = review(pair(), "service", BASE, True)
+        refused = review(partial, "client", CLIENT, False)
+        self.assertFalse(refused.ready)
+        pending = refused.reopen_review("client")
+        self.assertTrue(named(pending, "client").stale)
+        self.assertFalse(pending.ready)
+        restored = review(pending, "client", CLIENT, True)
+        self.assertTrue(restored.ready)
+        self.assertTrue(named(restored, "client").ready)
+        self.assertFalse(named(restored, "client").stale)
+        self.assertFalse(refused.ready)
 
-    def test_interface_invalidates_even_independent_peer(self) -> None:
-        current = self.group.advance("api", B, ["schema.json"])
-        self.assertEqual({m.name for m in current.members if m.stale}, {"client", "docs"})
-        self.assertTrue(self.group.ready)
-        current = current.record_review("api", B, generation=current.generation, ready=True)
-        self.assertFalse(current.ready)
-        current = current.advance("api", C, ["notes"])
-        current = current.record_review("api", C, generation=current.generation, ready=True)
-        current = current.record_review("client", B, generation=current.generation, ready=True)
-        self.assertFalse(current.ready)
-        current = current.record_review("docs", C, generation=current.generation, ready=True)
-        self.assertTrue(current.ready)
-
-    def test_invalid_commit_preserves_changed_files_for_retry(self) -> None:
-        files = iter(["schema.json"])
-        with self.assertRaises(ValueError):
-            self.group.advance("api", "bad", files)
-
-        current = self.group.advance("api", B, files)
-        self.assertEqual({m.name for m in current.members if m.stale}, {"client", "docs"})
-        reviewed = current.record_review("api", B, generation=current.generation, ready=True)
-        self.assertFalse(reviewed.ready)
-
-    def test_invalid_diff_retry_cannot_approve_only_the_suffix(self) -> None:
-        files = iter(["schema.json", "", "notes"])
-        with self.assertRaises(ValueError):
-            self.group.advance("api", B, files)
-        with self.assertRaises(ValueError):
-            self.group.advance("api", B, files)
-
-        current = self.group.advance("api", B, iter(["schema.json", "notes"]))
-        reviewed = current.record_review("api", B, generation=current.generation, ready=True)
-        self.assertFalse(reviewed.ready)
-
-    def test_private_change_requires_only_new_pin_review(self) -> None:
-        current = self.group.advance("api", C, ["other/schema.json"])
-        self.assertFalse(current.ready)
-        with self.assertRaises(ValueError):
-            current.record_review("api", A, generation=current.generation, ready=True)
-        current = current.record_review("api", C, generation=current.generation, ready=True)
-        self.assertTrue(current.ready)
-
-    def test_unknown_member(self) -> None:
-        with self.assertRaises(ValueError):
-            ChangeSet((Member("one", A, ("missing",)),))
-        with self.assertRaises(ValueError):
-            self.group.advance("missing", C, [])
-        with self.assertRaises(ValueError):
-            self.group.record_review("missing", C, generation=self.group.generation, ready=True)
-
-    def test_cycles(self) -> None:
-        with self.assertRaises(ValueError):
-            ChangeSet((Member("one", A, ("two",)), Member("two", B, ("one",))))
-        with self.assertRaises(ValueError):
-            ChangeSet((Member("one", A, ("one",)),))
-
-    def test_empty_and_duplicate(self) -> None:
-        with self.assertRaises(ValueError):
-            ChangeSet(())
-        with self.assertRaises(ValueError):
-            ChangeSet((Member("one", A), Member("one", B)))
-
-    def test_invalid_pins(self) -> None:
-        for pin in ("main", "abc1234", "0" * 40, "z" * 40, A + "a", A):
-            with self.subTest(pin=pin), self.assertRaises(ValueError):
-                self.group.advance("api", pin, [])
-
-    def test_delayed_review_for_unchanged_peer(self) -> None:
-        pending = self.group.generation
-        current = self.group.advance("api", B, ["schema.json"])
-        fresh = current.generation
-        current = current.record_review("api", B, generation=fresh, ready=True)
-        current = current.record_review("docs", C, generation=fresh, ready=True)
-        with self.assertRaisesRegex(ValueError, "generation"):
-            current.record_review("client", B, generation=pending, ready=True)
-        self.assertFalse(current.ready)
-        self.assertTrue(current.record_review("client", B, generation=fresh, ready=True).ready)
-
-    def test_rename_by_peer_and_later_edit(self) -> None:
-        moved = self.group.advance(
-            "client", C, ["schema.json", "new.json"], interfaces={"api": ("new.json",)}
-        )
-        self.assertEqual({m.name for m in moved.members if m.stale}, {"api", "docs"})
-        for member in moved.members:
-            moved = moved.record_review(
-                member.name, member.commit, generation=moved.generation, ready=True
-            )
-        self.assertTrue(moved.ready)
-        edited = moved.advance("api", B, ["new.json"])
-        self.assertEqual({m.name for m in edited.members if m.stale}, {"client", "docs"})
-        unrelated = moved.advance("api", B, ["schema.json"])
-        self.assertFalse(any(m.stale for m in unrelated.members))
-
-    def test_match_paths_by_repository(self) -> None:
-        group = ChangeSet((
-            Member("one", A, interfaces=("contract",), repository="alpha"),
-            Member("two", B, repository="alpha"),
-            Member("three", C, repository="beta"),
-        ))
-        local = group.advance("two", A, ["contract"])
-        self.assertEqual({m.name for m in local.members if m.stale}, {"one", "three"})
-        remote = group.advance("three", A, ["contract"])
-        self.assertFalse(any(m.stale for m in remote.members))
-        for owner in ("missing", "three"):
-            with self.subTest(owner=owner), self.assertRaises(ValueError):
-                group.advance("two", A, [], interfaces={owner: ()})
-
-    def test_conflicting_retry_cannot_replace_terminal_result(self) -> None:
-        generation = self.group.generation
-        for result in (False, True):
-            with self.subTest(result=result):
-                current = self.group.record_review("api", A, generation=generation, ready=result)
-                retry = current.record_review("api", A, generation=generation, ready=result)
-                self.assertEqual(retry.ready, result)
+    def test_old_assessments_cannot_fill_later_rounds(self):
+        current = approved()
+        prior = []
+        for decision in (False, True, False):
+            prior.append(generation(current, "client"))
+            pending = current.reopen_review("client")
+            for old in prior:
                 with self.assertRaises(ValueError):
-                    retry.record_review("api", A, generation=generation, ready=not result)
-                moved = retry.advance("docs", B, ["notes"])
-                moved = moved.record_review("docs", B, generation=moved.generation, ready=True)
-                moved = moved.record_review("api", A, generation=moved.generation, ready=True)
-                self.assertTrue(moved.ready)
+                    review(pending, "client", CLIENT, True, old)
+            self.assertFalse(pending.ready)
+            current = review(pending, "client", CLIENT, decision)
+            self.assertIs(current.ready, decision)
 
-    def test_invalid_diff_and_interface_paths(self) -> None:
-        for files in ("schema.json", b"schema.json", [b"schema.json"], [""], [1]):
-            with self.subTest(files=files), self.assertRaises(ValueError):
-                self.group.advance("api", B, files)
-        for path in (
-            b"schema.json", 1, "", " ", "/schema.json", "./schema.json", "a/../schema.json",
-            "a//schema.json", "a/.", "a/", "a\0b", "C:/schema.json", "a\\schema.json",
+    def test_identical_retry_is_harmless_but_conflicting_retry_fails(self):
+        for decision in (False, True):
+            with self.subTest(decision=decision):
+                pending = approved().reopen_review("client")
+                epoch = generation(pending, "client")
+                result = review(pending, "client", CLIENT, decision, epoch)
+                retry = review(result, "client", CLIENT, decision, epoch)
+                self.assertIs(retry.ready, decision)
+                self.assertEqual(generation(retry, "client"), epoch)
+                with self.assertRaises(ValueError):
+                    review(retry, "client", CLIENT, not decision, epoch)
+                self.assertIs(retry.ready, decision)
+
+    def test_interface_change_in_single_use_paths_invalidates_peer(self):
+        """C7 regression. Consuming paths in validation must not hide the schema."""
+        for paths in ((INTERFACE,), (INTERNAL, INTERFACE), (INTERFACE, INTERNAL)):
+            with self.subTest(paths=paths):
+                before = approved()
+                old = generation(before, "client")
+                moved = advance(before, iter(paths))
+                self.assertFalse(moved.ready)
+                self.assertTrue(named(moved, "client").stale)
+                self.assertNotEqual(generation(moved, "client"), old)
+                partial = review(moved, "service", NEXT, True)
+                self.assertFalse(partial.ready)
+                with self.assertRaises(ValueError):
+                    review(partial, "client", CLIENT, True, old)
+                restored = review(partial, "client", CLIENT, True)
+                self.assertTrue(restored.ready)
+                self.assertFalse(named(restored, "client").stale)
+                self.assertTrue(before.ready)
+                self.assertFalse(named(before, "client").stale)
+
+    def test_internal_change_requires_only_the_moved_pin_to_be_reviewed(self):
+        moved = advance(approved(), iter((INTERNAL,)))
+        self.assertFalse(moved.ready)
+        self.assertFalse(named(moved, "client").stale)
+        with self.assertRaises(ValueError):
+            review(moved, "service", BASE, True)
+        self.assertTrue(review(moved, "service", NEXT, True).ready)
+
+    def test_wrong_commit_cannot_approve_an_unreviewed_member(self):
+        partial = review(pair(), "service", BASE, True)
+        with self.assertRaises(ValueError):
+            review(partial, "client", BASE, True)
+        self.assertFalse(partial.ready)
+        self.assertTrue(review(partial, "client", CLIENT, True).ready)
+
+    def test_unknown_member_cannot_update_a_snapshot(self):
+        current = approved()
+        with self.assertRaises(ValueError):
+            current.reopen_review("absent")
+        with self.assertRaises(ValueError):
+            advance(current, (INTERNAL,), name="absent")
+        with self.assertRaises(ValueError):
+            review(current, "absent", CLIENT, True, generation(current, "client"))
+        self.assertTrue(current.ready)
+
+    def test_invalid_pin_cannot_enter_or_replace_a_member(self):
+        current = approved()
+        for pin in ("", "z" * 40, "branch"):
+            with self.subTest(pin=pin):
+                with self.assertRaises(ValueError):
+                    group(member("service", pin), member("client", CLIENT, ("service",), 12))
+                with self.assertRaises(ValueError):
+                    advance(current, (INTERNAL,), pin)
+                self.assertTrue(current.ready)
+
+    def test_late_invalid_path_is_rejected_even_after_an_interface_match(self):
+        current = approved()
+        for path in ("", "../outside", "/absolute", "api/../escape"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                advance(current, iter((INTERFACE, path)))
+        self.assertTrue(current.ready)
+
+    def test_missing_self_and_cyclic_dependencies_are_rejected(self):
+        for deps in (("absent",), ("service",), ("client",)):
+            with self.subTest(dependencies=deps), self.assertRaises(ValueError):
+                group(member("service", BASE, deps), member("client", CLIENT, ("service",), 12))
+
+    def test_duplicate_names_cannot_hide_a_pin(self):
+        with self.assertRaises(ValueError):
+            group(member("service", BASE), member("service", CLIENT, number=12))
+
+    def test_caller_cannot_overwrite_snapshot_or_member(self):
+        current = approved()
+        with self.assertRaises((AttributeError, TypeError)):
+            current.members = ()
+        with self.assertRaises((AttributeError, TypeError)):
+            named(current, "client").ready = False
+        self.assertTrue(current.ready)
+
+    def test_success_and_validation_failure_leave_no_output_or_files(self):
+        out, err = StringIO(), StringIO()
+        with (
+            TemporaryDirectory() as directory,
+            chdir(directory),
+            redirect_stdout(out),
+            redirect_stderr(err),
         ):
-            with self.subTest(path=path):
-                with self.assertRaises(ValueError):
-                    self.group.advance("api", B, iter(["notes", path]))
-                with self.assertRaises(ValueError):
-                    Member("api", A, interfaces=(path,))
-                with self.assertRaises(ValueError):
-                    self.group.advance("api", B, [], interfaces={"api": (path,)})
+            pending = approved().reopen_review("client")
+            self.assertTrue(review(pending, "client", CLIENT, True).ready)
+            with self.assertRaises(ValueError):
+                advance(pending, ("../outside",))
+            self.assertEqual(list(Path.cwd().iterdir()), [])
+        self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
