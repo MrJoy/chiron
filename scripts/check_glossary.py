@@ -33,11 +33,13 @@ _EXEMPT_PARTS = ("HISTORICAL_MARKDOWN", "ROLE-DOCTRINE.md", "proposals")
 
 _DEFINITION = re.compile(r"^- \*\*([^*\n]+)\*\* —(?=[ \t]|$)", re.M)
 # Skip examples delimited by matching backtick runs or paired quotes.
-# An apostrophe inside a word doesn't end a quotation.
+# A trailing possessive apostrophe (users’ example) can be internal only
+# when another quote closes the example before the next opening quote.
 _QUOTE_OR_FIELD = re.compile(
     r"(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)"
     r'|"[^"]*"|“[^”]*”'
-    r"|(?<!\w)'(?:[^']|'(?=\w))*'(?!\w)|‘(?:[^’]|’(?=\w))*’(?!\w)"
+    r"|(?<!\w)'(?:[^']|(?<=\w)'(?=\w)|(?<=[sS])'(?=\s))*'(?!\w)"
+    r"|‘(?:[^‘’]|’(?=\w)|(?<=[sS])’(?=\s))*’(?!\w)"
     r"|(?P<field>(?<=\s)Referent:[ \t]*(?=\S*::|\S*[ \t]+@|@|sha256:))"
 )
 _BINDING = re.compile(r"Referent: `([\w/.]+)::(\w+)` @ (sha256:[0-9a-f]{64})[ \t]*")
