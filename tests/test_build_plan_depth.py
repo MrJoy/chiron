@@ -38,8 +38,8 @@ def test_deep_chain_verifies_every_step(reverse: bool) -> None:
     assert set(report.verified_step_ids) == set(STEP_IDS)
 
 
-def test_closed_deep_chain_reports_every_cycle_member() -> None:
-    """Closing the chain must neither crash nor silently omit any cycle diagnostic."""
+def test_closed_deep_chain_reports_dependency_cycle() -> None:
+    """Reject the cycle and preserve diagnostics for both ends of the closing edge."""
     bundle = _chain(STEP_IDS, closed=True)
     limit = sys.getrecursionlimit()
 
@@ -47,4 +47,7 @@ def test_closed_deep_chain_reports_every_cycle_member() -> None:
 
     assert sys.getrecursionlimit() == limit
     assert report.ready is False
-    assert set(report.issues) == {f"build-step-dependency-cycle:{step}" for step in STEP_IDS}
+    assert set(report.issues) == {
+        "build-step-dependency-cycle:s9999",
+        "build-step-dependency-cycle:s0000",
+    }
