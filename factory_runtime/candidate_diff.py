@@ -482,7 +482,7 @@ def _change_side(
     *,
     path: str,
 ) -> dict[str, Any] | None:
-    """Normalize an old/new row side and reject partially populated tuples."""
+    """Validate each side before classification and reconstruction share it."""
 
     values = (
         row.get(f"{side}_type"),
@@ -494,9 +494,12 @@ def _change_side(
         raise CandidateDiffError(f"candidate change has a partial {side} tuple: {path}")
     if not any(present):
         return None
+    mode = values[1]
+    if type(mode) is not int or not 0 <= mode <= 0o777:
+        raise CandidateDiffError(f"candidate change has an invalid {side} mode: {path}")
     return {
         "entry_type": values[0],
-        "mode": values[1],
+        "mode": mode,
         "content_digest": values[2],
     }
 
@@ -816,15 +819,10 @@ def _verify_change_set(
             raise CandidateDiffError(f"candidate change has the wrong old mode: {path}")
         if (None if old is None else old["content_digest"]) != raw.get("old_digest"):
             raise CandidateDiffError(f"candidate change has the wrong old digest: {path}")
-        if raw.get("new_type") is None:
+        if row_new is None:
             resulting.pop(path, None)
         else:
-            resulting[path] = {
-                "path": path,
-                "entry_type": str(raw["new_type"]),
-                "mode": int(raw["new_mode"]),
-                "content_digest": str(raw["new_digest"]),
-            }
+            resulting[path] = {"path": path, **row_new}
     if any(row["entry_type"] != "file" for row in resulting.values()):
         raise CandidateDiffError("resulting candidate contains an unmaterialized non-file entry")
     reconstructed_candidate = digest_obj(
