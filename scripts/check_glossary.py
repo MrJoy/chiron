@@ -33,6 +33,7 @@ _SURFACE_GLOBS = ("docs/**/*.md", "prompts/**/*.md", "*.md")
 _EXEMPT_PARTS = ("HISTORICAL_MARKDOWN", "ROLE-DOCTRINE.md", "proposals")
 
 # A heading may wrap, but its binding cannot come from the next list item.
+_HEADING_START = re.compile(r"^- \*\*.*", re.M)
 _DEFINITION = re.compile(
     r"^- \*\*(?P<term>[^*\n]+(?:\n(?!- )[^*\n]+)*)\*\*"
     r"(?:[ \t]+|[ \t]*\n[ \t]*)—(?=[ \t]|$)"
@@ -58,18 +59,24 @@ def definitions(text: str) -> Iterator[tuple[str, str]]:
     """Use the same term for binding and duplicate checks across soft wraps."""
     for match in _DEFINITION.finditer(text):
         term = _SOFT_WRAP.sub(" ", match["term"])
-        body = _SOFT_WRAP.sub(" ", match["body"]) if "\n" in match["body"] else match["body"]
+        body = _SOFT_WRAP.sub(" ", match["body"])
         yield term, body
 
 
 def parse_entries(text: str) -> tuple[list[Entry], list[str]]:
     """Account for every definition, even when unbound."""
     entries: list[Entry] = []
-    problems: list[str] = []
+    # Only the glossary reserves bold list items for definitions. Other
+    # scanned documents may use bold bullets for ordinary emphasis.
+    problems = [
+        f"malformed glossary heading: {start[0]!r}"
+        for start in _HEADING_START.finditer(text)
+        if not _DEFINITION.match(text, start.start())
+    ]
     for term, body in definitions(text):
         binding = _BINDING.search(body)
         if (
-            not body.startswith(" ")
+            not term.strip()
             or binding is None
             or _PRECEDING_FIELD.search(body, 0, binding.start())
         ):

@@ -12,9 +12,16 @@ Entry format (machine-parsed):
 
     - **term** — definition. Referent: `module.py::symbol` @ sha256:<digest of the symbol's source segment>
 
-The bold term may wrap across lines. End each definition with its own
-binding and all 64 lowercase hexadecimal digest digits. Quoted examples
-and inline code in the explanation do not supply that binding.
+The entries below use one line each, with a bold term followed by an em
+dash. The promotion decision entry uses straight double quotes. Straight
+or curly quotes, possessive apostrophes and inline code in the explanation
+are ordinary text. Only the final field binds the definition.
+
+In this file, reserve lines beginning with `- **` for definitions. An
+unreadable heading produces an error showing the opening line. The bold
+term can wrap between words, and the dash or the explanation may start
+on the next line. Keep the explanation and its final binding on one line
+and include all 64 lowercase hexadecimal digest digits.
 
 Run `python3 scripts/check_glossary.py` without arguments. On success it
 prints `GREEN` and the number of verified entries to stdout and exits 0.
