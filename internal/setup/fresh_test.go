@@ -145,6 +145,9 @@ func TestPreflightIgnoresBrewDirectory(t *testing.T) {
 }
 
 func TestPreflightIgnoresBrewNotExecutableByOwner(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can run a file without its execute bit")
+	}
 	env := testEnv(t, kindexOptions())
 	fakeMachine{"git": nil, "curl": nil, "bash": nil, "xcode-select": nil}.install(t, env)
 	bin := filepath.Join(t.TempDir(), ".local", "bin")
