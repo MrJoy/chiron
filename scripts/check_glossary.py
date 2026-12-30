@@ -32,7 +32,7 @@ _EXEMPT_PARTS = ("HISTORICAL_MARKDOWN", "ROLE-DOCTRINE.md", "proposals")
 
 _ENTRY = re.compile(
     r"^- \*\*(?P<term>[^*]+)\*\* — .*?"
-    r"Referent: `(?P<module>[\w/\.]+)::(?P<symbol>\w+)` @ (?P<digest>sha256:[0-9a-f]{64})",
+    r"Referent: `(?P<module>[\w/\.]+)::(?P<symbol>\w+)` @ (?P<digest>sha256:[0-9a-f]{64})[ \t]*$",
     re.M,
 )
 _DEFINITION = re.compile(r"^- \*\*([^*]+)\*\* — ", re.M)
@@ -61,8 +61,16 @@ def main() -> int:
         print("check_glossary: RED — docs/GLOSSARY.md is missing", file=sys.stderr)
         return 1
     text = GLOSSARY.read_text(encoding="utf-8")
-    entries = list(_ENTRY.finditer(text))
+    entries = []
     problems: list[str] = []
+    for definition in _DEFINITION.finditer(text):
+        entry = _ENTRY.match(text, definition.start())
+        if entry is None:
+            problems.append(
+                f"term {definition.group(1)!r}: missing or malformed referent or digest"
+            )
+        else:
+            entries.append(entry)
     if not entries:
         problems.append("glossary has no parseable digest-bound entries")
 
