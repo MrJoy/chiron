@@ -228,6 +228,13 @@ def _effective_handovers(
     highest position block completion because neither supersedes the other.
     A winning retraction removes the claim entirely; the report names the forcing
     event so the operator can see why a previously complete lane no longer counts.
+
+    T18 complexity rationale: keep the candidate and its conflict flag together
+    so both describe the highest verified position after every input. Only a
+    higher verified record can clear a conflict. Invalid evidence must still
+    block completion even if a later record supersedes its position. Deferring
+    reports until the scan ends prevents an obsolete tie or retraction from
+    affecting the result when records arrive out of order.
     """
 
     by_id: dict[str, Handover] = {}
