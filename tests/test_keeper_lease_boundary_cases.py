@@ -71,6 +71,8 @@ def test_kept_claim_goes_silent_without_releasing_at_expiration(claims):
         source.claim("kept", "worker-c", branch="retry", lease_seconds=60)
     assert denied.value.reason == "held-by"
     assert denied.value.detail["holder"] == "worker-b"
+    assert source.holder("kept") == "worker-b"
+    assert source.silent() == [row]
 
     source.break_glass("kept", run="second-1", by="operator", why="worker offline")
     assert source.holder("kept") is None
