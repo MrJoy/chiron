@@ -97,3 +97,14 @@ def test_unknown_item_is_reported_and_cannot_fill_a_gap() -> None:
     assert "checklist-item-missing:build" in report.gaps
     assert report.satisfied_item_ids == ()
     assert report.satisfied is False
+
+
+def test_unknown_item_notice_does_not_block_a_complete_checklist() -> None:
+    results = (_passing_item("build", 11), _passing_item("extra", 17))
+    report = verify_checklist(("build",), results, SUBJECT)
+
+    assert report.satisfied is True
+    assert report.satisfied_item_ids == ("build",)
+    assert report.reports == ("checklist-item-outside-definition:extra",)
+    assert report.gaps == ()
+    assert report.integrity_issues == ()
