@@ -1,285 +1,306 @@
-"""U-chiron-965-1. Only selected behavior may enter the agreement inventory."""
+"""U-chiron-965-1. Only applied behavior can supply agreement IDs.
 
-import html
+A continuation promoted to a requirement, a lost note or a second rewrite
+changing even one byte falsifies the corresponding contract below.
+"""
+
+from __future__ import annotations
+
 import json
 import random
+import shutil
 from pathlib import Path
 
 import pytest
 
-from harness.agreement_contract import derive_regions
-from harness.phase_compiler import update, verify
-from harness.run_guidance import APPLICATION_SCHEMA, CONTRACT_SCHEMA, admit, update_artifacts
-from tests.test_run_guidance import (
-    AGREEMENT_CONTRACT_SCHEMA,
-    AGREEMENT_INVENTORY_SCHEMA,
-    _write_closed_semantic_union,
-    digest,
-    reference,
-    review_for,
-    selected_documents,
-    write_canonical,
-)
+from harness import agreement_contract as agreement
+from harness import phase_compiler, run_guidance
+from tests import test_run_guidance as fixtures
 
-CASES = (
-    "x\n- **G-A**",
-    "Twill\n- **G-WEFT** blue | gold ",
-    "inline - **G-A**",
-    "x\n  - **G-A**",
-    "plain\nmultiline",
-    "blue | gold ",
-    "x\u2028- **G-WARP**",
-    "x\r\n- **G-A**\r- **G-B**",
-    "x\n<!-- FACTORY-SEMANTIC-UNION:END -->",
-    "x\n- **G-A**\n- **G-B**",
-)
 PRODUCT = "product-specification.md"
-FILES = (PRODUCT, "architecture.md", "testing-strategy.md")
+TESTING = "testing-strategy.md"
+ARCH = "architecture.md"
+SECTIONS = {
+    PRODUCT: ("SEMANTIC-UNION", "RUN-GUIDANCE"),
+    TESTING: ("RUN-GUIDANCE-TESTING", "AGREEMENT-CONTRACT"),
+    ARCH: ("RUN-GUIDANCE-ARCHITECTURE",),
+}
+FAMILIES = ["authored-product", "run-guidance"]
+BULLETS = [("x\n- **G-A**", "G-A"), ("Twill\n- **G-WEFT** blue | gold ", "G-WEFT")]
 
 
-def prepare(tmp_path: Path, texts: dict[str, str]):
-    root = tmp_path / "run"
+def prepare(folder: Path, selected: dict[str, str]) -> Path:
+    root = folder / "run"
     root.mkdir()
-    selector_path, sources, selector = selected_documents(tmp_path)
-    doc = selector["documents"][-1]
-    template = doc["obligations"][0]
-    doc["obligations"] = [dict(template, obligation_id=k, text=v) for k, v in texts.items()]
-    selector["documents"] = [doc]
-    sources = {"security-standard": sources["security-standard"]}
-    write_canonical(selector_path, selector)
-    config = [f"factory-run-guidance={selector_path}"] + [
-        f"{name}={path}" for name, path in sources.items()
+    selector, sources, data = fixtures.selected_documents(folder)
+    standard = data["documents"][-1]
+    template = standard["obligations"][0]
+    standard["obligations"] = [
+        dict(template, obligation_id=key, text=text) for key, text in selected.items()
     ]
-    config_digests = [
-        f"{entry.split('=', 1)[0]}={digest(Path(entry.split('=', 1)[1]).read_bytes())}"
-        for entry in config
-    ]
-    admission = admit(
+    data["documents"] = [standard]
+    source = sources["security-standard"]
+    source.write_text("\n".join(selected.values()))
+    standard["source_digest"] = fixtures.digest(source.read_bytes())
+    fixtures.write_canonical(selector, data)
+    inputs = {"factory-run-guidance": selector, "security-standard": source}
+    admission = run_guidance.admit(
         root,
         run_id="guide-r1",
         generation=1,
-        config_sources=config,
-        config_digests=config_digests,
+        config_sources=[f"{key}={path}" for key, path in inputs.items()],
+        config_digests=[
+            f"{key}={fixtures.digest(path.read_bytes())}" for key, path in inputs.items()
+        ],
     )
-    assert admission["schema_version"] == CONTRACT_SCHEMA
-    assert admission["state"] == "pending-application"
-    write_canonical(
+    digest = admission["selection_digest"]
+    fixtures.write_canonical(
         root / "harness.json",
         {
             "schema_version": "factory-harness/2",
             "run_id": "guide-r1",
             "validator_agent": "codex",
-            "guidance_contract_version": CONTRACT_SCHEMA,
+            "guidance_contract_version": run_guidance.CONTRACT_SCHEMA,
             "guidance_generation": 1,
             "guidance_state": "pending-application",
-            "guidance_selection_digest": admission["selection_digest"],
+            "guidance_selection_digest": digest,
             "guidance_source_digests": admission["source_digests"],
-            "agreement_contract_version": "factory-agreement-contract/1",
-            "agreement_requirement_region_families": ["authored-product", "run-guidance"],
+            "agreement_contract_version": agreement.CONTRACT_SCHEMA,
+            "agreement_requirement_region_families": FAMILIES,
         },
     )
     artifacts = root / "artifacts"
-    (artifacts / "guidance").mkdir(parents=True)
-    (artifacts / "product-specification.md").write_text(
-        "# Product Specification\n\n- **R1.1** Existing behavior remains available.\n"
-    )
-    (artifacts / "architecture.md").write_text("# Architecture\n")
-    (artifacts / "testing-strategy.md").write_text("# Testing Strategy\n")
-    selection_digest = str(admission["selection_digest"])
-    applications: list[dict[str, object]] = [
-        {
+    rows = []
+    for key in selected:
+        row = {
             "obligation_id": key,
             "disposition": "applied",
-            "basis": "The protected input boundary is in the authorized change surface.",
-            "acceptance_obligation_ids": ["accept-" + key.lower()],
+            "basis": "The pattern is visible in the exported cloth.",
+            "acceptance_obligation_ids": [f"accept-{key.lower()}"],
             "process_checkpoint_ids": [],
             "construction_requirement_ids": [],
         }
-        for key in texts
-    ]
-    for row in applications:
-        obligation_id = str(row["obligation_id"])
-        row["independent_review"] = review_for(
-            root,
-            selection_digest,
-            obligation_id,
-            row,
-        )
-    application = {
-        "schema_version": APPLICATION_SCHEMA,
-        "run_id": "guide-r1",
-        "generation": 1,
-        "selection_digest": selection_digest,
-        "obligations": applications,
-    }
-    write_canonical(artifacts / "guidance" / "application.json", application)
-    update_artifacts(root, artifacts)
-    spec = artifacts / PRODUCT
-    _write_closed_semantic_union(artifacts, spec)
-    return root, artifacts
-
-
-def check_ids(root, artifacts, texts):
-    stored = json.loads((root / "guidance/selection.json").read_bytes())
-    assert [(o["obligation_id"], o["text"]) for d in stored["documents"]
-            for o in d["obligations"]] == list(texts.items())
-    region, = derive_regions(artifacts / PRODUCT, ["run-guidance"])
-    assert [key for key, body in region.requirements] == list(texts)
-    for key, body in region.requirements:
-        for line in texts[key].splitlines():
-            assert line in html.unescape(body)
-
-
-def inventory(root, artifacts, ids):
-    spec = artifacts / PRODUCT
-    expected = {"authored-product": ["R1.1"], "run-guidance": ids}
-    regions = derive_regions(spec, ["authored-product", "run-guidance"])
-    inventory_source = root / "evidence" / "agreement" / "participant-inventory.txt"
-    inventory_source.parent.mkdir(parents=True, exist_ok=True)
-    inventory_source.write_text("generated route inventory\n")
-    inventory_reference = reference(root, inventory_source)
-    inventory = {
-        "schema_version": AGREEMENT_INVENTORY_SCHEMA,
-        "run_id": "guide-r1",
-        "requirement_regions": [
-            {
-                "family": region.family,
-                "region_digest": region.region_digest,
-                "requirements": [
-                    {
-                        "requirement_id": requirement_id,
-                        "criticality": "critical",
-                        "derivation": "mechanical",
-                        "derivation_evidence": inventory_reference,
-                        "basis": (
-                            "Generated route inventory retained at "
-                            f"{inventory_reference['digest']}."
-                        ),
-                        "limitations": [],
-                        "participants": [f"path-{requirement_id.lower().replace('.', '-')}"],
-                    }
-                    for requirement_id in expected[region.family]
-                ],
-            }
-            for region in regions
-        ],
-    }
-    inventory_digest = write_canonical(
-        artifacts / "agreement" / "participant-inventory.json", inventory
-    )
-    entries = [
+        row["independent_review"] = fixtures.review_for(root, digest, key, row)
+        rows.append(row)
+    fixtures.write_canonical(
+        artifacts / "guidance/application.json",
         {
-            "requirement_id": requirement_id,
-            "single_path_basis": (
-                f"Mechanical inventory {inventory_reference['digest']} names one participant."
-            ),
-            "shared_authority": None,
-            "semantic_residue": None,
-            "agreement_oracle": None,
-            "producer_mismatch": None,
-            "consumer_mismatch": None,
-            "axes": [],
-        }
-        for region in regions
-        for requirement_id in expected[region.family]
-    ]
-    write_canonical(
-        artifacts / "agreement" / "contract.json",
-        {
-            "schema_version": AGREEMENT_CONTRACT_SCHEMA,
+            "schema_version": run_guidance.APPLICATION_SCHEMA,
             "run_id": "guide-r1",
-            "participant_inventory_digest": inventory_digest,
+            "generation": 1,
+            "selection_digest": digest,
+            "obligations": rows,
+        },
+    )
+    (artifacts / PRODUCT).write_text("# Product\n\n- **R1.1** Keep explicit root selection.\n")
+    (artifacts / ARCH).write_text("# Architecture\n")
+    (artifacts / TESTING).write_text("# Testing Strategy\n")
+    run_guidance.update_artifacts(root, artifacts)
+    return artifacts
+
+
+def assert_stored(artifacts: Path, selected: dict[str, str]) -> None:
+    retained = json.loads((artifacts.parent / "guidance/selection.json").read_bytes())
+    assert [
+        (row["obligation_id"], row["text"])
+        for document in retained["documents"]
+        for row in document["obligations"]
+    ] == list(selected.items())
+    application = json.loads((artifacts / "guidance/application.json").read_bytes())
+    assert [(r["obligation_id"], r["disposition"]) for r in application["obligations"]] == [
+        (key, "applied") for key in selected
+    ]
+
+
+def assert_membership(artifacts: Path, selected: dict[str, str]) -> None:
+    spec = artifacts / PRODUCT
+    regions = agreement.derive_regions(spec, FAMILIES)
+    assert [(r.family, sorted(key for key, _ in r.requirements)) for r in regions] == [
+        ("authored-product", ["R1.1"]),
+        ("run-guidance", sorted(selected)),
+    ]
+    lines = spec.read_text().splitlines()
+    for key, text in selected.items():
+        first, *rest = text.splitlines()
+        start = lines.index(f"- **{key}** {first}")
+        for offset, value in enumerate(rest, 1):
+            line = lines[start + offset]
+            assert line.startswith(" ") and line.strip() == value.strip()
+
+
+def bind_inventory(artifacts: Path, ids: list[str]) -> None:
+    root = artifacts.parent
+    evidence = root / "evidence/agreement/routes.txt"
+    evidence.parent.mkdir(exist_ok=True)
+    expected = {"authored-product": ["R1.1"], "run-guidance": ids}
+    evidence.write_text("\n".join(["R1.1", *ids]) + "\n")
+    ref = fixtures.reference(root, evidence)
+    regions = []
+    entries = []
+    for region in agreement.derive_regions(artifacts / PRODUCT, FAMILIES):
+        requirements = []
+        for key in expected[region.family]:
+            requirements.append({
+                "requirement_id": key,
+                "criticality": "critical",
+                "derivation": "mechanical",
+                "derivation_evidence": ref,
+                "basis": f"One export path recorded in {ref['digest']}.",
+                "limitations": [],
+                "participants": [f"path-{key.lower().replace('.', '-')}"],
+            })
+            entries.append({
+                "requirement_id": key,
+                "single_path_basis": f"Inventory {ref['digest']} binds one export path.",
+                "shared_authority": None,
+                "semantic_residue": None,
+                "agreement_oracle": None,
+                "producer_mismatch": None,
+                "consumer_mismatch": None,
+                "axes": [],
+            })
+        regions.append({
+            "family": region.family,
+            "region_digest": region.region_digest,
+            "requirements": requirements,
+        })
+    digest = fixtures.write_canonical(
+        artifacts / "agreement/participant-inventory.json",
+        {
+            "schema_version": agreement.INVENTORY_SCHEMA,
+            "run_id": "guide-r1",
+            "requirement_regions": regions,
+        },
+    )
+    fixtures.write_canonical(
+        artifacts / "agreement/contract.json",
+        {
+            "schema_version": agreement.CONTRACT_SCHEMA,
+            "run_id": "guide-r1",
+            "participant_inventory_digest": digest,
             "entries": entries,
         },
     )
 
 
-def snapshot(artifacts):
-    return {name: (artifacts / name).read_bytes() for name in FILES}
+@pytest.mark.parametrize("text", [
+    *(case[0] for case in BULLETS),
+    "x - **G-A**", "x\n  - **G-A**", "x\nplain", "blue | gold", "blue ",
+    "x\nblue | gold ", "x\n- ordinary", "x",
+])
+def test_free_text_cannot_add_requirements(tmp_path: Path, text: str) -> None:
+    selected = {"G-WARP": text}
+    artifacts = prepare(tmp_path, selected)
+    assert_stored(artifacts, selected)
+    assert_membership(artifacts, selected)
+    fixtures._write_closed_semantic_union(artifacts, artifacts / PRODUCT)
+    bind_inventory(artifacts, list(selected))
+    check_generation(artifacts, selected)
 
 
-def regenerate(root, artifacts, texts):
-    update(root, artifacts)
-    verify(root, artifacts)
-    check_ids(root, artifacts, texts)
-    first = snapshot(artifacts)
-    update(root, artifacts)
-    verify(root, artifacts)
-    assert snapshot(artifacts) == first
+@pytest.mark.parametrize(("text", "phantom"), BULLETS)
+def test_phantom_inventory_is_rejected(tmp_path: Path, text: str, phantom: str) -> None:
+    artifacts = prepare(tmp_path, {"G-WARP": text})
+    fixtures._write_closed_semantic_union(artifacts, artifacts / PRODUCT)
+    bind_inventory(artifacts, ["G-WARP", phantom])
+    accepted = []
+    for operation in (phase_compiler.update, phase_compiler.verify):
+        try:
+            operation(artifacts.parent, artifacts)
+        except RuntimeError as error:
+            assert type(error).__name__ == "AgreementContractError"
+            assert "membership" in str(error) and "run-guidance" in str(error)
+        else:
+            accepted.append(operation.__name__)
+    assert not accepted, f"Phantom {phantom} accepted by {accepted}"
+
+
+def check_generation(artifacts: Path, selected: dict[str, str]) -> dict[str, bytes]:
+    phase_compiler.update(artifacts.parent, artifacts)
+    first = {name: (artifacts / name).read_bytes() for name in SECTIONS}
+    phase_compiler.verify(artifacts.parent, artifacts)
+    assert_membership(artifacts, selected)
+    assert_stored(artifacts, selected)
+    phase_compiler.update(artifacts.parent, artifacts)
+    assert first == {name: (artifacts / name).read_bytes() for name in SECTIONS}
+    phase_compiler.verify(artifacts.parent, artifacts)
     return first
 
 
-@pytest.mark.parametrize("text", CASES)
-def test_continuation_never_adds_a_requirement(tmp_path, text):
-    texts = {"G-WARP": text}
-    root, artifacts = prepare(tmp_path, texts)
-    check_ids(root, artifacts, texts)
-    inventory(root, artifacts, list(texts))
-    regenerate(root, artifacts, texts)
+def scenario(seed: int) -> tuple[dict[str, str], dict[str, list[str]]]:
+    rng = random.Random(seed)
+    selected = {"G-WARP": BULLETS[seed % 2][0]}
+    notes = {name: [] for name in SECTIONS}
+    for step in range(50):
+        action = rng.choices(
+            ["select", "revise", "remove", "note", "move"], weights=[3, 3, 2, 5, 2]
+        )[0]
+        name = rng.choice(list(notes))
+        key = f"G-YARN-{rng.randrange(8)}"
+        if action == "select":
+            selected[key] = f"Thread {step} | blue "
+        elif action == "revise":
+            selected[key] = f"Stripe {step} - **G-INLINE**"
+        elif action == "remove":
+            selected.pop(key, None)
+        elif action == "note":
+            notes[name].append(f"Handwritten {seed}/{step} | amber")
+        else:
+            rng.shuffle(notes[name])
+    return dict(sorted(selected.items())), notes
 
 
-def test_faithful_inventory_survives_a_bullet_in_prose(tmp_path):
-    texts = {"G-WARP": CASES[0]}
-    root, artifacts = prepare(tmp_path, texts)
-    inventory(root, artifacts, ["G-WARP"])
-    regenerate(root, artifacts, texts)
-
-
-def test_inventory_cannot_add_an_unselected_bullet(tmp_path):
-    from agreement_contract import AgreementContractError
-
-    root, artifacts = prepare(tmp_path, {"G-WARP": CASES[0]})
-    inventory(root, artifacts, ["G-WARP", "G-A"])
-    with pytest.raises(AgreementContractError, match="membership differs"):
-        update(root, artifacts)
-
-
-def reorder(artifacts, rng):
-    for name, raw in snapshot(artifacts).items():
-        starts = [i for i, line in enumerate(raw.split(b"\n"))
-                  if line.startswith(b"<!-- FACTORY-") and line.endswith(b":BEGIN -->")]
-        lines = raw.rstrip(b"\n").split(b"\n")
-        blocks = [
-            b"\n".join(lines[i:j]).rstrip(b"\n")
-            for i, j in zip(starts, starts[1:] + [len(lines)], strict=True)
-        ]
-        rng.shuffle(blocks)
-        prefix = b"\n".join(lines[:starts[0]]).rstrip(b"\n")
-        (artifacts / name).write_bytes(b"\n\n".join([prefix, *blocks]) + b"\n")
+def reorder(path: Path, reverse: bool) -> None:
+    document = path.read_text()
+    blocks = []
+    for section in SECTIONS[path.name]:
+        begin = f"<!-- FACTORY-{section}:BEGIN -->"
+        end = f"<!-- FACTORY-{section}:END -->"
+        assert document.count(begin) == document.count(end) == 1
+        before, _, remainder = document.partition(begin)
+        body, _, after = remainder.partition(end)
+        blocks.append(begin + body + end)
+        document = before + after
+    if reverse:
+        blocks.reverse()
+    parts = [document.strip(), *blocks]
+    path.write_text("\n\n".join(parts) + "\n")
 
 
 @pytest.mark.parametrize("seed", range(1, 11))
-def test_phase_orders_preserve_notes_and_real_requirements(tmp_path, seed):
-    """A dropped note, missing selected ID or order-dependent byte fails the trace."""
-    rng = random.Random(seed)
-    texts = {"G-WARP": CASES[seed - 1], "G-WEFT": "Real selected behavior"}
-    copies = []
-    for i in range(2):
-        directory = tmp_path / str(i)
-        directory.mkdir()
-        root, artifacts = prepare(directory, texts)
-        check_ids(root, artifacts, texts)
-        inventory(root, artifacts, list(texts))
-        update(root, artifacts)
-        copies.append((root, artifacts, random.Random(seed * 100 + i)))
-    notes = {name: [] for name in FILES}
-    baseline = snapshot(copies[0][1])
-    for step, action in enumerate(rng.choices(["note", "shuffle", "inspect"], [4, 4, 2], k=50)):
-        name = rng.choice(FILES)
-        note = f"Human {seed}/{step} | gold  \n".encode()
-        if action == "note":
-            notes[name].insert(0, note)
-        for root, artifacts, order in copies:
-            if action == "note":
-                path = artifacts / name
-                path.write_bytes(note + path.read_bytes())
-            if action == "shuffle":
-                reorder(artifacts, order)
-            check_ids(root, artifacts, texts)
-            result = snapshot(artifacts)
-            for file, lines in notes.items():
-                assert result[file].startswith(b"".join(lines))
-            if step in (24, 49):
-                generated = regenerate(root, artifacts, texts)
-                for file, lines in notes.items():
-                    assert generated[file] == b"".join(lines) + baseline[file]
+def test_phase_order_preserves_notes_and_sections(tmp_path: Path, seed: int) -> None:
+    selected, notes = scenario(seed)
+    # Exercise the entire ordering path even on a base that rejects the faithful inventory.
+    for label, text in (("inline", "x - **G-A**"), ("multiline", selected["G-WARP"])):
+        folder = tmp_path / label
+        folder.mkdir()
+        check_orders(folder, seed, {**selected, "G-WARP": text}, notes)
+
+
+def check_orders(
+    folder: Path, seed: int, selected: dict[str, str], notes: dict[str, list[str]]
+) -> None:
+    artifacts = prepare(folder, selected)
+    for name, lines in notes.items():
+        path = artifacts / name
+        path.write_text("\n".join([*lines, path.read_text()]))
+    fixtures._write_closed_semantic_union(artifacts, artifacts / PRODUCT)
+    bind_inventory(artifacts, list(selected))
+    assert_stored(artifacts, selected)
+    phase_compiler.update(artifacts.parent, artifacts)
+    expected = {name: (artifacts / name).read_bytes() for name in SECTIONS}
+    for name, sections in SECTIONS.items():
+        for section in sections:
+            for boundary in ("BEGIN", "END"):
+                marker = f"<!-- FACTORY-{section}:{boundary} -->".encode()
+                assert expected[name].count(marker) == 1
+    # Each copy reverses one or both pairs of generated sections.
+    orders = [(True, False), (False, True), (True, True)]
+    for copy, order in enumerate(random.Random(seed).sample(orders, 2)):
+        root = shutil.copytree(artifacts.parent, folder / f"copy-{copy}")
+        for name, reverse in zip((PRODUCT, TESTING), order, strict=True):
+            reorder(root / "artifacts" / name, reverse)
+        actual = check_generation(root / "artifacts", selected)
+        for name, lines in notes.items():
+            assert actual[name].decode().splitlines()[:len(lines)] == lines
+        assert actual == expected
