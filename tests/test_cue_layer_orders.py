@@ -1,112 +1,140 @@
-"""A default binding rename cannot remove an import from layer evidence."""
+"""Regression U-chiron-1392-1, docs/ARCH-LAYER-SCAN.md lines 23–36.
+
+Each sheet importer contributes one lexical occurrence. Only the presence
+of the stage file decides whether that occurrence resolves exactly.
+"""
 
 import random
-from hashlib import sha256
 
 import pytest
 
-from factory_core.arch_layers import (
-    compare_layers,
-    compile_layer_policy,
-    parse_layer_declaration,
-    scan_layers,
-)
+from factory_core.arch_lexer import edges, literal_edges_complete
+from tests.arch_scan_support import specifier_span
+from tests.test_independent_arch_layers import comparison, compiled, oid, snapshot
 
 LIGHT = "stage/light.ts"
 RISE = "sheet/rise.ts"
 FALL = "sheet/fall.ts"
-SPEC = b'"../stage/light.ts"'
+PAUSE = "sheet/pause.ts"
+SPEC = "../stage/light.ts"
+LEAF = b"export default 1; export const glow = 2;\n"
 EXACT = "outward_exact_rule_match"
-FILES = {
-    LIGHT: b"export default 1; export const glow = 2;",
-    RISE: b"import cue, { glow } from " + SPEC + b";",
-    FALL: b"import { glow } from " + SPEC + b";",
-    "sheet/pause.ts": b"export {};",
-}
 
 
 @pytest.fixture
 def policy():
-    raw = b"""{"schema":"factory-layer-direction/1","revision":"r1","layers":[
-        {"id":"outer","paths":["stage/"]},{"id":"inner","paths":["sheet/"]}]}"""
-    return compile_layer_policy(parse_layer_declaration(raw, sha256(raw).hexdigest()))
+    return compiled({
+        "schema": "factory-layer-direction/1",
+        "revision": "r1",
+        "layers": [
+            {"id": "stage", "paths": ["stage/"]},
+            {"id": "sheet", "paths": ["sheet/"]},
+        ],
+    })
 
 
-def report(files, policy, revision):
-    inventory = {path: sha256(data).hexdigest()[:40] for path, data in files.items()}
-    entries = {path: (oid, len(files[path])) for path, oid in inventory.items()}
-    blobs = {oid: files[path] for path, oid in inventory.items()}
-    tree = sha256(repr(sorted(inventory.items())).encode()).hexdigest()[:40]
-    result = scan_layers(revision * 40, tree, entries, blobs.items(), policy)
-    return result, inventory
+def source(clause):
+    return f'import {clause} from "{SPEC}";\n'.encode()
 
 
-def check_edges(result, files):
-    coverage = result["layer_coverage"]
+def inventory(binding):
+    return {
+        LIGHT: LEAF,
+        RISE: source(binding + ", { glow }"),
+        FALL: source("{ glow }"),
+        PAUSE: b"export const rest = 0;\n",
+    }
+
+
+def check_report(files, policy):
+    coverage = snapshot("fixture", files, policy)["layer_coverage"]
     rows = coverage["files"]
     assert sorted(row["path"] for row in rows) == sorted(files)
-    parents = {RISE, FALL}.intersection(files)
-    status = EXACT if LIGHT in files else "unresolved"
-    counts = coverage["edge_counts"]
-    assert counts[status] == sum(counts.values()) == len(parents)
     assert coverage["file_counts"]["declared"] == len(files)
+    parents = files.keys() & {RISE, FALL}
+    present = LIGHT in files
+    counts = coverage["edge_counts"]
+    assert counts[EXACT] == (len(parents) if present else 0)
+    assert counts["unresolved"] == (0 if present else len(parents))
     for row in rows:
         path = row["path"]
+        assert row["blob"] == oid(files[path])
         if path not in parents:
             assert row["edges"] == []
             continue
-        (edge,) = row["edges"]
-        assert edge["kind"] == "import"
-        assert edge["status"] == status
-        assert edge["target"] == ("path:" + LIGHT if LIGHT in files else None)
-        assert edge["source_layer"] == "inner"
-        assert edge["target_layer"] == ("outer" if LIGHT in files else None)
-        span = edge["span"]
-        assert files[path][span["start_byte"] : span["end_byte"]] == SPEC
+        assert row["edges"] == [{
+            "kind": "import",
+            "span": specifier_span(files[path], SPEC),
+            "source_layer": "sheet",
+            "target": "path:" + LIGHT if present else None,
+            "target_blob": oid(LEAF) if present else None,
+            "target_layer": "stage" if present else None,
+            "resolution": "exact-relative-tree-path" if present else "unresolved",
+            "status": EXACT if present else "unresolved",
+            "rule_id": "layer-direction:sheet:stage" if present else None,
+        }]
+    return {row["path"]: row["edges"] for row in rows}
 
 
-@pytest.mark.parametrize("present", [True, False])
-@pytest.mark.parametrize(
-    "clause", [b"cue, { glow }", b"type, { glow }", b"type { glow }", b"type /*x*/, * as lights"]
-)
-def test_import_survives_with_or_without_target(policy, present, clause):
-    files = {RISE: b"import " + clause + b" from " + SPEC + b";"}
+@pytest.mark.parametrize("binding", ["cue", "type"])
+@pytest.mark.parametrize("present", [True, False], ids=["exact", "missing"])
+def test_combined_import_never_loses_its_observation(policy, binding, present):
+    files = {RISE: source(binding + ", { glow }")}
     if present:
-        files[LIGHT] = FILES[LIGHT]
-    check_edges(report(files, policy, "a")[0], files)
+        files[LIGHT] = LEAF
+    check_report(files, policy)
 
 
-def check_rename(files, policy):
-    base, before = report(files, policy, "a")
-    renamed = {**files, RISE: files[RISE].replace(b"cue", b"type")}
-    head, after = report(renamed, policy, "b")
-    check_edges(base, files)
-    check_edges(head, renamed)
-    diff = compare_layers(base, head, {"base": before, "head": after}, policy)
+@pytest.mark.parametrize(
+    "clause", ["type, { glow }", "type, * as lamps", "type { glow }", "type Lamp"]
+)
+def test_combined_and_type_only_imports_keep_the_quoted_span(policy, clause):
+    data = source(clause)
+    check_report({RISE: data, LIGHT: LEAF}, policy)
+    span = specifier_span(data, SPEC)
+    assert list(edges(data, tsx=False)) == [("import", SPEC, span)]
+    assert literal_edges_complete(data, tsx=False, specifiers={span["start_byte"]: SPEC})
+
+
+def test_missing_clause_after_comma_cannot_claim_lexical_coverage():
+    data = source("type,")
+    assert list(edges(data, tsx=False)) == []
+    assert not literal_edges_complete(data, tsx=False, specifiers={})
+
+
+def check_inherited(before, after, policy):
+    result = comparison(before, after, policy)
     assert sorted(
-        (
-            row["identity"]["source_path"],
-            row["identity"]["target"],
-            row["status"],
-            row["base_occurrences"],
-            row["head_occurrences"],
-        )
-        for row in diff["differential"]
-    ) == [(path, "path:" + LIGHT, "inherited", 1, 1) for path in (FALL, RISE)]
-    return diff
+        (row["identity"]["source_path"], row["identity"]["target"],
+         row["identity"]["edge_kind"], row["status"],
+         row["base_occurrences"], row["head_occurrences"])
+        for row in result["differential"]
+    ) == [
+        (path, "path:" + LIGHT, "import", "inherited", 1, 1)
+        for path in (FALL, RISE)
+    ]
+
+
+def test_binding_rename_cannot_resolve_either_parent(policy):
+    check_inherited(inventory("cue"), inventory("type"), policy)
 
 
 @pytest.mark.parametrize("seed", range(10))
-def test_staging_order_preserves_both_occurrences(policy, seed):
+def test_staging_order_cannot_drop_or_duplicate_a_parent(seed, policy):
     rng = random.Random(seed)
-    batch = check_rename(FILES, policy)
+    batch = inventory("type")
     staged = {}
-    for step in range(50):
-        if len(staged) == len(FILES):
-            staged.clear()
-        path = rng.choice(sorted(FILES.keys() - staged.keys()))
-        staged[path] = FILES[path]
-        if len(staged) == len(FILES):
-            assert check_rename(staged, policy) == batch, step
+    # Exercise removals, repeated writes and reordering. Finish with one
+    # write per path so every history ends at the independent batch fixture.
+    actions = [(rng.choice(list(batch)), rng.choice([True, False])) for _ in range(46)]
+    actions.extend((path, True) for path in rng.sample(list(batch), 4))
+    for path, write in actions:
+        if write:
+            staged[path] = batch[path]
         else:
-            check_edges(report(staged, policy, "a")[0], staged)
+            staged.pop(path, None)
+        if staged:
+            check_report(staged, policy)
+    assert staged == batch
+    assert check_report(staged, policy) == check_report(batch, policy)
+    check_inherited(batch, staged, policy)
