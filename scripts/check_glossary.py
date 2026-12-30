@@ -35,9 +35,11 @@ _EXEMPT_PARTS = ("HISTORICAL_MARKDOWN", "ROLE-DOCTRINE.md", "proposals")
 # A heading may wrap, but its binding cannot come from the next list item.
 _DEFINITION = re.compile(
     r"^- \*\*(?P<term>[^*\n]+(?:\n(?!- )[^*\n]+)*)\*\*"
-    r"(?: |\n[ \t]*)—(?=[ \t]|$)(?P<body>.*)$",
+    r"(?:[ \t]+|[ \t]*\n[ \t]*)—(?=[ \t]|$)"
+    r"(?P<body>(?:[ \t]*\n(?![ \t]*- ))?.*)$",
     re.M,
 )
+_SOFT_WRAP = re.compile(r"[ \t]*\n[ \t]*")
 _BINDING = re.compile(
     r"(?<=\s)Referent: `([\w/.]+)::(\w+)` @ (sha256:[0-9a-f]{64})[ \t]*$"
 )
@@ -55,8 +57,9 @@ class Entry(NamedTuple):
 def definitions(text: str) -> Iterator[tuple[str, str]]:
     """Use the same term for binding and duplicate checks across soft wraps."""
     for match in _DEFINITION.finditer(text):
-        term = re.sub(r"[ \t]*\n[ \t]*", " ", match["term"])
-        yield term, match["body"]
+        term = _SOFT_WRAP.sub(" ", match["term"])
+        body = _SOFT_WRAP.sub(" ", match["body"]) if "\n" in match["body"] else match["body"]
+        yield term, body
 
 
 def parse_entries(text: str) -> tuple[list[Entry], list[str]]:
