@@ -623,7 +623,11 @@ def render_sections(plan: GuidancePlan) -> dict[str, str]:
     ):
         lines.extend([MARKERS[name][1], ""])
     return {
-        "product-specification.md": "\n".join(product),
+        # Only renderer-authored bullets may start a requirement. Indent continuations
+        # at every line boundary recognized by agreement_contract.derive_regions.
+        "product-specification.md": "\n".join(
+            "  ".join(line.splitlines(keepends=True)) for line in product
+        ),
         "architecture.md": "\n".join(architecture),
         "testing-strategy.md": "\n".join(testing),
     }
