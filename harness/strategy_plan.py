@@ -154,14 +154,18 @@ def untested(cases: dict[str, str], test_names: list[str]) -> dict[str, list[str
     return _gaps(cases, "\n".join(test_names))
 
 
+def matching_modules(files: pathlib.Path, globs: list[str]) -> list[pathlib.Path]:
+    return [path for path in sorted(files.rglob("*"))
+            if path.is_file() and not path.is_symlink()
+            and any(fnmatch.fnmatch(path.relative_to(files).as_posix(), g) for g in globs)]
+
+
 def untraced(cases: dict[str, str], files: pathlib.Path,
              globs: list[str]) -> dict[str, list[str]]:
     if cases and not globs:
         raise PlanError("the strategy names planned cases but no 'test-modules: <glob>' line, "
                         "so no file can be told to be a test")
-    modules = [path for path in sorted(files.rglob("*"))
-               if path.is_file() and not path.is_symlink()
-               and any(fnmatch.fnmatch(path.relative_to(files).as_posix(), g) for g in globs)]
+    modules = matching_modules(files, globs)
     # ponytail: full-line comments are dropped by their leading marker; a trailing comment on a
     # code line still counts. A per-language tokenizer would close that if it masks gaps.
     corpus = "\n".join(line for path in modules

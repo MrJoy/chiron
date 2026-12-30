@@ -24,7 +24,8 @@ modules. A module that only mentions the id (a constant, a comment) has no test 
 untracked change (ignored files such as installed dependencies are allowed), read through
 ``host_git`` so nothing the tree planted runs. ``--pattern`` names the Tester's test modules
 inside its frozen export (``fnmatch``, where ``*`` also crosses ``/``: ``tests/*_test.ts``). A
-pattern that matches nothing is refused, so the check cannot pass vacuously. Exit 0 writes and
+pattern that matches nothing is refused. Every frozen module matching any Strategy
+``test-modules`` glob also needs a runnable test, even outside that pattern. Exit 0 writes and
 prints a ``factory-discovery-check/1`` receipt bound to the candidate commit, the sha256 of the
 Strategy bytes it read and the sha256 of the Tester's latest freeze record; exit 70 names what
 the runner missed: a configuration conflict to route as an integration edit, never a reason to
@@ -116,6 +117,11 @@ def test_modules(files: pathlib.Path, pattern: str) -> list[str]:
     if not modules:
         raise DiscoveryError(f"--pattern {pattern!r} matches no file in the Tester's freeze")
     return modules
+
+
+def declared_modules(files: pathlib.Path, globs: list[str]) -> set[str]:
+    return {path.relative_to(files).as_posix()
+            for path in strategy_plan.matching_modules(files, globs)} if globs else set()
 
 
 def _tests(value: object) -> bool:
@@ -218,12 +224,14 @@ def check(arguments: argparse.Namespace, command: list[str]) -> dict[str, Any]:
 
     raw_strategy = strategy_bytes(arguments.strategy)
     try:
-        cases = strategy_plan.planned_cases(strategy_lines(raw_strategy))
+        lines = strategy_lines(raw_strategy)
+        cases = strategy_plan.planned_cases(lines)
     except strategy_plan.PlanError as error:
         raise DiscoveryError(str(error)) from None
     freeze = frozen_freeze(arguments.root, arguments.slot)
     files = pathlib.Path(str(freeze.get("export", {}).get("files_directory", "")))
-    modules = test_modules(files, arguments.pattern)
+    selected = test_modules(files, arguments.pattern)
+    modules = sorted(set(selected) | declared_modules(files, strategy_plan.test_module_globs(lines)))
     candidate_tree(arguments.tree, arguments.candidate_sha)
     tests, skipped = collected(arguments.tree, command, arguments.timeout_minutes * 60)
     listed = {test["module"] for test in tests}
@@ -267,8 +275,8 @@ def require(root: pathlib.Path, candidate: str, strategy: pathlib.Path) -> list[
         raise DiscoveryError("--candidate-sha must be an exact object id")
     slots = frozen_tester_slots(root)
     raw_strategy = strategy_bytes(strategy) if slots or strategy.exists() else b""
-    declares_modules = bool(strategy_plan.test_module_globs(strategy_lines(raw_strategy)))
-    if not slots and declares_modules:
+    globs = strategy_plan.test_module_globs(strategy_lines(raw_strategy))
+    if not slots and globs:
         raise DiscoveryError("the Strategy declares test-modules but no Tester slot froze in "
                              "this run, so discovery of its tests cannot be proven")
     if not slots:
@@ -281,13 +289,21 @@ def require(root: pathlib.Path, candidate: str, strategy: pathlib.Path) -> list[
         except (OSError, json.JSONDecodeError):
             raise DiscoveryError(f"no discovery receipt for {slot} at candidate {candidate}; "
                                  "run discovery_check.py on the integrated tree first") from None
+        freeze = frozen_freeze(root, slot)
         stale = [field for field, value in {
             **expected, "schema_version": RECEIPT_SCHEMA, "slot": slot,
-            "freeze_sha256": _freeze_digest(frozen_freeze(root, slot)),
+            "freeze_sha256": _freeze_digest(freeze),
         }.items() if not isinstance(receipt, dict) or receipt.get(field) != value]
         untested = receipt.get("untested") if isinstance(receipt, dict) else None
         if not stale and (not isinstance(untested, dict) or untested.get("Critical") != []):
             stale = ["untested"]
+        if not stale and globs:
+            files = pathlib.Path(str(freeze.get("export", {}).get("files_directory", "")))
+            modules = receipt.get("modules")
+            if (not files.is_dir() or not isinstance(modules, list)
+                    or not all(isinstance(module, str) for module in modules)
+                    or not declared_modules(files, globs).issubset(modules)):
+                stale = ["modules"]
         if stale:
             raise DiscoveryError(f"the discovery receipt for {slot} does not bind this candidate, "
                                  f"the Strategy and the latest freeze ({', '.join(stale)}"
