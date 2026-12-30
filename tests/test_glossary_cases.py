@@ -29,7 +29,9 @@ def snapshot(root: Path) -> dict[Path, bytes]:
 
 
 class GlossaryCases(unittest.TestCase):
-    def run_checker(self, *lines: str) -> subprocess.CompletedProcess[str]:
+    def run_checker(
+        self, *lines: str, extra_doc: str = ""
+    ) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "scripts").mkdir()
@@ -37,6 +39,8 @@ class GlossaryCases(unittest.TestCase):
             shutil.copyfile(Path(__file__).resolve().parents[1] / CHECKER, root / CHECKER)
             (root / "limits.py").write_text(f"{LOW}\n\n\n{HIGH}\n", encoding="utf-8")
             (root / "docs/GLOSSARY.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            if extra_doc:
+                (root / "docs/limits.md").write_text(extra_doc + "\n", encoding="utf-8")
             before = snapshot(root)
             result = subprocess.run(
                 [sys.executable, "-B", str(CHECKER)],
@@ -55,13 +59,19 @@ class GlossaryCases(unittest.TestCase):
         self.assertRegex(result.stdout, r"\bGREEN\b")
         self.assertNotRegex(result.stdout + "\n" + result.stderr, r"\bRED\b")
 
-    def assert_rejected(self, term: str, *lines: str) -> None:
-        result = self.run_checker(*lines)
+    def assert_rejected(
+        self,
+        term: str,
+        *lines: str,
+        diagnostic: str = r"referent|digest|sha256",
+        extra_doc: str = "",
+    ) -> None:
+        result = self.run_checker(*lines, extra_doc=extra_doc)
         self.assertEqual(result.returncode, 1, result)
         self.assertRegex(result.stderr, r"\bRED\b")
         self.assertNotIn("Traceback (most recent call last)", result.stderr)
         self.assertIn(term, result.stderr.lower())
-        self.assertRegex(result.stderr.lower(), r"referent|digest|sha256|stale")
+        self.assertRegex(result.stderr.lower(), diagnostic)
         self.assertNotRegex(result.stdout + "\n" + result.stderr, r"\bGREEN\b")
 
     def test_two_correct_source_digests_pass(self) -> None:
@@ -81,6 +91,24 @@ class GlossaryCases(unittest.TestCase):
             FIRST,
             SECOND.replace("Largest allowed value.", "The Referent: label marks the limit."),
         )
+
+    def test_quoted_label_and_inline_name_leave_real_binding_in_force(self) -> None:
+        for prose in (
+            "The `Referent:` label marks the source.",
+            "The label Referent: `limit` is an example name.",
+            'Use "Referent:" to introduce the source.',
+        ):
+            with self.subTest(prose=prose):
+                line = SECOND.replace("Largest allowed value.", prose)
+                self.assert_accepted(FIRST, line)
+
+    def test_inline_example_cannot_replace_real_binding(self) -> None:
+        line = SECOND.replace("Largest allowed value.", "Example Referent: `limit` in prose.")
+        self.assert_rejected("upper bound", FIRST, line[:-1])
+
+    def test_quoted_label_cannot_hide_malformed_first_binding(self) -> None:
+        line = SECOND.replace("Largest allowed value.", "The `Referent:` label is required.")
+        self.assert_rejected("upper bound", FIRST, line[:-1] + SECOND[len(DEFINITION) :])
 
     def test_tab_before_label_preserves_binding(self) -> None:
         line = SECOND.replace(" Referent:", "\tReferent:")
@@ -124,7 +152,16 @@ class GlossaryCases(unittest.TestCase):
 
     def test_digest_of_different_function_is_stale(self) -> None:
         wrong = SECOND.split("sha256:")[0] + "sha256:" + hashlib.sha256(LOW.encode()).hexdigest()
-        self.assert_rejected("upper bound", FIRST, wrong)
+        self.assert_rejected("upper bound", FIRST, wrong, diagnostic=r"\bstale\b")
+
+    def test_duplicate_term_reports_both_definition_sites(self) -> None:
+        duplicate = SECOND.replace("upper bound", "lower bound")
+        self.assert_rejected("lower bound", FIRST, duplicate, diagnostic=r"defined at 2 sites")
+
+    def test_second_definition_in_docs_reports_its_path(self) -> None:
+        self.assert_rejected(
+            "upper bound", FIRST, SECOND, extra_doc=DEFINITION, diagnostic=r"docs/limits\.md"
+        )
 
 
 if __name__ == "__main__":
