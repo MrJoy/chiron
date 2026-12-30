@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -20,6 +19,7 @@ from factory_runtime.resume import (
 )
 from factory_runtime.state import RunState
 from tests.conftest import ratification_receipts
+from tests.fixture_environment import fixture_environment
 from tests.test_runtime_resources import _append
 from tests.test_runtime_resume import _authorized_run, _checkpoint, _verify
 from tests.test_runtime_workflow import ROOT_KEY
@@ -28,8 +28,10 @@ from tests.test_runtime_workflow import ROOT_KEY
 def duplicate_predecessor(tmp_path: Path) -> None:
     run = _authorized_run(tmp_path)
     prior = digest_obj({"checkpoint": "prior"})
+    other = digest_obj({"checkpoint": "other"})
     checkpoint = _checkpoint(tmp_path, *run, previous_checkpoint_digest=prior)
     _verify(*run, *checkpoint, accepted_previous_checkpoint_digests=(prior,))
+    _verify(*run, *checkpoint, accepted_previous_checkpoint_digests=(other, prior))
     with pytest.raises(ResumeVerificationError):
         _verify(*run, *checkpoint, accepted_previous_checkpoint_digests=(prior, prior))
 
@@ -87,7 +89,7 @@ def unsealed_resource_extension(tmp_path: Path) -> None:
     ledger = ResourceLedger(run_dir, "run-1", clock=lambda: 152)
     checkpoint = _checkpoint(tmp_path, *run)
     path = run_dir / "resources.jsonl"
-    original_length = len(path.read_bytes().splitlines()) if path.exists() else 0
+    original_length = len(path.read_bytes().splitlines())
     _append(ledger, "extra-source", status="planned", identifier=str(run_dir / "extra"))
     entries = path.read_bytes().splitlines()
     assert len(entries) == original_length + 1
@@ -180,13 +182,15 @@ def test_resume_boundary(case: str, tmp_path: Path) -> None:
     # The shared authorization fixture invokes Git with inherited settings.
     # Isolate it before setup so every descendant gets a disposable home.
     root = Path(__file__).resolve().parents[1]
+    fixture = fixture_environment(tmp_path, include_runner=False)
     completed = subprocess.run(
         [sys.executable, "-B", "-m", "tests.test_runtime_resume_boundaries", case, str(tmp_path)],
         cwd=root,
         env={
-            "PATH": os.environ["PATH"],
-            "HOME": str(tmp_path),
-            "GIT_CONFIG_NOSYSTEM": "1",
+            "PATH": fixture["PATH"],
+            "HOME": fixture["HOME"],
+            "GIT_CONFIG_GLOBAL": fixture["GIT_CONFIG_GLOBAL"],
+            "GIT_CONFIG_NOSYSTEM": fixture["GIT_CONFIG_NOSYSTEM"],
             "PYTHONPATH": str(root),
             "PYTHONSAFEPATH": "1",
         },
