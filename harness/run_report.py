@@ -444,13 +444,18 @@ def _fitted(runs: list[Row], room: int) -> list[Row]:
 
     sizes = [len(json.dumps(row)) + 2 for row in runs]
     total = sum(sizes)
-    for number in sorted(range(len(runs)), key=lambda number: -sizes[number]):
+    if total <= room:
+        return runs
+
+    # Directory errors already contain just the path and reason. Adding a
+    # seats field would consume space and hide the original failure.
+    candidates = (i for i, row in enumerate(runs) if "seats" in row or "why" not in row)
+    for number in sorted(candidates, key=sizes.__getitem__, reverse=True):
         if total <= room:
             break
         named: Row = {key: runs[number][key] for key in ("run", "repo") if key in runs[number]}
         warning = {**named, "seats": None, "why": "too large"}
         size = len(json.dumps(warning)) + 2
-        # A directory error can be shorter than a warning with a seats field.
         if size >= sizes[number] and "why" in runs[number]:
             continue
         runs[number] = warning
