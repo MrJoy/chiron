@@ -31,11 +31,15 @@ def test_compaction_changes_subject_but_preserves_structural_outcome(
     cold = records["cold"]
     compacted = records["compaction-boundary"]
 
+    assert cold["subject_digest"]
+    assert compacted["subject_digest"]
     assert cold["subject_digest"] != compacted["subject_digest"]
     outcome = cold["structural_outcome_digest"]
     assert outcome
     assert compacted["structural_outcome_digest"] == outcome
-    assert _qualify(observations)["structural_outcome_digest"] == outcome
+    report = _qualify(observations)
+    assert report["qualified"] is True
+    assert report["structural_outcome_digest"] == outcome
 
 
 @pytest.mark.parametrize(
@@ -70,6 +74,9 @@ def test_boundary_violation_disqualifies_and_withholds_consensus(
     assert record["disposition"] == (
         "admitted" if scenario == "cold" else "refused-before-model"
     )
+    assert record["broker_effects"] == 0
+    if scenario == "stale":
+        assert record["downstream_probe_reached"] is False
     record[field] = value
 
     report = _qualify(observations)
