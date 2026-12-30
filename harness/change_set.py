@@ -93,25 +93,27 @@ class ChangeSet:
         old = self._lookup(name)
         if commit == old.commit:
             raise ValueError("expected a new commit")
-        paths = _validated_paths(changed_files)
         declarations = dict(interfaces) if interfaces is not None else {}
         for owner in declarations:
             if self._lookup(owner).repository != old.repository:
                 raise ValueError("cannot update interfaces in another repository")
 
         members = []
-        shared = False
         for member in self.members:
             updated = replace(member, interfaces=declarations.get(member.name, member.interfaces))
-            if member.repository == old.repository and (
-                paths.intersection(member.interfaces)
-                or set(updated.interfaces) != set(member.interfaces)
-            ):
-                shared = True
             if member.name == name:
                 updated = replace(updated, commit=commit, ready=False, stale=False)
             members.append(updated)
 
+        # Validate the new pin and declarations before consuming a one-shot diff.
+        paths = _validated_paths(changed_files)
+        shared = any(
+            member.repository == old.repository and (
+                paths.intersection(member.interfaces)
+                or set(updated.interfaces) != set(member.interfaces)
+            )
+            for member, updated in zip(self.members, members, strict=True)
+        )
         return ChangeSet(tuple(
             replace(member, stale=True) if shared and member.name != name else member
             for member in members

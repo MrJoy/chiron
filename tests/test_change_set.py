@@ -40,6 +40,16 @@ class ChangeSetTests(unittest.TestCase):
         current = current.record_review("docs", C, generation=current.generation, ready=True)
         self.assertTrue(current.ready)
 
+    def test_invalid_commit_preserves_changed_files_for_retry(self) -> None:
+        files = iter(["schema.json"])
+        with self.assertRaises(ValueError):
+            self.group.advance("api", "bad", files)
+
+        current = self.group.advance("api", B, files)
+        self.assertEqual({m.name for m in current.members if m.stale}, {"client", "docs"})
+        reviewed = current.record_review("api", B, generation=current.generation, ready=True)
+        self.assertFalse(reviewed.ready)
+
     def test_private_change_requires_only_new_pin_review(self) -> None:
         current = self.group.advance("api", C, ["other/schema.json"])
         self.assertFalse(current.ready)
