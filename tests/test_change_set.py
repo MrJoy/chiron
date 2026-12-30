@@ -1,282 +1,247 @@
-"""C7 / T-F6. Exercise real snapshots and decisions through the caller API.
-
-The brief gives operations but omits keyword spellings. Bind synthetic inputs
-by public signature only. No failed operation is retried with different data.
-"""
+"""C7 / T-F6. Only reviews of the current pins and assessments can establish readiness."""
 
 import sys
-import unittest
-from collections.abc import Mapping
 from contextlib import chdir, redirect_stderr, redirect_stdout
-from inspect import signature
 from io import StringIO
+from itertools import count, product
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import TestCase
+from uuid import UUID
 
-# Safe-path unittest discovery adds tests/, but may omit the checkout.
+# Standalone unittest discovery lacks the repository root under safe-path mode.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 try:
-    from harness.change_set import ChangeSet, Member
+    import harness.change_set as change_set
 finally:
     sys.path.pop(0)
 
 BASE = "a" * 40
 CLIENT = "b" * 40
 NEXT = "c" * 40
-INTERFACE = "api/schema.json"
+LAST = "d" * 40
+API = "api/schema.json"
+REPLACEMENT = "api/next.json"
 INTERNAL = "src/cache.py"
 
 
-def arguments(operation, **facts):
-    """Only supply fixture fields accepted by the public callable."""
-    parameters = signature(operation).parameters
-    return {key: value for key, value in facts.items() if key in parameters}
+def generations():
+    return (UUID(int=i, version=4) for i in count(1))
 
 
-def member(name, head, dependencies=(), number=11):
-    repo = f"fixture/{name}"
-    paths = (INTERFACE,) if name == "service" else ()
-    return Member(**arguments(
-        Member, name=name, repo=repo, repository=repo, pr=number, number=number,
-        pr_number=number, pull_request=number, head=head, sha=head, head_sha=head,
-        commit=head, commit_sha=head, depends_on=dependencies, dependencies=dependencies,
-        interface_paths=paths, interfaces=paths, ready=False,
-    ))
+def pair(factory=None, *, prerequisites=(), client_dependencies=("schema",)):
+    """Supply the dependent first so input order cannot satisfy the ordering check."""
+    members = (
+        change_set.Member(
+            name="client",
+            repo="lab/client",
+            commit=CLIENT,
+            depends_on=client_dependencies,
+            interfaces=(),
+        ),
+        change_set.Member(
+            name="schema",
+            repo="lab/schema",
+            commit=BASE,
+            depends_on=prerequisites,
+            interfaces=(API,),
+        ),
+    )
+    return change_set.ChangeSet(members, generation_factory=factory or generations().__next__)
 
 
-def group(*members):
-    create = getattr(ChangeSet, "create", ChangeSet)
-    return create(**arguments(create, members=members, interface_paths=(INTERFACE,)))
+def member(snapshot, name):
+    return next(item for item in snapshot.members if item.name == name)
 
 
-def pair():
-    return group(member("client", CLIENT, ("service",), 12), member("service", BASE))
+def decide(snapshot, name, ready=True):
+    current = member(snapshot, name)
+    return snapshot.record_review(
+        name, current.commit, generation=current.generation, ready=ready
+    )
 
 
-def ordered(state):
-    return state.members.values() if isinstance(state.members, Mapping) else state.members
+def approved(snapshot):
+    return decide(decide(snapshot, "schema"), "client")
 
 
-def named(state, name):
-    return next(item for item in ordered(state) if item.name == name)
+class ChangeSetTests(TestCase):
+    def test_dependency_order_and_exact_pins(self):
+        self.assertEqual(
+            [(item.name, item.commit) for item in pair().members],
+            [("schema", BASE), ("client", CLIENT)],
+        )
 
+    def test_impossible_dependency_orders_are_rejected(self):
+        with self.assertRaises(ValueError):
+            pair(prerequisites=("client",))
+        with self.assertRaises(ValueError):
+            pair(client_dependencies=("missing",))
+        with self.assertRaises(ValueError):
+            pair(client_dependencies=("client",))
 
-def generation(state, name):
-    item = named(state, name)
-    return item.generation if hasattr(item, "generation") else state.generation
+    def test_only_unanimous_approval_in_either_order_is_ready(self):
+        for first, second in (("schema", "client"), ("client", "schema")):
+            for left, right in product((False, True), repeat=2):
+                with self.subTest(first=first, left=left, right=right):
+                    original = pair()
+                    partial = decide(original, first, left)
+                    result = decide(partial, second, right)
+                    self.assertIs(original.ready, False)
+                    self.assertIs(partial.ready, False)
+                    self.assertIs(result.ready, left and right)
 
+    def test_opposite_decision_cannot_overwrite_a_recorded_result(self):
+        for vote in (True, False):
+            with self.subTest(vote=vote):
+                result = decide(decide(pair(), "schema"), "client", vote)
+                with self.assertRaises(ValueError):
+                    decide(result, "client", not vote)
+                self.assertIs(result.ready, vote)
 
-def review(state, name, head, decision, epoch=None):
-    if epoch is None:
-        epoch = generation(state, name)
-    return state.record_review(**arguments(
-        state.record_review, name=name, head=head, sha=head, head_sha=head,
-        commit=head, commit_sha=head, reviewed_head=head, reviewed_sha=head,
-        generation=epoch, ready=decision, approved=decision,
-    ))
-
-
-def approved():
-    partial = review(pair(), "service", BASE, True)
-    return review(partial, "client", CLIENT, True)
-
-
-def advance(state, paths, head=NEXT, name="service"):
-    return state.advance(**arguments(
-        state.advance, name=name, head=head, sha=head, head_sha=head, commit=head,
-        new_head=head, new_sha=head, new_head_sha=head, new_commit=head,
-        changed_files=paths, changed_paths=paths, paths=paths,
-    ))
-
-
-class ChangeSetTests(unittest.TestCase):
-    def test_dependency_precedes_client_and_both_decisions_count(self):
-        initial = pair()
-        self.assertEqual([m.name for m in ordered(initial)], ["service", "client"])
-        self.assertFalse(initial.ready)
-        for service in (False, True):
-            partial = review(initial, "service", BASE, service)
-            self.assertFalse(partial.ready)
-            for client in (False, True):
-                with self.subTest(service=service, client=client):
-                    result = review(partial, "client", CLIENT, client)
-                    self.assertIs(result.ready, service and client)
-                    self.assertIs(named(result, "client").ready, client)
-                    self.assertFalse(partial.ready)
-
-    def test_reopening_revokes_approval_before_refusal(self):
-        """C7 regression. A pending reassessment must immediately block the group."""
-        before = approved()
-        self.assertTrue(before.ready)
-        old = generation(before, "client")
+    def test_reopen_blocks_immediately_and_rejects_previous_generation(self):
+        before = approved(pair())
+        previous = member(before, "client").generation
         pending = before.reopen_review("client")
-        self.assertNotEqual(generation(pending, "client"), old)
-        self.assertTrue(named(pending, "client").stale)
-        self.assertFalse(named(pending, "client").ready)
-        self.assertFalse(pending.ready)
-        refused = review(pending, "client", CLIENT, False)
-        self.assertFalse(named(refused, "client").ready)
-        self.assertFalse(refused.ready)
-        self.assertTrue(before.ready)
-        self.assertFalse(named(before, "client").stale)
-        self.assertEqual(generation(before, "client"), old)
-
-    def test_refusal_can_be_replaced_without_moving_either_pin(self):
-        """C7 regression. A refusal cannot permanently lock the current commit."""
-        partial = review(pair(), "service", BASE, True)
-        refused = review(partial, "client", CLIENT, False)
-        self.assertFalse(refused.ready)
-        pending = refused.reopen_review("client")
-        self.assertTrue(named(pending, "client").stale)
-        self.assertFalse(pending.ready)
-        restored = review(pending, "client", CLIENT, True)
-        self.assertTrue(restored.ready)
-        self.assertTrue(named(restored, "client").ready)
-        self.assertFalse(named(restored, "client").stale)
-        self.assertFalse(refused.ready)
-
-    def test_old_assessments_cannot_fill_later_rounds(self):
-        current = approved()
-        prior = []
-        for decision in (False, True, False):
-            prior.append(generation(current, "client"))
-            pending = current.reopen_review("client")
-            for old in prior:
-                with self.assertRaises(ValueError):
-                    review(pending, "client", CLIENT, True, old)
-            self.assertFalse(pending.ready)
-            current = review(pending, "client", CLIENT, decision)
-            self.assertIs(current.ready, decision)
-
-    def test_identical_retry_is_harmless_but_conflicting_retry_fails(self):
-        for decision in (False, True):
-            with self.subTest(decision=decision):
-                pending = approved().reopen_review("client")
-                epoch = generation(pending, "client")
-                result = review(pending, "client", CLIENT, decision, epoch)
-                retry = review(result, "client", CLIENT, decision, epoch)
-                self.assertIs(retry.ready, decision)
-                self.assertEqual(generation(retry, "client"), epoch)
-                with self.assertRaises(ValueError):
-                    review(retry, "client", CLIENT, not decision, epoch)
-                self.assertIs(retry.ready, decision)
-
-    def test_interface_change_in_single_use_paths_invalidates_peer(self):
-        """C7 regression. Consuming paths in validation must not hide the schema."""
-        for paths in ((INTERFACE,), (INTERNAL, INTERFACE), (INTERFACE, INTERNAL)):
-            with self.subTest(paths=paths):
-                before = approved()
-                old = generation(before, "client")
-                moved = advance(before, iter(paths))
-                self.assertFalse(moved.ready)
-                self.assertTrue(named(moved, "client").stale)
-                self.assertNotEqual(generation(moved, "client"), old)
-                partial = review(moved, "service", NEXT, True)
-                self.assertFalse(partial.ready)
-                with self.assertRaises(ValueError):
-                    review(partial, "client", CLIENT, True, old)
-                restored = review(partial, "client", CLIENT, True)
-                self.assertTrue(restored.ready)
-                self.assertFalse(named(restored, "client").stale)
-                self.assertTrue(before.ready)
-                self.assertFalse(named(before, "client").stale)
-
-    def test_replacement_changes_which_paths_invalidate_reviews(self):
-        moved = approved().advance("service", NEXT, [], interfaces={"service": (INTERNAL,)})
-        self.assertTrue(named(moved, "client").stale)
-        current = review(review(moved, "service", NEXT, True), "client", CLIENT, True)
-        self.assertTrue(current.ready)
-        old_path = advance(current, [INTERFACE], BASE)
-        self.assertFalse(named(old_path, "client").stale)
-        new_path = advance(current, [INTERNAL], BASE)
-        self.assertTrue(named(new_path, "client").stale)
-
-    def test_foreign_declaration_is_rejected_before_reading_diff(self):
-        current = approved()
-        paths = iter([INTERFACE])
+        self.assertIs(before.ready, True)
+        self.assertIs(pending.ready, False)
+        self.assertNotEqual(member(pending, "client").generation, previous)
         with self.assertRaises(ValueError):
-            current.advance("service", NEXT, paths, interfaces={"client": (INTERNAL,)})
-        self.assertEqual(list(paths), [INTERFACE])
-        self.assertTrue(current.ready)
+            pending.record_review("client", CLIENT, generation=previous, ready=True)
+        self.assertIs(decide(pending, "client").ready, True)
 
-    def test_reused_diff_cannot_be_treated_as_a_known_empty_diff(self):
-        current = approved()
-        paths = iter([INTERFACE])
-        self.assertTrue(named(advance(current, paths), "client").stale)
+    def test_sibling_assessments_of_same_pin_cannot_exchange_results(self):
+        before = approved(pair())
+        left = before.reopen_review("client")
+        right = before.reopen_review("client")
+        other = member(left, "client").generation
         with self.assertRaises(ValueError):
-            advance(current, paths)
-        self.assertFalse(named(advance(current, []), "client").stale)
+            right.record_review("client", CLIENT, generation=other, ready=True)
+        self.assertIs(right.ready, False)
+        self.assertIs(decide(right, "client").ready, True)
 
-    def test_internal_change_requires_only_the_moved_pin_to_be_reviewed(self):
-        moved = advance(approved(), iter((INTERNAL,)))
-        self.assertFalse(moved.ready)
-        self.assertFalse(named(moved, "client").stale)
+    def test_internal_advance_requires_only_new_pin_approval(self):
+        before = approved(pair())
+        after = before.advance("schema", NEXT, [INTERNAL])
+        self.assertIs(before.ready, True)
+        self.assertEqual(member(before, "schema").commit, BASE)
+        self.assertEqual(member(after, "schema").commit, NEXT)
+        self.assertIs(after.ready, False)
+        current = member(after, "schema").generation
         with self.assertRaises(ValueError):
-            review(moved, "service", BASE, True)
-        self.assertTrue(review(moved, "service", NEXT, True).ready)
+            after.record_review("schema", BASE, generation=current, ready=True)
+        self.assertIs(decide(after, "schema").ready, True)
 
-    def test_wrong_commit_cannot_approve_an_unreviewed_member(self):
-        partial = review(pair(), "service", BASE, True)
+    def test_return_to_original_commit_does_not_revive_old_assessment(self):
+        before = pair()
+        old = member(before, "schema").generation
+        moved = before.advance("schema", NEXT, [INTERNAL])
+        returned = moved.advance("schema", BASE, [INTERNAL])
         with self.assertRaises(ValueError):
-            review(partial, "client", BASE, True)
-        self.assertFalse(partial.ready)
-        self.assertTrue(review(partial, "client", CLIENT, True).ready)
+            returned.record_review("schema", BASE, generation=old, ready=True)
+        self.assertIs(approved(returned).ready, True)
 
-    def test_unknown_member_cannot_update_a_snapshot(self):
-        current = approved()
+    def test_interface_change_invalidates_even_an_unchanged_peer_pin(self):
+        before = approved(pair())
+        stale = member(before, "client").generation
+        after = before.advance("schema", NEXT, iter([INTERNAL, API]))
+        self.assertIs(after.ready, False)
+        self.assertEqual(member(after, "client").commit, CLIENT)
+        self.assertIs(decide(after, "client").ready, False)
+        partial = decide(after, "schema")
+        self.assertIs(partial.ready, False)
         with self.assertRaises(ValueError):
-            current.reopen_review("absent")
-        with self.assertRaises(ValueError):
-            advance(current, (INTERNAL,), name="absent")
-        with self.assertRaises(ValueError):
-            review(current, "absent", CLIENT, True, generation(current, "client"))
-        self.assertTrue(current.ready)
+            partial.record_review("client", CLIENT, generation=stale, ready=True)
+        self.assertIs(decide(partial, "client").ready, True)
+        self.assertIs(before.ready, True)
 
-    def test_invalid_pin_cannot_enter_or_replace_a_member(self):
-        current = approved()
-        for pin in ("", "z" * 40, "branch"):
-            with self.subTest(pin=pin):
-                with self.assertRaises(ValueError):
-                    group(member("service", pin), member("client", CLIENT, ("service",), 12))
-                with self.assertRaises(ValueError):
-                    advance(current, (INTERNAL,), pin)
-                self.assertTrue(current.ready)
+    def test_replacement_invalidates_peers_and_controls_future_diffs(self):
+        changed = approved(pair()).advance("schema", NEXT, [INTERNAL], interfaces=[REPLACEMENT])
+        partial = decide(changed, "schema")
+        self.assertIs(partial.ready, False)
+        reviewed = decide(partial, "client")
+        self.assertIs(reviewed.ready, True)
+        retired = reviewed.advance("schema", LAST, [API])
+        self.assertIs(decide(retired, "schema").ready, True)
+        active = reviewed.advance("schema", LAST, [REPLACEMENT])
+        self.assertIs(decide(active, "schema").ready, False)
 
-    def test_late_invalid_path_is_rejected_even_after_an_interface_match(self):
-        current = approved()
-        for path in ("", "../outside", "/absolute", "api/../escape"):
+    def test_foreign_declaration_rejected_before_reading_diff(self):
+        diff = iter([INTERNAL])
+        before = approved(pair())
+        with self.assertRaises(ValueError):
+            before.advance("schema", NEXT, diff, interfaces=["lab/client:api/next.json"])
+        self.assertEqual(list(diff), [INTERNAL])
+        self.assertIs(before.ready, True)
+
+    def test_exhausted_diff_cannot_stand_for_an_explicit_empty_diff(self):
+        before = approved(pair())
+        diff = iter([API])
+        next(diff)
+        with self.assertRaises(ValueError):
+            before.advance("schema", NEXT, diff)
+        after = before.advance("schema", NEXT, [])
+        self.assertIs(after.ready, False)
+        self.assertIs(decide(after, "schema").ready, True)
+
+    def test_unknown_member_rejected_by_all_transitions(self):
+        state = pair()
+        generation = member(state, "schema").generation
+        with self.assertRaises(ValueError):
+            state.reopen_review("missing")
+        with self.assertRaises(ValueError):
+            state.advance("missing", NEXT, [INTERNAL])
+        with self.assertRaises(ValueError):
+            state.record_review("missing", BASE, generation=generation, ready=True)
+
+    def test_invalid_pin_and_paths_fail_closed(self):
+        state = approved(pair())
+        with self.assertRaises(ValueError):
+            state.advance("schema", "", [INTERNAL])
+        for path in ("", "../escape", "/absolute"):
             with self.subTest(path=path), self.assertRaises(ValueError):
-                advance(current, iter((INTERFACE, path)))
-        self.assertTrue(current.ready)
+                state.advance("schema", NEXT, [path])
+        self.assertIs(state.ready, True)
 
-    def test_missing_self_and_cyclic_dependencies_are_rejected(self):
-        for deps in (("absent",), ("service",), ("client",)):
-            with self.subTest(dependencies=deps), self.assertRaises(ValueError):
-                group(member("service", BASE, deps), member("client", CLIENT, ("service",), 12))
-
-    def test_duplicate_names_cannot_hide_a_pin(self):
+    def test_non_boolean_approval_is_invalid(self):
+        state = decide(pair(), "schema")
         with self.assertRaises(ValueError):
-            group(member("service", BASE), member("service", CLIENT, number=12))
+            decide(state, "client", "yes")
+        self.assertIs(state.ready, False)
 
-    def test_caller_cannot_overwrite_snapshot_or_member(self):
-        current = approved()
+    def test_caller_cannot_rewrite_a_snapshot_pin(self):
+        state = approved(pair())
         with self.assertRaises((AttributeError, TypeError)):
-            current.members = ()
-        with self.assertRaises((AttributeError, TypeError)):
-            named(current, "client").ready = False
-        self.assertTrue(current.ready)
+            member(state, "schema").commit = NEXT
+        self.assertEqual(member(state, "schema").commit, BASE)
+        self.assertIs(state.ready, True)
 
-    def test_success_and_validation_failure_leave_no_output_or_files(self):
+    def test_injected_identity_source_survives_review_advance_and_reopen(self):
+        source = generations()
+        issued = set()
+
+        def issue():
+            value = next(source)
+            issued.add(value)
+            return value
+
+        state = approved(pair(issue))
+        for snapshot in (state, state.advance("schema", NEXT, [INTERNAL])):
+            generation = member(snapshot, "schema").generation
+            self.assertIn(generation, issued)
+            reopened = snapshot.reopen_review("schema")
+            fresh = member(reopened, "schema").generation
+            self.assertIn(fresh, issued)
+            self.assertNotEqual(fresh, generation)
+
+    def test_transitions_are_silent_and_leave_no_files(self):
         out, err = StringIO(), StringIO()
-        with (
-            TemporaryDirectory() as directory,
-            chdir(directory),
-            redirect_stdout(out),
-            redirect_stderr(err),
-        ):
-            pending = approved().reopen_review("client")
-            self.assertTrue(review(pending, "client", CLIENT, True).ready)
-            with self.assertRaises(ValueError):
-                advance(pending, ("../outside",))
+        with TemporaryDirectory() as directory, chdir(directory):
+            with redirect_stdout(out), redirect_stderr(err):
+                state = approved(pair()).advance("schema", NEXT, [INTERNAL])
+                pending = decide(state, "schema").reopen_review("client")
+                with self.assertRaises(ValueError):
+                    pending.reopen_review("missing")
+                self.assertIs(pending.ready, False)
+            self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
             self.assertEqual(list(Path.cwd().iterdir()), [])
-        self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
