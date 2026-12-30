@@ -236,12 +236,18 @@ def _kindex_check(path_env: str) -> Check:
     lite = override or shutil.which("kindex-lite", path=path_env)
     if override:
         fix += " or correct or unset FACTORY_KINDEX_LITE_BIN"
-        if not Path(override).is_file() or not os.access(override, os.X_OK):
-            return Check("fail", "kindex", f"{override} not found or not executable", fix)
     if lite is None:
         return Check("fail", "kindex", "kindex-lite not found; Coder and Tester lanes refuse to "
                      "launch without it", fix)
-    kin = Path(lite).resolve().parent / "kin"
+    try:
+        server = Path(lite)
+        if not stat.S_ISREG(server.stat().st_mode) or not os.access(server, os.X_OK):
+            return Check("fail", "kindex", f"{lite} not executable", fix)
+        server = server.resolve(strict=True)
+    except OSError as exc:
+        return Check("fail", "kindex", f"cannot inspect {lite}: {exc}", fix)
+
+    kin = server.parent / "kin"
     try:
         done = subprocess.run([str(kin), "--version"], stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, check=False, timeout=10)
@@ -251,6 +257,13 @@ def _kindex_check(path_env: str) -> Check:
     if done.returncode != 0 or match is None or tuple(map(int, match.groups())) < (0, 48, 0):
         return Check("fail", "kindex", f"Kindex beside {lite} is older than 0.48.0 or unreadable",
                      fix)
+    # A working sibling CLI does not guarantee the server's interpreter exists.
+    try:
+        subprocess.run([str(server), "--help"], stdin=subprocess.DEVNULL,
+                       capture_output=True,
+                       check=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return Check("fail", "kindex", f"cannot run {server}: {exc}", fix)
     return Check("ok", "kindex", f"kindex-lite {match.group(0)} at {lite}")
 
 

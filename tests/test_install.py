@@ -101,16 +101,38 @@ def test_doctor_rejects_old_kindex_override_despite_valid_path(tmp_path: Path) -
     assert not ready and str(lite) in text and "pip install" in text
 
 
-def test_doctor_rejects_slow_kindex_override(tmp_path: Path) -> None:
-    lite = tmp_path / "kindex-lite"
-    lite.touch(mode=0o755)
-    command = [str(tmp_path.resolve() / "kin"), "--version"]
+def test_doctor_reports_inaccessible_kindex_override(tmp_path: Path) -> None:
+    lite = tmp_path / "private" / "kindex-lite"
     with patch.dict(os.environ, FACTORY_KINDEX_LITE_BIN=str(lite)), patch.object(
-        subprocess, "run", side_effect=subprocess.TimeoutExpired(command, 10)
-    ) as run:
+        Path, "stat", side_effect=PermissionError("Permission denied")
+    ):
         text, ready = inst.report([inst._kindex_check("")])
-    assert run.call_args.args[0] == command
-    assert run.call_args.kwargs["timeout"] == 10
+    assert not ready and "NOT READY" in text and "Permission denied" in text
+    assert str(lite) in text and "FACTORY_KINDEX_LITE_BIN" in text
+
+
+def test_doctor_rejects_missing_server_interpreter(tmp_path: Path) -> None:
+    path = _path_env(_layout(tmp_path), tmp_path)
+    lite = tmp_path / "claude-bin" / "kindex-lite"
+    lite.write_text("#!/missing/test-interpreter\n", encoding="utf-8")
+    with patch.dict(os.environ, FACTORY_KINDEX_LITE_BIN=str(lite)):
+        text, ready = inst.report([inst._kindex_check(path)])
+    assert not ready and "NOT READY" in text and str(lite) in text
+    assert "FACTORY_KINDEX_LITE_BIN" in text
+
+
+@pytest.mark.parametrize("slow_tool", ["kin", "kindex-lite"])
+def test_doctor_rejects_slow_kindex_override(tmp_path: Path, slow_tool: str) -> None:
+    tools = tmp_path / "claude-bin"
+    _path_env(_layout(tmp_path), tmp_path)
+    lite = tools / "kindex-lite"
+    (tools / slow_tool).write_text(
+        "#!/bin/sh\necho 0.48.0\nexec /bin/sleep 12\n", encoding="utf-8"
+    )
+    with patch.dict(os.environ, FACTORY_KINDEX_LITE_BIN=str(lite)):
+        text, ready = inst.report([inst._kindex_check("")])
+    assert str((tools / slow_tool).resolve()) in text
+    assert "after 10 seconds" in text
     assert not ready and "NOT READY" in text and "timed out" in text
     assert "FACTORY_KINDEX_LITE_BIN" in text
 
