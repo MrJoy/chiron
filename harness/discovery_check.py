@@ -110,18 +110,12 @@ def frozen_freeze(root: pathlib.Path, slot: str) -> dict[str, Any]:
     return freeze
 
 
-def test_modules(files: pathlib.Path, pattern: str) -> list[str]:
-    modules = sorted(path.relative_to(files).as_posix() for path in files.rglob("*")
-                     if path.is_file() and fnmatch.fnmatch(path.relative_to(files).as_posix(),
-                                                          pattern))
-    if not modules:
-        raise DiscoveryError(f"--pattern {pattern!r} matches no file in the Tester's freeze")
-    return modules
-
-
-def declared_modules(files: pathlib.Path, globs: list[str]) -> set[str]:
-    return {path.relative_to(files).as_posix()
-            for path in strategy_plan.matching_modules(files, globs)} if globs else set()
+def module_names(files: pathlib.Path, globs: list[str]) -> list[str]:
+    try:
+        return sorted(path.relative_to(files).as_posix()
+                      for path in strategy_plan.matching_modules(files, globs))
+    except strategy_plan.PlanError as error:
+        raise DiscoveryError(str(error)) from None
 
 
 def _tests(value: object) -> bool:
@@ -230,9 +224,10 @@ def check(arguments: argparse.Namespace, command: list[str]) -> dict[str, Any]:
         raise DiscoveryError(str(error)) from None
     freeze = frozen_freeze(arguments.root, arguments.slot)
     files = pathlib.Path(str(freeze.get("export", {}).get("files_directory", "")))
-    selected = test_modules(files, arguments.pattern)
     globs = strategy_plan.test_module_globs(lines)
-    modules = sorted(set(selected) | declared_modules(files, globs))
+    modules = module_names(files, [arguments.pattern, *globs])
+    if not any(fnmatch.fnmatch(name, arguments.pattern) for name in modules):
+        raise DiscoveryError(f"--pattern {arguments.pattern!r} matches no file in the Tester's freeze")
     candidate_tree(arguments.tree, arguments.candidate_sha)
     tests, skipped = collected(arguments.tree, command, arguments.timeout_minutes * 60)
     listed = {test["module"] for test in tests}
@@ -303,7 +298,7 @@ def require(root: pathlib.Path, candidate: str, strategy: pathlib.Path) -> list[
             modules = receipt.get("modules")
             if (not files.is_dir() or not isinstance(modules, list)
                     or not all(isinstance(module, str) for module in modules)
-                    or not declared_modules(files, globs).issubset(modules)):
+                    or not set(module_names(files, globs)).issubset(modules)):
                 stale = ["modules"]
         if stale:
             raise DiscoveryError(f"the discovery receipt for {slot} does not bind this candidate, "

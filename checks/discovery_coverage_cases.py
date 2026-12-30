@@ -2,10 +2,11 @@
 
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -80,3 +81,34 @@ class DiscoveryCoverage(unittest.TestCase):
         self.receipt.write_text(json.dumps(receipt))
         with self.assertRaisesRegex(discovery.DiscoveryError, "modules"):
             self.require()
+
+    def test_unreadable_subdirectory_blocks_discovery_and_require(self):
+        files = self.root / "files"
+        sub = files / "tests/sub"
+        sub.mkdir()
+        self.b["module"] = "tests/sub/b.py"
+        (files / "tests/b.py").rename(files / self.b["module"])
+        self.assertEqual(self.discover([self.a, self.b]), 0)
+        receipt = json.loads(self.receipt.read_text())
+        receipt["modules"] = ["tests/a.py"]
+        self.receipt.write_text(json.dumps(receipt))
+
+        scandir = os.scandir
+
+        def deny_subdirectory(path):
+            if not isinstance(path, int) and Path(path) == sub:
+                raise PermissionError(13, "Permission denied", str(sub))
+            return scandir(path)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch("os.scandir", deny_subdirectory))
+            # Older pathlib versions cache scandir on the path accessor.
+            accessor = getattr(sub, "_accessor", None)
+            if accessor is not None:
+                stack.enter_context(patch.object(accessor, "scandir", deny_subdirectory))
+            with self.subTest("existing partial receipt"), self.assertRaises(discovery.DiscoveryError):
+                self.require()
+            with self.subTest("new partial inventory"):
+                self.assertEqual(self.discover([self.a]), 70)
+                self.assertIn("tests/sub", self.errors.getvalue())
+                self.assertFalse(self.receipt.exists())

@@ -155,9 +155,24 @@ def untested(cases: dict[str, str], test_names: list[str]) -> dict[str, list[str
 
 
 def matching_modules(files: pathlib.Path, globs: list[str]) -> list[pathlib.Path]:
-    return [path for path in sorted(files.rglob("*"))
-            if path.is_file() and not path.is_symlink()
-            and any(fnmatch.fnmatch(path.relative_to(files).as_posix(), g) for g in globs)]
+    """Scan the entire export. Path.rglob silently skips unreadable directories."""
+    pending = [files]
+    modules = []
+    try:
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    mode = entry.stat(follow_symlinks=False).st_mode
+                    path = pathlib.Path(entry.path)
+                    if stat.S_ISDIR(mode):
+                        pending.append(path)
+                    elif stat.S_ISREG(mode):
+                        name = path.relative_to(files).as_posix()
+                        if any(fnmatch.fnmatch(name, glob) for glob in globs):
+                            modules.append(path)
+    except OSError as error:
+        raise PlanError(f"cannot scan frozen test modules: {error}") from None
+    return sorted(modules)
 
 
 def untraced(cases: dict[str, str], files: pathlib.Path,
