@@ -553,19 +553,16 @@ def render_sections(plan: GuidancePlan) -> dict[str, str]:
         "",
     ]
     product = [
-        MARKERS["product-specification.md"][0],
         "## Selected run guidance — behavior",
         "",
         *common,
     ]
     architecture = [
-        MARKERS["architecture.md"][0],
         "## Selected run guidance — process and construction",
         "",
         *common,
     ]
     testing = [
-        MARKERS["testing-strategy.md"][0],
         "## Selected run guidance — verification routing",
         "",
         *common,
@@ -616,21 +613,21 @@ def render_sections(plan: GuidancePlan) -> dict[str, str]:
         )
     if behavioral_count == 0:
         product.append("No selected guidance obligation currently creates Product behavior.")
+    # Only renderer-authored bullets may start a requirement. Indent continuations
+    # at every line boundary recognized by agreement_contract.derive_regions.
+    product = ["  ".join(line.splitlines(keepends=True)) for line in product]
+    sections = {}
     for name, lines in (
         ("product-specification.md", product),
         ("architecture.md", architecture),
         ("testing-strategy.md", testing),
     ):
-        lines.extend([MARKERS[name][1], ""])
-    return {
-        # Only renderer-authored bullets may start a requirement. Indent continuations
-        # at every line boundary recognized by agreement_contract.derive_regions.
-        "product-specification.md": "\n".join(
-            "  ".join(line.splitlines(keepends=True)) for line in product
-        ),
-        "architecture.md": "\n".join(architecture),
-        "testing-strategy.md": "\n".join(testing),
-    }
+        # Phase generation counts marker substrings even inside indented prose.
+        # Escape literal markers before adding the section's own boundaries.
+        body = re.sub(r"<(?=!-- FACTORY-[A-Z0-9-]+:(?:BEGIN|END) -->)", "&lt;", "\n".join(lines))
+        begin, end = MARKERS[name]
+        sections[name] = f"{begin}\n{body}\n{end}\n"
+    return sections
 
 
 def _replace_region(raw: bytes, *, name: str, section: str) -> bytes:
