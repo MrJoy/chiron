@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 WRAPPER = Path(__file__).resolve().parents[1] / "harness" / "lane_env.sh"
-ARGS = ["first", "", "two words", "last"]
+ARGS = ("first", "", "two words", "last")
 PROBE = """\
 import json
 import os
@@ -30,7 +30,7 @@ def test_lane_preserves_argument_boundaries_and_exit_37(tmp_path: Path) -> None:
 
     assert result.returncode == 37, result.stderr
     report = json.loads(result.stdout)
-    assert report["args"] == ARGS
+    assert report["args"] == list(ARGS)
     assert report["home"] == str(tmp_path)
     assert report["term"] == "probe-terminal"
     assert report["lang"] == "C.UTF-8"
@@ -49,7 +49,7 @@ def test_blank_lines_allow_grant_and_term_defaults_to_dumb(tmp_path: Path, term:
     assert report["term"] == "dumb"
     assert report["home"] == str(tmp_path)
     assert report["lang"] == "C.UTF-8"
-    assert report["args"] == ARGS
+    assert report["args"] == list(ARGS)
 
 
 def run_lane(tmp_path: Path, *, term: str | None, status: int) -> subprocess.CompletedProcess[str]:
