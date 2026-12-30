@@ -93,11 +93,20 @@ def _append_announcement(path: pathlib.Path, row: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a+b") as handle:
         # Closing the file releases the lock after the buffered write, even on error.
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
+        _lock_announcement_register(handle, path)
         _require_record_boundary(_register_tail(handle), path)
         handle.write(_announcement_line(row))
         handle.flush()
+
+
+def _lock_announcement_register(handle: io.BufferedRandom, path: pathlib.Path) -> None:
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        raise OSError(
+            f"could not lock announcement register {path}: {exc}. "
+            "No announcement was appended. It is safe to retry when the lock is available."
+        ) from exc
 
 
 def _register_tail(handle: io.BufferedRandom) -> bytes:
@@ -109,7 +118,7 @@ def _register_tail(handle: io.BufferedRandom) -> bytes:
 def _require_record_boundary(tail: bytes, path: pathlib.Path) -> None:
     # An interrupted write can leave a fragment that would swallow the next row.
     if tail not in (b"", b"\n"):
-        raise OSError(f"unterminated register entry in {path}")
+        raise OSError(f"unterminated register entry in {path}. Repair the entry before retrying.")
 
 
 def _announcement_line(row: dict[str, object]) -> bytes:
