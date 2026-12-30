@@ -45,19 +45,21 @@ def reply(position: int, references: tuple[str, ...] = ()) -> da.Utterance:
 
 
 @pytest.mark.parametrize(
-    ("position", "reference", "tier", "allowed"),
+    ("position", "references", "tier", "allowed"),
     [
-        pytest.param(2, "a2", da.DISCLOSED, False, id="same-position"),
-        pytest.param(3, "a1", da.DISCLOSED, False, id="later-unrelated"),
-        pytest.param(3, "a2", da.ENGAGED, True, id="later-matching"),
+        pytest.param(2, ("a2",), da.DISCLOSED, False, id="earlier-matching"),
+        pytest.param(3, ("a2",), da.DISCLOSED, False, id="same-position"),
+        pytest.param(4, ("a1",), da.DISCLOSED, False, id="later-unrelated"),
+        pytest.param(4, ("a2",), da.ENGAGED, True, id="later-matching"),
+        pytest.param(4, ("a1", "a2"), da.ENGAGED, True, id="later-matching-second"),
     ],
 )
 def test_only_a_later_matching_reference_establishes_engagement(
-    position: int, reference: str, tier: str, allowed: bool
+    position: int, references: tuple[str, ...], tier: str, allowed: bool
 ) -> None:
     other = statement("a1", 1, "sha256:aaa")
-    target = statement("a2", 2, "sha256:bbb")
-    transcript = [other, target, reply(position, (reference,))]
+    target = statement("a2", 3, "sha256:bbb")
+    transcript = [other, target, reply(position, references)]
 
     authority = da.derive(target, transcript)
     assert authority.tier == tier
