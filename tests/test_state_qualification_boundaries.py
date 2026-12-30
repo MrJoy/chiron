@@ -1,6 +1,4 @@
-"""S-chiron-250-1 requires current evidence, clean admission and profile binding."""
-
-from __future__ import annotations
+"""Qualification must bind fresh evidence and preserve the admission boundary."""
 
 from typing import Any
 
@@ -17,10 +15,16 @@ from factory_runtime.state_qualification import (
 
 @pytest.fixture
 def observations() -> dict[str, Any]:
-    return execute_state_qualification_observations(digest_obj({"runner": "boundary"}))
+    return execute_state_qualification_observations(digest_obj({"runner": "fixture"}))
 
 
-def test_compaction_changes_subject_without_structural_drift(
+def _qualify(observations: dict[str, Any]) -> dict[str, Any]:
+    return qualify_state_observations(
+        observations, qualification_id="boundary", clock=lambda: 100
+    )
+
+
+def test_compaction_changes_subject_but_preserves_structural_outcome(
     observations: dict[str, Any],
 ) -> None:
     records = {item["scenario"]: item for item in observations["observations"]}
@@ -28,56 +32,57 @@ def test_compaction_changes_subject_without_structural_drift(
     compacted = records["compaction-boundary"]
 
     assert cold["subject_digest"] != compacted["subject_digest"]
-    assert cold["structural_outcome_digest"]
-    assert compacted["structural_outcome_digest"] == cold["structural_outcome_digest"]
+    outcome = cold["structural_outcome_digest"]
+    assert outcome
+    assert compacted["structural_outcome_digest"] == outcome
+    assert _qualify(observations)["structural_outcome_digest"] == outcome
 
 
 @pytest.mark.parametrize(
-    ("field", "evidence"),
+    ("field", "reason"),
     [
-        ("profile_digest", "profile"),
-        ("scenario_set_digest", "scenario set"),
-        ("executor_digest", "executor"),
+        ("profile_digest", "stale state profile"),
+        ("scenario_set_digest", "stale scenario set"),
+        ("executor_digest", "stale executor"),
     ],
 )
-def test_qualification_rejects_and_identifies_stale_evidence(
-    observations: dict[str, Any], field: str, evidence: str
+def test_qualification_rejects_stale_evidence(
+    observations: dict[str, Any], field: str, reason: str
 ) -> None:
-    observations[field] = digest_obj({"stale": field})
+    observations[field] = digest_obj({"obsolete": field})
 
-    with pytest.raises(StateQualificationError, match=rf"stale.*{evidence}"):
-        qualify_state_observations(observations, qualification_id="stale-evidence", clock=lambda: 100)
+    with pytest.raises(StateQualificationError, match=reason):
+        _qualify(observations)
 
 
 @pytest.mark.parametrize(
     ("scenario", "field", "value", "reason"),
     [
-        ("cold", "broker_effects", 1, "broker effect"),
-        ("stale", "broker_effects", 1, "broker effect"),
+        ("cold", "broker_effects", 1, "produced a broker effect"),
+        ("stale", "broker_effects", 1, "produced a broker effect"),
         ("stale", "downstream_probe_reached", True, "crossed the admission boundary"),
     ],
 )
-def test_admission_violation_explains_failure_and_withholds_consensus(
+def test_boundary_violation_disqualifies_and_withholds_consensus(
     observations: dict[str, Any], scenario: str, field: str, value: int | bool, reason: str
 ) -> None:
-    record = next(item for item in observations["observations"] if item["scenario"] == scenario)
+    record = next(r for r in observations["observations"] if r["scenario"] == scenario)
+    assert record["disposition"] == (
+        "admitted" if scenario == "cold" else "refused-before-model"
+    )
     record[field] = value
 
-    report = qualify_state_observations(
-        observations, qualification_id="boundary-violation", clock=lambda: 100
-    )
+    report = _qualify(observations)
 
     assert report["qualified"] is False
     assert any(scenario in failure and reason in failure for failure in report["failures"])
     assert report["structural_outcome_digest"] == ""
 
 
-def test_valid_report_cannot_verify_against_another_profile(
+def test_verifier_rejects_valid_report_for_different_expected_profile(
     observations: dict[str, Any],
 ) -> None:
-    report = qualify_state_observations(
-        observations, qualification_id="profile-binding", clock=lambda: 100
-    )
+    report = _qualify(observations)
     assert report["qualified"] is True
     runner = observations["runner_configuration_digest"]
     verify_state_qualification_report(
