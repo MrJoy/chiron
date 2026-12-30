@@ -74,15 +74,15 @@ class CoreEvidence:
             row["status"] = "partial"
 
     def report(self, partial: list[dict[str, Any]]) -> dict[str, Any]:
-        """Keep the returned detail and totals consistent with the status at this point."""
+        """Apply temporary coverage gaps only to this point-in-time snapshot."""
+        snapshot = deepcopy(self._files)
         for gap in partial:
-            if gap["path"] in self._files:
-                self._files[gap["path"]]["status"] = "partial"
-        files = list(self._files.values())
-        report = dict(
+            if gap["path"] in snapshot:
+                snapshot[gap["path"]]["status"] = "partial"
+        files = list(snapshot.values())
+        return dict(
             schema="factory-functional-core-evidence/1",
-            rule_id=self._rule["id"], policy=self._policy,
+            rule_id=self._rule["id"], policy=deepcopy(self._policy),
             status="partial" if any(row["status"] == "partial" for row in files) else "static-only",
-            outside_typescript_files=self._outside, files=files, edge_counts=self._counts,
+            outside_typescript_files=self._outside, files=files, edge_counts=self._counts.copy(),
         )
-        return deepcopy(report)
