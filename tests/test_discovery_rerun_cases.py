@@ -1,4 +1,4 @@
-"""An unreadable inventory supersedes only the matching discovery receipt."""
+"""F-chiron-209-1. An unreadable inventory supersedes only the matching discovery receipt."""
 
 from __future__ import annotations
 
@@ -27,46 +27,63 @@ class DiscoveryRerunTests(unittest.TestCase):
         """Valid JSON on stdout must not hide unreadable stderr."""
         self.check_rerun(INVENTORY, b"\xff")
 
+    def test_multibyte_inventory_under_c_locale(self) -> None:
+        """Locale-dependent decoding would reject valid UTF-8 on either stream."""
+        self.env.update(LC_ALL="C", PYTHONUTF8="0", PYTHONCOERCECLOCALE="0")
+        inventory = INVENTORY.replace(b'"test_sum"', '"test_sum[π]"'.encode())
+        self.accept_inventory(self.sha, "tester", inventory, "collected ✓".encode())
+        self.require_status(self.sha, 0)
+
     def check_rerun(self, stdout: bytes, stderr: bytes) -> None:
-        self.accept_inventory()
-        # Preserve neighboring files independently of which slots require currently checks.
-        neighbors = [
-            self.receipt.with_name(f"tester-{'1' * 40}.json"),
-            self.receipt.with_name(f"tester.r2-{self.sha}.json"),
-        ]
-        original = self.receipt.read_bytes()
-        for path in neighbors:
-            path.write_bytes(original)
+        self.freeze("tester-r2")
+        other = self.sha
+        neighbors = [self.accept_inventory(other, slot) for slot in ("tester", "tester-r2")]
+        self.require_status(other, 0)
 
-        failed = self.discover(stdout, stderr)
+        (self.tree / "revision.txt").write_text("second\n", encoding="utf-8")
+        self.git("add", "revision.txt")
+        candidate = self.commit_candidate()
+        neighbors.append(self.accept_inventory(candidate, "tester-r2"))
+        receipt = self.accept_inventory(candidate, "tester")
+        self.require_status(candidate, 0)
+        originals = {path: path.read_bytes() for path in neighbors}
+
+        failed = self.discover(candidate, "tester", stdout, stderr)
         self.assertEqual(failed.returncode, 70, failed.stderr)
-        self.assertEqual(
-            failed.stderr.strip(), b"discovery-check: the inventory command output is not UTF-8"
-        )
-        self.assertFalse(self.receipt.exists())
-        self.require_status(70)
-        for path in neighbors:
-            self.assertEqual(path.read_bytes(), original)
-        self.accept_inventory()
-        for path in neighbors:
-            self.assertEqual(path.read_bytes(), original)
+        self.assertRegex(failed.stderr, rb"(?i)\butf[-_ ]?8\b")
+        self.assertFalse(receipt.exists())
+        self.require_status(candidate, 70)
+        self.check_neighbors(other, originals)
 
-    def accept_inventory(self) -> None:
-        result = self.discover(INVENTORY, b"")
+        self.accept_inventory(candidate, "tester")
+        self.require_status(candidate, 0)
+        self.check_neighbors(other, originals)
+
+    def check_neighbors(self, other: str, originals: dict[Path, bytes]) -> None:
+        for path, original in originals.items():
+            self.assertEqual(path.read_bytes(), original, path)
+        self.require_status(other, 0)
+
+    def accept_inventory(self, sha: str, slot: str, stdout: bytes = INVENTORY,
+                         stderr: bytes = b"") -> Path:
+        result = self.discover(sha, slot, stdout, stderr)
         self.assertEqual(result.returncode, 0, result.stderr)
         printed = json.loads(result.stdout)
         self.assertEqual(printed["modules"], [MODULE])
-        self.assertEqual(json.loads(self.receipt.read_bytes()), printed)
-        self.require_status(0)
+        receipt = self.root / "discovery" / f"{slot}-{sha}.json"
+        self.assertEqual(json.loads(receipt.read_bytes()), printed)
+        return receipt
 
-    def require_status(self, expected: int) -> None:
-        result = self.cli("require", *self.common)
+    def require_status(self, sha: str, expected: int) -> None:
+        result = self.cli("require", *self.common, "--candidate-sha", sha)
         self.assertEqual(result.returncode, expected, result.stderr)
 
-    def discover(self, stdout: bytes, stderr: bytes) -> subprocess.CompletedProcess[bytes]:
+    def discover(self, sha: str, slot: str, stdout: bytes,
+                 stderr: bytes) -> subprocess.CompletedProcess[bytes]:
         # A real zero-exit command emits exact bytes without editing the committed tree.
         runner = f"import os; os.write(1, {stdout!r}); os.write(2, {stderr!r})"
-        return self.cli(*self.common, "--tree", str(self.tree), "--pattern", "tests/test_*.py",
+        return self.cli(*self.common, "--candidate-sha", sha, "--slot", slot,
+                        "--tree", str(self.tree), "--pattern", "tests/test_*.py",
                         "--", sys.executable, "-B", "-c", runner)
 
     def cli(self, *args: str) -> subprocess.CompletedProcess[bytes]:
@@ -82,29 +99,35 @@ class DiscoveryRerunTests(unittest.TestCase):
         home = Path(workspace.name).resolve()
         self.env = {"PATH": os.environ["PATH"], "HOME": str(home), "PYTHONUTF8": "1"}
         self.tree = home / "candidate"
-        files = home / "freeze" / "files"
-        for directory in (self.tree, files):
-            module = directory / MODULE
-            module.parent.mkdir(parents=True)
-            module.write_text("def test_sum():\n    assert 1 + 2 == 3\n", encoding="utf-8")
+        module = self.tree / MODULE
+        module.parent.mkdir(parents=True)
+        module.write_text("def test_sum():\n    assert 1 + 2 == 3\n", encoding="utf-8")
         self.git("init", "--quiet")
         self.git("add", MODULE)
-        self.git("-c", "user.name=fixture", "-c", "user.email=test@example.invalid",
-                 "commit", "--quiet", "-m", "fixture")
-        self.sha = self.git("rev-parse", "HEAD")
+        self.sha = self.commit_candidate()
 
-        root = home / "run"
-        journal = root / "tmux-lanes" / "tester-launch.jsonl"
-        journal.parent.mkdir(parents=True)
+        self.root = home / "run"
+        self.freeze("tester")
+        strategy = self.root / "artifacts" / "testing-strategy.md"
+        strategy.parent.mkdir()
+        strategy.write_text("test-modules: tests/test_*.py\n", encoding="utf-8")
+        self.common = ["--root", str(self.root), "--strategy", str(strategy)]
+
+    def freeze(self, slot: str) -> None:
+        files = self.root / slot / "files"
+        module = files / MODULE
+        module.parent.mkdir(parents=True)
+        module.write_bytes((self.tree / MODULE).read_bytes())
+        journal = self.root / "tmux-lanes" / f"{slot}-launch.jsonl"
+        journal.parent.mkdir(exist_ok=True)
         freeze = {"schema_version": "factory-tmux-lane-freeze/1",
                   "export": {"files_directory": str(files)}}
         journal.write_text(json.dumps(freeze) + "\n", encoding="utf-8")
-        strategy = root / "artifacts" / "testing-strategy.md"
-        strategy.parent.mkdir()
-        strategy.write_text("test-modules: tests/test_*.py\n", encoding="utf-8")
-        self.common = ["--root", str(root), "--candidate-sha", self.sha,
-                       "--strategy", str(strategy)]
-        self.receipt = root / "discovery" / f"tester-{self.sha}.json"
+
+    def commit_candidate(self) -> str:
+        self.git("-c", "user.name=fixture", "-c", "user.email=test@example.invalid",
+                 "commit", "--quiet", "-m", "fixture")
+        return self.git("rev-parse", "HEAD")
 
     def git(self, *args: str) -> str:
         return subprocess.run(
