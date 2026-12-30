@@ -413,8 +413,7 @@ func loaderPresent(path string, p FactoryPrompt, o Options) bool {
 	if err != nil {
 		return false
 	}
-	normalize := func(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
-	body := normalize(string(data))
+	body := string(data)
 	const homePrefix = "$FACTORY_HOME on this machine is "
 	// A path can contain newlines. Find the instruction boundary after the
 	// path and consume each complete instruction before scanning comments.
@@ -425,8 +424,10 @@ func loaderPresent(path string, p FactoryPrompt, o Options) bool {
 		return false
 	}
 	suffix, _, _ := strings.Cut(tail, "\n")
-	wantRead := normalize(prefix + rolePath + suffix)
-	wantHome := normalize(homePrefix + o.FactoryDir() + ".")
+	// Match path bytes exactly. TrimSpace below handles a trailing CR only
+	// after the entire instruction has matched.
+	wantRead := prefix + rolePath + suffix
+	wantHome := homePrefix + o.FactoryDir() + "."
 	consume := func(want string) bool {
 		rest, ok := strings.CutPrefix(body, want)
 		if !ok {

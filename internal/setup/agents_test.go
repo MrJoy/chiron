@@ -202,7 +202,7 @@ func TestAgentLoadersFollowCodeDir(t *testing.T) {
 				t.Fatal("checking a literal comment delimiter in the path changed files")
 			}
 
-			for _, dir := range []string{"work\nfirst", "work\nsecond", "work"} {
+			for _, dir := range []string{"work\r\nfirst", "work\nfirst", "work\nsecond", "work"} {
 				env.Opts.CodeDir = filepath.Join(env.Opts.Home, dir)
 				check(StatusMissing)
 				must(t, step.Apply(ctx, env))
