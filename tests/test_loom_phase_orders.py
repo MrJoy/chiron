@@ -11,8 +11,14 @@ from harness.agreement_contract import derive_regions
 from harness.phase_compiler import update, verify
 from harness.run_guidance import APPLICATION_SCHEMA, CONTRACT_SCHEMA, admit, update_artifacts
 from tests.test_run_guidance import (
-    AGREEMENT_CONTRACT_SCHEMA, AGREEMENT_INVENTORY_SCHEMA, _write_closed_semantic_union,
-    digest, reference, review_for, selected_documents, write_canonical,
+    AGREEMENT_CONTRACT_SCHEMA,
+    AGREEMENT_INVENTORY_SCHEMA,
+    _write_closed_semantic_union,
+    digest,
+    reference,
+    review_for,
+    selected_documents,
+    write_canonical,
 )
 
 CASES = (
@@ -233,8 +239,10 @@ def reorder(artifacts, rng):
         starts = [i for i, line in enumerate(raw.split(b"\n"))
                   if line.startswith(b"<!-- FACTORY-") and line.endswith(b":BEGIN -->")]
         lines = raw.rstrip(b"\n").split(b"\n")
-        blocks = [b"\n".join(lines[i:j]).rstrip(b"\n")
-                  for i, j in zip(starts, starts[1:] + [len(lines)])]
+        blocks = [
+            b"\n".join(lines[i:j]).rstrip(b"\n")
+            for i, j in zip(starts, starts[1:] + [len(lines)], strict=True)
+        ]
         rng.shuffle(blocks)
         prefix = b"\n".join(lines[:starts[0]]).rstrip(b"\n")
         (artifacts / name).write_bytes(b"\n\n".join([prefix, *blocks]) + b"\n")
