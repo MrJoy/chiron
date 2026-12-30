@@ -420,7 +420,7 @@ def main(argv: list[str]) -> int:
                 return code
         return watch(receipts, every=args.every, once=args.once)
     except KeyboardInterrupt:
-        return 0
+        return 130 if args.once and not args.check else 0
     except (OSError, ValueError) as error:
         print("factory receipts: failed:", error, file=sys.stderr)
         return 70
