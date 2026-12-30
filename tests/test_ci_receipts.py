@@ -502,6 +502,23 @@ def test_it_asks_github_with_nothing_but_python_and_a_copy_of_factory(tmp_path):
 LEDGER = {"url": "http://127.0.0.1:1", "token_file": "token", "ledger_account": ME}
 
 
+@pytest.mark.parametrize("interrupted, expected", [(True, 130), (False, 0)])
+def test_once_with_no_test_jobs(tmp_path, monkeypatch, interrupted, expected):
+    path = tmp_path / "ci.json"
+    path.write_text(json.dumps({**LEDGER, "repos": {"shop": {**SETTINGS, "jobs": None}}}))
+    reads = []
+
+    def read(self, route, body):
+        reads.append(route)
+        if interrupted:
+            raise KeyboardInterrupt
+        return {"ok": True, "waiting": []}
+
+    monkeypatch.setattr(ci_receipts.receipts_account.Account, "call", read)
+    assert ci_receipts.main(["--synedrion", str(path), "--once"]) == expected
+    assert reads == ["views/stopped"]
+
+
 @pytest.mark.parametrize("change", [
     {"jobs": {}}, {"jobs": {CI: []}}, {"jobs": {CI: "unit"}}, {"jobs": {CI: [""]}},
     {"jobs": {CI: ["unit", "unit"]}}, {"jobs": {"CI": ["unit"]}}, {"jobs": ["unit"]},
