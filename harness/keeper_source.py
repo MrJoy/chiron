@@ -301,7 +301,7 @@ class FileSource:
         return bool(record.get("keep") and not record.get("evidence") and record["until"] <= time)
 
     def silent(self) -> list[dict[str, str]]:
-        with self._transaction(write=False) as (rows, records, time):
+        with self._transaction(write=False) as (_, records, time):
             return [
                 dict(
                     task=key,
@@ -310,7 +310,7 @@ class FileSource:
                     since=stamp(datetime.fromtimestamp(record["until"], UTC)),
                 )
                 for key, record in records.items()
-                if key in rows and self._silent(record, time)
+                if self._silent(record, time)
             ]
 
     @staticmethod
