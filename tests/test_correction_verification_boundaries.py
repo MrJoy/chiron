@@ -71,13 +71,14 @@ def test_unrecorded_failure_relation_requires_review_and_cannot_count_as_negativ
 def test_passing_red_now_requires_recognition_check_and_leaves_negative_unsatisfied() -> None:
     record = _record()
     forcing, guard = record.controls
-    passing = replace(forcing, baseline_result=BASELINE_RESULT_PASSED, failure_relation="")
+    # A recorded defect relation cannot make a passing baseline catch the defect.
+    passing = replace(forcing, baseline_result=BASELINE_RESULT_PASSED)
 
     report = verify_correction(replace(record, controls=(passing, guard)))
 
     (item,) = [c for c in report.classifications if c.test_id == forcing.test_id]
     assert item.disposition == CONTROL_RECOGNITION_CHECK
-    assert "negative-control-unsatisfied" in report.failures
+    assert report.failures == ("negative-control-unsatisfied",)
     assert report.gate_reasons == ("recognition-check:reject-empty",)
     assert report.satisfied is False
 
