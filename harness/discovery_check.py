@@ -37,7 +37,7 @@ verifies existing discovery receipts. It refuses (exit 70) unless every frozen T
 has a receipt for that exact commit, the Strategy's current bytes and that slot's latest
 freeze, with no Critical planned case untested. A Strategy that declares ``test-modules``
 requires a receipt even when no Tester slot froze, so the requirement cannot be dropped by
-skipping the freeze.
+skipping the freeze. Both commands verify recorded snapshots before trusting module coverage.
 """
 
 from __future__ import annotations
@@ -63,6 +63,7 @@ for _path in (str(_HARNESS_ROOT), str(_HARNESS_ROOT.parent)):
 import strategy_plan  # noqa: E402
 
 from factory_runtime.host_git import HostGitError, run_host_git  # noqa: E402
+from factory_runtime.snapshot import SnapshotError, verify_frozen_tree  # noqa: E402
 
 FREEZE_SCHEMA = "factory-tmux-lane-freeze/1"
 INVENTORY_SCHEMA = "factory-test-inventory/1"
@@ -108,6 +109,42 @@ def frozen_freeze(root: pathlib.Path, slot: str) -> dict[str, Any]:
     if freeze is None:
         raise DiscoveryError(f"{slot} is not frozen; freeze both lanes before the check")
     return freeze
+
+
+def frozen_files(freeze: dict[str, Any]) -> pathlib.Path:
+    """A readable directory alone cannot prove that the frozen modules are still there."""
+    export = freeze.get("export")
+    if not isinstance(export, dict):
+        raise DiscoveryError("missing Tester export")
+    directory = export.get("files_directory")
+    if not isinstance(directory, str) or not directory or "\x00" in directory:
+        raise DiscoveryError("invalid Tester export files_directory")
+    files = pathlib.Path(directory)
+    if files.is_symlink() or not files.is_dir():
+        raise DiscoveryError("missing or linked Tester export")
+
+    # Unversioned journals can carry just a directory and an optional source count.
+    if set(export) <= {"files_directory", "source_file_count"}:
+        if "source_file_count" not in export:
+            return files
+        actual_count = len(module_names(files, ["*"]))
+    else:
+        snapshot = export.get("snapshot_directory")
+        digest = export.get("tree_digest")
+        if (not isinstance(snapshot, str) or not snapshot or "\x00" in snapshot
+                or not isinstance(digest, str)):
+            raise DiscoveryError("incomplete Tester snapshot record")
+        try:
+            tree = verify_frozen_tree(snapshot, expected_digest=digest)
+        except (OSError, SnapshotError) as error:
+            raise DiscoveryError(f"cannot verify Tester snapshot: {error}") from None
+        if tree.files_directory != files:
+            raise DiscoveryError("Tester export does not point to the frozen snapshot")
+        actual_count = tree.file_count
+    count = export.get("source_file_count")
+    if type(count) is not int or count != actual_count:
+        raise DiscoveryError("Tester export does not match the frozen source file count")
+    return files
 
 
 def module_names(files: pathlib.Path, globs: list[str]) -> list[str]:
@@ -223,7 +260,7 @@ def check(arguments: argparse.Namespace, command: list[str]) -> dict[str, Any]:
     except strategy_plan.PlanError as error:
         raise DiscoveryError(str(error)) from None
     freeze = frozen_freeze(arguments.root, arguments.slot)
-    files = pathlib.Path(str(freeze.get("export", {}).get("files_directory", "")))
+    files = frozen_files(freeze)
     globs = strategy_plan.test_module_globs(lines)
     modules = module_names(files, [arguments.pattern, *globs])
     if not any(fnmatch.fnmatch(name, arguments.pattern) for name in modules):
@@ -295,10 +332,10 @@ def require(root: pathlib.Path, candidate: str, strategy: pathlib.Path) -> list[
         untested = receipt.get("untested") if isinstance(receipt, dict) else None
         if not stale and (not isinstance(untested, dict) or untested.get("Critical") != []):
             stale = ["untested"]
+        files = frozen_files(freeze)
         if not stale and globs:
-            files = pathlib.Path(str(freeze.get("export", {}).get("files_directory", "")))
             modules = receipt.get("modules")
-            if (not files.is_dir() or not isinstance(modules, list)
+            if (not isinstance(modules, list)
                     or not all(isinstance(module, str) for module in modules)
                     or not set(module_names(files, globs)).issubset(modules)):
                 stale = ["modules"]
