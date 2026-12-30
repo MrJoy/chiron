@@ -1,4 +1,4 @@
-"""Pinned review scans must reject ambiguous atomic rules and bind evidence to scope."""
+"""S-chiron-442-1: pinned scans must validate atomic rules and bind evidence to scope."""
 
 import io
 import json
@@ -54,7 +54,7 @@ def pinned_scan(home, *rules):
     write_files(repo, {"src/ui/a.ts": source, "src/ui/b.ts": source})
     head = commit_all(repo, "add calls", home=home)
     return [
-        "review-scan", "--repo", str(repo), "--repo-id", "fixture", "--mode", "pr",
+        "review-scan", "--repo", str(repo), "--mode", "pr",
         "--base", base, "--expect-merge-base", base, "--head", head,
         "--policy", str(arch), "--policy-sha256", arch_pin,
         "--anchor-path", arch_path, "--anchor-sha256", arch_pin,
@@ -65,10 +65,13 @@ def pinned_scan(home, *rules):
     ]
 
 
-def scan(argv, *paths):
+def scan(argv, *paths, repo_id="fixture"):
     out, err = io.StringIO(), io.StringIO()
+    args = [*argv, "--repo-id", repo_id]
+    for path in paths:
+        args.extend(["--path", path])
     with redirect_stdout(out), redirect_stderr(err):
-        code = main(argv + [arg for path in paths for arg in ("--path", path)])
+        code = main(args)
     return code, out.getvalue(), err.getvalue()
 
 
@@ -86,8 +89,8 @@ def test_invalid_atomic_rule(tmp_path, rules):
     )
 
 
-def scope(argv, *paths):
-    code, out, err = scan(argv, *paths)
+def scope(argv, *paths, repo_id="fixture"):
+    code, out, err = scan(argv, *paths, repo_id=repo_id)
     assert (code, err) == (0, "")
     return json.loads(out)["lenses"]["runtime_write_authority"]["policy"]["scope_digest"]
 
@@ -107,3 +110,13 @@ def test_argument_zero_and_literal_true_bind_sorted_scope(tmp_path):
     changed = scope(argv, b)
     assert changed == digest_obj({"repo_id": "fixture", "paths": [b]})
     assert changed != expected
+
+
+def test_scope_digest_changes_with_repo_id_for_identical_paths(tmp_path):
+    argv = pinned_scan(tmp_path, atomic_rule())
+    paths = ["src/ui/a.ts", "src/ui/b.ts"]
+    original = scope(argv, *paths, repo_id="fixture")
+    changed = scope(argv, *paths, repo_id="alternate")
+    assert original == digest_obj({"repo_id": "fixture", "paths": paths})
+    assert changed == digest_obj({"repo_id": "alternate", "paths": paths})
+    assert changed != original
