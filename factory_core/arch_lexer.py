@@ -242,7 +242,8 @@ def _declaration(tokens: list[_Token], i: int) -> _Token | None:
     i += 1
     if importing and _string(tokens[i].raw):
         return tokens[i]
-    if tokens[i].raw == b"type" and tokens[i + 1].raw != b"from":
+    # In `import type from` and `import type, …`, type is the default binding.
+    if tokens[i].raw == b"type" and tokens[i + 1].raw not in (b"from", b","):
         i += 1
     if importing and _WORD.fullmatch(tokens[i].raw):
         i += 1
