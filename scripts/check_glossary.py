@@ -32,11 +32,12 @@ _SURFACE_GLOBS = ("docs/**/*.md", "prompts/**/*.md", "*.md")
 _EXEMPT_PARTS = ("HISTORICAL_MARKDOWN", "ROLE-DOCTRINE.md", "proposals")
 
 _DEFINITION = re.compile(r"^- \*\*([^*\n]+)\*\* —(?=[ \t]|$)", re.M)
-# Consume quoted examples as a whole so the first unquoted field must bind,
-# even when a second, well-formed field follows it.
+# Skip examples delimited by matching backtick runs or paired quotes.
+# An apostrophe inside a word doesn't end a quotation.
 _QUOTE_OR_FIELD = re.compile(
-    r'"[^"]*"|“[^”]*”'
-    r"|(?<!\w)'[^']*'(?!\w)|‘[^’]*’"
+    r"(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)"
+    r'|"[^"]*"|“[^”]*”'
+    r"|(?<!\w)'(?:[^']|'(?=\w))*'(?!\w)|‘(?:[^’]|’(?=\w))*’(?!\w)"
     r"|(?P<field>(?<=\s)Referent:[ \t]*(?=\S*::|\S*[ \t]+@|@|sha256:))"
 )
 _BINDING = re.compile(r"Referent: `([\w/.]+)::(\w+)` @ (sha256:[0-9a-f]{64})[ \t]*")
