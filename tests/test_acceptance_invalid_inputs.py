@@ -1,4 +1,8 @@
-"""Each refusal must distinguish one bad claim from the same valid evidence."""
+"""Regression tests for S-chiron-184-1.
+
+Each test must fail if the CLI accepts the named invalid input, reports the
+wrong cause on stderr, or rejects the same evidence before the change.
+"""
 
 import json
 import os
@@ -69,7 +73,7 @@ class TestAcceptanceInputs(unittest.TestCase):
         return subprocess.run(
             [sys.executable, "-B", str(CHECKER), "--repo", str(self.repo),
              "--baseline", str(baseline), "--ledger", str(ledger)],
-            env=self.env, capture_output=True, text=True,
+            cwd=self.repo, env=self.env, capture_output=True, text=True,
         )
 
     def assert_valid(self) -> None:
@@ -117,10 +121,16 @@ class TestAcceptanceInputs(unittest.TestCase):
         (self.repo / "added.txt").unlink()
         self.assert_refused("added.txt absent at HEAD")
 
-    def test_empty_override(self) -> None:
+    def assert_empty_override_refused(self, name: str) -> None:
         self.assert_valid()
-        for name in ("REMOVAL_LEDGER", "ACCEPTANCE_BASELINE", "ACCEPTANCE_PRE_TAG"):
-            with self.subTest(name=name):
-                self.env[name] = ""
-                self.assert_refused(f"ambient override present ({name})", 2)
-            self.env.pop(name)
+        self.env[name] = ""
+        self.assert_refused(f"ambient override present ({name})", 2)
+
+    def test_empty_removal_ledger(self) -> None:
+        self.assert_empty_override_refused("REMOVAL_LEDGER")
+
+    def test_empty_acceptance_baseline(self) -> None:
+        self.assert_empty_override_refused("ACCEPTANCE_BASELINE")
+
+    def test_empty_acceptance_pre_tag(self) -> None:
+        self.assert_empty_override_refused("ACCEPTANCE_PRE_TAG")
