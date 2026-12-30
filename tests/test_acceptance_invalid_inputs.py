@@ -69,8 +69,13 @@ class TestAcceptanceInputs(unittest.TestCase):
     def git(self, *args: str) -> str:
         return subprocess.run(
             ["git", *args], cwd=self.repo, env=self.env, check=True,
-            capture_output=True, text=True,
+            capture_output=True, encoding="utf-8",
         ).stdout.strip()
+
+    def remove_from_head(self, path: str) -> None:
+        """Keep the landed tree and the working copy consistent."""
+        self.git("rm", "-q", "--", path)
+        self.git("commit", "-qm", f"remove {path}")
 
     def check(self) -> subprocess.CompletedProcess[str]:
         baseline = self.repo / "baseline.json"
@@ -80,7 +85,8 @@ class TestAcceptanceInputs(unittest.TestCase):
         return subprocess.run(
             [sys.executable, "-B", str(CHECKER), "--repo", str(self.repo),
              "--baseline", str(baseline), "--ledger", str(ledger)],
-            cwd=self.repo, env=self.env, capture_output=True, text=True,
+            cwd=self.repo, env={**self.env, "PYTHONIOENCODING": "utf-8"},
+            capture_output=True, encoding="utf-8",
         )
 
     def assert_valid(self) -> None:
@@ -120,12 +126,12 @@ class TestAcceptanceInputs(unittest.TestCase):
     def test_missing_partial_delete_path(self) -> None:
         self.row.update(kind="partial delete", subject={"path": "retained.txt"})
         self.assert_valid()
-        (self.repo / "retained.txt").unlink()
+        self.remove_from_head("retained.txt")
         self.assert_refused("retained.txt does not exist — partial delete")
 
     def test_missing_add_path(self) -> None:
         self.assert_valid()
-        (self.repo / "added.txt").unlink()
+        self.remove_from_head("added.txt")
         self.assert_refused("added.txt absent at HEAD")
 
     def assert_empty_override_refused(self, name: str) -> None:
