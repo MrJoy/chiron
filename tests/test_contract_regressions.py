@@ -33,6 +33,20 @@ def test_blank_caller_stays_unresolved_and_leaves_root_unused(path: str) -> None
     assert report.forward.unresolved == (call,)
     assert report.forward.breaks == ()
     assert [gap.endpoint for gap in report.reverse.unexcused] == [root]
+    assert report.reverse.ok is False
+
+
+def test_explicit_root_caller_covers_root_even_with_an_unresolved_call() -> None:
+    blank = CallEdge(method="GET", path=" ")
+    root_call = CallEdge(method="GET", path="/")
+    root = Endpoint(method="GET", path="/")
+
+    report = check_contract(iter([blank, root_call]), iter([root]), classifier=None)
+
+    assert root_call.resolved is True
+    assert report.forward.unresolved == (blank,)
+    assert report.forward.breaks == ()
+    assert report.reverse.orphans == ()
 
 
 def test_excuse_requires_matching_raw_path_and_provider() -> None:
@@ -77,6 +91,7 @@ def test_reverse_gap_alone_fails_contract_and_serializes_only_unexcused_gaps() -
 
     assert report.forward.ok is True
     assert report.reverse.ok is False
+    assert [gap.endpoint.path for gap in report.reverse.unexcused] == ["/unused"]
     assert report.ok is False
     assert payload["ok"] is False
     reverse = payload["reverse"]
