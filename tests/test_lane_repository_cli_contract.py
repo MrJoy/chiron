@@ -26,7 +26,7 @@ def lane(tmp_path: Path) -> Path:
     )
     (source / "note.txt").write_bytes(b"blue\n")
     (source / "data.bin").write_bytes(b"\x00\xff\x01")
-    (source / "draft.txt").write_bytes(b"omit me\n")
+    (source / "draft.txt").write_bytes(b"omit this\n")
     return source
 
 
@@ -62,36 +62,46 @@ def freeze(lane: Path, *options: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_freeze_refuses_manifest_digest_without_control_root(lane: Path) -> None:
+@pytest.mark.parametrize("option", ["--target-manifest-digest", "--control-root"])
+def test_freeze_refuses_incomplete_run_binding(lane: Path, option: str) -> None:
     """A partial binding must neither produce a receipt nor fail for an unrelated reason."""
-    result = freeze(lane, "--target-manifest-digest", "sha256:" + "a" * 64)
+    value = str(lane.parent) if option == "--control-root" else "sha256:" + "a" * 64
+    result = freeze(lane, option, value)
 
     assert result.returncode == 70, result.stderr
     assert result.stdout == ""
     assert "--control-root and --target-manifest-digest must be given together" in result.stderr
 
 
-def test_freeze_reports_only_the_projected_files(lane: Path) -> None:
+@pytest.mark.parametrize(
+    ("excluded", "expected"),
+    [
+        (("draft.txt",), {"note.txt": b"blue\n", "data.bin": b"\x00\xff\x01"}),
+        (("data.bin", "note.txt"), {"draft.txt": b"omit this\n"}),
+    ],
+)
+def test_freeze_reports_only_the_projected_files(
+    lane: Path, excluded: tuple[str, ...], expected: dict[str, bytes]
+) -> None:
     """Catch excluded bytes leaking into the snapshot or counts and misleading handoff JSON."""
     config = lane.parent / "projection.conf"
-    config.write_text("freeze-exclude: draft.txt\n", encoding="utf-8")
+    rules = "".join(f"freeze-exclude: {name}\n" for name in excluded)
+    config.write_text(rules, encoding="utf-8")
 
     result = freeze(lane, "--projection-conf", str(config))
 
     assert result.returncode == 0, result.stderr
     export = json.loads(result.stdout)
     files = Path(export["files_directory"])
-    assert {entry.name for entry in files.iterdir()} == {"note.txt", "data.bin"}
-    assert (files / "note.txt").read_bytes() == b"blue\n"
-    assert (files / "data.bin").read_bytes() == b"\x00\xff\x01"
+    assert {entry.name: entry.read_bytes() for entry in files.iterdir()} == expected
     # The manifest preserves source modes even when the published files are read-only.
     digest = export["tree_digest"]
     assert digest
     snapshot = verify_frozen_tree(files.parent, expected_digest=digest)
     assert snapshot.digest == digest
     assert snapshot.files_directory == files
-    assert export["source_file_count"] == 2
-    assert export["source_bytes"] == 5 + 3
+    assert export["source_file_count"] == len(expected)
+    assert export["source_bytes"] == sum(map(len, expected.values()))
     assert export["git_invoked_after_handoff"] is False
 
 
