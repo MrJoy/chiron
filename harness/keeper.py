@@ -162,6 +162,7 @@ class Keeper:
         if known and name != known:
             # What the last source said is not this one's word, nor are the runs it planned.
             self.data.pop("copied_at", None)
+            self.data.pop("silent", None)
             for run in self.runs.values():
                 run.setdefault("planned_by", known)
         self.data["source"] = name
