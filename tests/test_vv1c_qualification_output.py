@@ -1,31 +1,37 @@
-"""Offline CLI receipt checks for an unsupported client."""
+"""Check the public receipt and process status in docs/DASH-QUALIFICATION.md."""
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 
-def run_unsupported_client():
+def _run_unknown_client() -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
-        [sys.executable, "-m", "scripts.dash_qualification", "--client", "fixture-unknown"],
+        [sys.executable, "-B", "-m", "scripts.dash_qualification", "--client", "fixture-unknown"],
         cwd=Path(__file__).resolve().parents[1],
+        env={"PATH": os.defpath},
         capture_output=True,
-        text=True,
+        timeout=30,
         check=False,
-        timeout=10,
     )
 
 
-def reject_nonfinite_number(token: str):
+def _reject_non_json_number(token: str) -> NoReturn:
     raise ValueError(f"Invalid JSON number: {token}")
 
 
-def test_stdout_is_one_json_receipt():
-    receipt = json.loads(run_unsupported_client().stdout, parse_constant=reject_nonfinite_number)
+def test_unsupported_receipt() -> None:
+    """Extra output, non-JSON numbers or a different evidence category invalidate the receipt."""
+    result = _run_unknown_client()
+    receipt = json.loads(result.stdout.decode("utf-8"), parse_constant=_reject_non_json_number)
+    assert isinstance(receipt, dict)
     assert receipt["evidence"] == "unsupported"
 
 
-def test_unsupported_client_exits_two():
-    result = run_unsupported_client()
-    assert result.returncode == 2
+def test_unsupported_exit_status() -> None:
+    """Reporting success for an unsupported client would mislead automation."""
+    result = _run_unknown_client()
+    assert result.returncode == 2, result.stderr
