@@ -74,8 +74,23 @@ def test_large_valid_task_keeps_observation(task):
 
 
 def test_stalled_publication_leaves_durable_exit_and_open_observation(task, monkeypatch):
+    """F-chiron-flaky-observation-1: a stalled writer must not delay or lose the exit."""
     import threading
     _, root, _, _ = task
+    # The child cannot see a threading.Event. Publish its signal across processes.
+    marker = root / "writer-entered"
+    wait_for_writer = """
+import sys
+import time
+from pathlib import Path
+
+marker = Path(sys.argv[1])
+deadline = time.monotonic() + 5
+while not marker.is_file():
+    if time.monotonic() >= deadline:
+        sys.exit("writer did not start within 5 seconds")
+    time.sleep(0.01)
+"""
     entered = threading.Event()
     release = threading.Event()
     finished = threading.Event()
@@ -84,6 +99,7 @@ def test_stalled_publication_leaves_durable_exit_and_open_observation(task, monk
     def delayed(*args, **kwargs):
         entered.set()
         try:
+            marker.touch()
             assert release.wait(5), "test-owned writer release absent"
             return real(*args, **kwargs)
         finally:
@@ -91,12 +107,17 @@ def test_stalled_publication_leaves_durable_exit_and_open_observation(task, monk
 
     monkeypatch.setattr(lane_agent.machine_invocation.Invocation, "running", delayed)
     try:
-        rc = lane_agent.run_lane([sys.executable, "-c", "import time; time.sleep(.02)"],
+        command = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", sys.executable,
+                   "-I", "-c", wait_for_writer, str(marker)]
+        rc = lane_agent.run_lane(command,
             slot="coder", log=root/"lane.log", exits=root/"exits.jsonl", run_root=root)
-        assert entered.is_set() and rc == 0
-        assert (root/"exits.jsonl").is_file()
+        assert entered.is_set(), "writer did not start within 5 seconds"
+        assert rc == 0, (root / "lane.log").read_text()
+        exit_row = json.loads((root / "exits.jsonl").read_bytes())
+        assert exit_row["slot"] == "coder" and exit_row["rc"] == 0
         assert b"machine-invocation-unavailable" in (root/"lane.log").read_bytes()
         assert not list((root/"machine-invocations").glob("*/terminal.json"))
+        assert not finished.is_set(), "writer stopped before publication was released"
     finally:
         release.set()
         if entered.is_set():
