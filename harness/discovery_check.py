@@ -227,7 +227,9 @@ def check(arguments: argparse.Namespace, command: list[str]) -> dict[str, Any]:
     globs = strategy_plan.test_module_globs(lines)
     modules = module_names(files, [arguments.pattern, *globs])
     if not any(fnmatch.fnmatch(name, arguments.pattern) for name in modules):
-        raise DiscoveryError(f"--pattern {arguments.pattern!r} matches no file in the Tester's freeze")
+        raise DiscoveryError(
+            f"--pattern {arguments.pattern!r} matches no file in the Tester's freeze"
+        )
     candidate_tree(arguments.tree, arguments.candidate_sha)
     tests, skipped = collected(arguments.tree, command, arguments.timeout_minutes * 60)
     listed = {test["module"] for test in tests}

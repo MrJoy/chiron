@@ -42,8 +42,8 @@ class DiscoveryCoverage(unittest.TestCase):
             return discovery.main([
                 "--root", str(self.root), "--tree", str(self.root),
                 "--candidate-sha", self.candidate, "--strategy", str(self.strategy),
-                "--pattern", "tests/a.py", "--", sys.executable, "-c", "import sys; print(sys.argv[1])",
-                inventory])
+                "--pattern", "tests/a.py", "--", sys.executable, "-c",
+                "import sys; print(sys.argv[1])", inventory])
 
     def require(self):
         return discovery.require(self.root, self.candidate, self.strategy)
@@ -60,7 +60,8 @@ class DiscoveryCoverage(unittest.TestCase):
 
     def test_complete_inventory(self):
         self.assertEqual(self.discover([self.a, self.b]), 0)
-        self.assertEqual(json.loads(self.receipt.read_text())["modules"], ["tests/a.py", "tests/b.py"])
+        modules = json.loads(self.receipt.read_text())["modules"]
+        self.assertEqual(modules, ["tests/a.py", "tests/b.py"])
         self.assertEqual(self.require(), ["tester"])
 
     def test_skipped_only_invalidates_previous_receipt(self):
@@ -106,8 +107,9 @@ class DiscoveryCoverage(unittest.TestCase):
             accessor = getattr(sub, "_accessor", None)
             if accessor is not None:
                 stack.enter_context(patch.object(accessor, "scandir", deny_subdirectory))
-            with self.subTest("existing partial receipt"), self.assertRaises(discovery.DiscoveryError):
-                self.require()
+            with self.subTest("existing partial receipt"):
+                with self.assertRaises(discovery.DiscoveryError):
+                    self.require()
             with self.subTest("new partial inventory"):
                 self.assertEqual(self.discover([self.a]), 70)
                 self.assertIn("tests/sub", self.errors.getvalue())
