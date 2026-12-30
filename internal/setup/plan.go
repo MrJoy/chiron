@@ -100,10 +100,10 @@ const (
 	// after #196, whose Kinbase takes its clock from a verified snapshot, which the Kinbase
 	// connection step needs.
 	PinnedDevshellRev = "d30f398d13eac339e4b14d8c03b12a65360e6b4f"
-	// wandercom/chiron main, 2026-12-29 (#268): Factory 0.8.31, the commit the pinned devshell
-	// packages. Its roles write and challenge the contract themselves, so /build does without
-	// constrain, pact and transmogrifier, which that devshell no longer has.
-	PinnedFactoryRev = "208214d20f8e1ce4f919e4697983dda0b98bf7d8"
+	// wandercom/chiron, 2026-12-30 (#294): Factory 0.8.31. Its roles write and challenge the
+	// contract themselves, so /build does without constrain, pact and transmogrifier, which the
+	// pinned devshell no longer has. #294 also made `factory resume --seat` work.
+	PinnedFactoryRev = "5a0433c81b21aa2009970d3c7b57c9317f882106"
 )
 
 // Has reports whether a component was selected.

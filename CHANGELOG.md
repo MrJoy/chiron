@@ -66,8 +66,8 @@ public API is still pre-1.0.
   Transmogrifier commands. That devshell has no Intel Mac build, so setup stops on an Intel Mac
   before moving its checkout and says what to run instead. Kindex and Kinbase from an earlier
   `--components kindex` give way to that devshell unless they are at its pins.
-- `factory-setup` clones the Factory of 2026-12-29, the one that devshell packages, instead of the one
-  of 2026-11-16. Its roles write and challenge the contract themselves.
+- `factory-setup` clones the Factory of 2026-12-30 instead of the one of 2026-11-16. Its roles write
+  and challenge the contract themselves.
 - `factory receipts` also needs the names of the steps that run the tests, because a job is green
   when it skipped them. **`jobs` maps each job to its steps now**, such as
   `{"unit": ["Run the tests"]}`, and a list of jobs is refused. A step that was skipped, failed or
