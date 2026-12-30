@@ -7860,14 +7860,23 @@ def test_inject_oracle_leak_refusal_names_what_matched(tmp_path: Path) -> None:
 
 def test_b4_failed_command_keeps_comparison_and_combined_log():
     """B4 — a nonzero command must still publish complete, linked evidence."""
-    from tests.test_base_receipt import ReceiptCase
+    from tests.test_base_receipt import TestReceipt
 
-    case = ReceiptCase()
+    case = TestReceipt()
     try:
         case.setUp()
-        failed = case.record(case.first, code=37, default=True)
-        case.evidence(failed, case.first, ["alpha", "beta file"])
-        recovered = case.record(case.middle, default=True)
-        case.evidence(recovered, case.middle, ["alpha"])
+        (case.repo / "beta file").write_text("second revision\n")
+        middle = case.snapshot("change beta")
+        (case.repo / "alpha").write_text("pending change\n")
+
+        failed = case.record(case.base, code=37)
+        assert failed["base_sha"] == case.base
+        assert failed["git_head"] == middle
+        assert failed["changed_paths"] == ["alpha", "beta file"]
+
+        recovered = case.record(middle, code=0)
+        assert recovered["base_sha"] == middle
+        assert recovered["git_head"] == middle
+        assert recovered["changed_paths"] == ["alpha"]
     finally:
         case.doCleanups()

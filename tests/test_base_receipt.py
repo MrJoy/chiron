@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import hashlib
-import importlib
 import json
 import os
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+
+from harness.base_receipt import BaseReceipt, freshness
 
 ROOT = Path(__file__).resolve().parents[1]
 WRITER = ROOT / "harness" / "receipt.sh"
@@ -155,58 +157,55 @@ class TestReceipt(WriterCase):
         self.assertNotEqual(clean["id"], dirty["id"])
 
 
-def classify(recorded: dict, current: dict) -> str:
-    """Call the public comparison on two independent evidence records."""
-    for package in ("harness", "factory_core"):
-        for module in ("receipt_freshness", "freshness", "base_receipt", "receipt"):
-            if (ROOT / package / f"{module}.py").is_file():
-                return importlib.import_module(f"{package}.{module}").freshness(recorded, current)
-    raise AssertionError("Missing public receipt freshness helper")
-
-
 class TestFreshness(unittest.TestCase):
     def setUp(self) -> None:
         self.evidence = {
-            "git_base": "a" * 40,
-            "git_head": "b" * 40,
-            "dirty_digest": "c" * 64,
-            "cmd": "check sample",
-            "test_count": 7,
-            "exit": 0,
+            "base": "a" * 40,
+            "head": "b" * 40,
+            "tested_tree": "c" * 40,
+            "command": "check sample",
+            "count": 7,
+            "exit_code": 0,
         }
+        self.current = BaseReceipt(**self.evidence)
 
     def test_matching_failure_is_still_fresh(self) -> None:
         for code in (0, 23):
             with self.subTest(code=code):
-                evidence = dict(self.evidence, exit=code)
-                self.assertEqual(classify(evidence, evidence.copy()), "fresh")
+                evidence = dict(self.evidence, exit_code=code)
+                self.assertEqual(freshness(evidence, BaseReceipt(**evidence)), "fresh")
 
     def test_each_changed_fact_is_stale(self) -> None:
         changes = {
-            "git_base": "d" * 40,
-            "git_head": "e" * 40,
-            "dirty_digest": "f" * 64,
-            "cmd": "check another",
-            "test_count": 8,
-            "exit": 23,
+            "base": "d" * 40,
+            "head": "e" * 40,
+            "tested_tree": "f" * 40,
+            "command": "check another",
+            "count": 8,
+            "exit_code": 23,
         }
         for key, value in changes.items():
             with self.subTest(key=key):
-                changed = {**self.evidence, key: value}
-                self.assertEqual(classify(self.evidence, changed), "stale")
+                changed = replace(self.current, **{key: value})
+                self.assertEqual(freshness(self.evidence, changed), "stale")
 
     def test_incomplete_evidence_is_unknown(self) -> None:
         for key in self.evidence:
             with self.subTest(key=key):
                 incomplete = self.evidence.copy()
                 del incomplete[key]
-                self.assertEqual(classify(incomplete, self.evidence), "unknown")
-                self.assertEqual(classify(self.evidence, incomplete), "unknown")
+                self.assertEqual(freshness(incomplete, self.current), "unknown")
+                missing = replace(self.current)
+                del vars(missing)[key]
+                self.assertEqual(freshness(self.evidence, missing), "unknown")
                 incomplete[key] = None
-                self.assertEqual(classify(incomplete, incomplete.copy()), "unknown")
+                self.assertEqual(freshness(incomplete, BaseReceipt(**incomplete)), "unknown")
 
     def test_matching_malformed_values_cannot_establish_freshness(self) -> None:
         for key in self.evidence:
             with self.subTest(key=key):
                 malformed = {**self.evidence, key: []}
-                self.assertEqual(classify(malformed, malformed.copy()), "unknown")
+                invalid = BaseReceipt(**malformed)
+                self.assertEqual(freshness(malformed, self.current), "unknown")
+                self.assertEqual(freshness(self.evidence, invalid), "unknown")
+                self.assertEqual(freshness(malformed, invalid), "unknown")
