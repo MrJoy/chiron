@@ -7,11 +7,11 @@ from tests.test_independent_arch_feedback import case, event
 
 
 @pytest.mark.parametrize(
-    "metric,minimum",
+    "metric,threshold_key",
     [
-        ("effective_n", 25),
-        ("coverage_bps", 8000),
-        ("support_bps", 9000),
+        ("effective_n", "minimum_n"),
+        ("coverage_bps", "minimum_coverage_bps"),
+        ("support_bps", "minimum_support_bps"),
     ],
 )
 @pytest.mark.parametrize(
@@ -22,12 +22,12 @@ from tests.test_independent_arch_feedback import case, event
     ],
     ids=["at-minimum", "one-below"],
 )
-def test_calibration_minimum(metric, minimum, offset, status, route, reason):
+def test_calibration_minimum(metric, threshold_key, offset, status, route, reason):
     fixture = case()
-    if metric == "support_bps":
-        fixture["observations"][0]["prediction"][metric] = minimum + offset
-    else:
-        fixture["calibrations"][0][metric] = minimum + offset
+    threshold = fixture["policy"]["thresholds"][0]
+    prediction = fixture["observations"][0]["prediction"]
+    record = prediction if metric == "support_bps" else fixture["calibrations"][0]
+    record[metric] = threshold[threshold_key] + offset
 
     (row,) = evaluate(fixture)["rows"]
     assert row["calibration_status"] == status
