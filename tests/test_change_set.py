@@ -336,12 +336,10 @@ class ChangeSetProperties(TestCase):
         state = approved(pair())
         diff = iter([INTERNAL])
         with self.assertRaises(ValueError):
-            state.advance("schema", NEXT, diff, interfaces={"lab/client": [REPLACEMENT]})
+            state.advance("schema", NEXT, diff, interfaces={"client": (REPLACEMENT,)})
         self.assertEqual(list(diff), [INTERNAL])
-        paths = [REPLACEMENT]
-        mapping = {"lab/schema": paths}
+        mapping = {"schema": (REPLACEMENT,)}
         changed = state.advance("schema", NEXT, [INTERNAL], interfaces=mapping)
-        paths.clear()
         mapping.clear()
         partial = decide(changed, "schema")
         self.assertIs(partial.ready, False)
@@ -373,7 +371,8 @@ class ChangeSetProperties(TestCase):
             with self.subTest(history=history):
                 state = approved(pair())
                 missing = set()
-                for action, pin in zip(history, (NEXT, LAST, BASE), strict=True):
+                pins = iter((NEXT, LAST, BASE))
+                for action in history:
                     if action in ("schema", "client"):
                         if action in missing:
                             state = decide(state, action)
@@ -383,7 +382,7 @@ class ChangeSetProperties(TestCase):
                             missing.add(action)
                     else:
                         shared = action == "interface"
-                        state = state.advance("schema", pin, [API if shared else INTERNAL])
+                        state = state.advance("schema", next(pins), [API if shared else INTERNAL])
                         missing.add("schema")
                         if shared:
                             missing.add("client")
