@@ -56,10 +56,13 @@ if base_sha is not None:
               file=sys.stderr)
 
 chain = os.environ["_RCHAIN"]
-with open(chain, "a+") as f:
+# Preserve a trailing CR so only an actual LF counts as a JSONL terminator.
+with open(chain, "a+", newline="") as f:
     fcntl.flock(f, fcntl.LOCK_EX)          # concurrent lanes: no interleaved links
     f.seek(0)
-    lines = [l for l in f.read().splitlines() if l.strip()]
+    contents = f.read()
+    separator = "\n" if contents and not contents.endswith("\n") else ""
+    lines = [l for l in contents.splitlines() if l.strip()]
     # 4.2 change 2 (append-time half): a duplicate receipt id never enters the
     # chain — the R5 wedge is refused at the WRITER, inside this same flock,
     # instead of discovered at the next promote.
@@ -279,7 +282,7 @@ with open(chain, "a+") as f:
             "prev_hash": prev}
     body["hash"] = hashlib.sha256(json.dumps(body, sort_keys=True,
                                   separators=(",",":")).encode()).hexdigest()
-    f.write(json.dumps(body, sort_keys=True, separators=(",",":")) + "\n")
+    f.write(separator + json.dumps(body, sort_keys=True, separators=(",",":")) + "\n")
 print(body["id"], "exit=" + str(body["exit"]))
 PY
 exit $_REC
