@@ -156,7 +156,8 @@ class Keeper:
     def _same_source(self):
         """Another ledger can use the same task names, so runs of one never report to another."""
         name = getattr(self.source, "identity", None)
-        known = self.data.get("source")
+        # Older homes recorded the resolved task file path, which is its source identity.
+        known = self.data.get("source", self.data.get("tasks"))
         if known and name != known and self._open():
             raise Refused("another-source", {"source": known})
         if known and name != known:
