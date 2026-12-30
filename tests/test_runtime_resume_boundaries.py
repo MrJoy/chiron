@@ -154,13 +154,7 @@ def retained_configuration_drift(tmp_path: Path) -> None:
     retained = caught.value.retained_path
     assert retained.resolve().is_relative_to(directory.resolve())
     evidence = json.loads(retained.read_bytes())
-    # The contract names the field and its labels, leaving the envelope key open.
-    runner_deltas = [
-        fields["runner"]
-        for fields in evidence.values()
-        if isinstance(fields, dict) and "runner" in fields
-    ]
-    assert runner_deltas == [expected]
+    assert evidence["deltas"]["runner"] == expected
 
 
 CASES = {
