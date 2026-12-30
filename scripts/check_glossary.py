@@ -31,7 +31,8 @@ _SURFACE_GLOBS = ("docs/**/*.md", "prompts/**/*.md", "*.md")
 _EXEMPT_PARTS = ("HISTORICAL_MARKDOWN", "ROLE-DOCTRINE.md", "proposals")
 
 _ENTRY = re.compile(
-    r"^- \*\*(?P<term>[^*]+)\*\* — .*?"
+    # Stop at the first binding so a later one cannot mask a stale digest.
+    r"^- \*\*(?P<term>[^*]+)\*\* — (?:(?!Referent: `).)*"
     r"Referent: `(?P<module>[\w/\.]+)::(?P<symbol>\w+)` @ (?P<digest>sha256:[0-9a-f]{64})[ \t]*$",
     re.M,
 )

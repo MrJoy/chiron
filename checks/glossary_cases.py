@@ -49,6 +49,12 @@ class GlossaryCases(unittest.TestCase):
         self.entries[1] += "a"
         self.check(1)
 
+    def test_correct_referent_cannot_hide_stale_referent(self):
+        second = self.entries[1]
+        binding = second[second.index(" Referent:") :]
+        self.entries[1] = second[:-64] + "0" * 64 + binding
+        self.check(1)
+
     def test_missing_referent(self):
         self.entries[1] = self.entries[1].split(" Referent:")[0]
         self.check(1)
