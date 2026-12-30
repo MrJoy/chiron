@@ -92,23 +92,31 @@ def test_freeze_reports_only_the_projected_files(
 
     assert result.returncode == 0, result.stderr
     export = json.loads(result.stdout)
-    files = Path(export["files_directory"])
-    assert {entry.name: entry.read_bytes() for entry in files.iterdir()} == expected
+    directory = Path(export["snapshot_directory"])
+    assert directory.resolve().is_relative_to((lane.parent / "snapshots").resolve())
     # The manifest preserves source modes even when the published files are read-only.
     digest = export["tree_digest"]
     assert digest
-    snapshot = verify_frozen_tree(files.parent, expected_digest=digest)
+    snapshot = verify_frozen_tree(directory, expected_digest=digest)
     assert snapshot.digest == digest
+    files = Path(export["files_directory"])
     assert snapshot.files_directory == files
+    assert {entry.name: entry.read_bytes() for entry in files.iterdir()} == expected
+    assert isinstance(export["excluded_entries"], list)
+    assert sorted(export["excluded_entries"]) == sorted([".git", *excluded])
+    # JSON true compares equal to 1 in Python, including in the single-file case.
+    assert type(export["source_file_count"]) is int
     assert export["source_file_count"] == len(expected)
+    assert type(export["source_bytes"]) is int
     assert export["source_bytes"] == sum(map(len, expected.values()))
     assert export["git_invoked_after_handoff"] is False
 
 
 def test_validate_declares_agent_ownership_after_launch(lane: Path) -> None:
     """Validation must not imply that the host can keep using Git after launch."""
-    result = run_cli(lane, "validate")
+    result = run_cli(lane / ".." / lane.name, "validate")
 
     assert result.returncode == 0, result.stderr
     validation = json.loads(result.stdout)
+    assert validation["root"] == str(lane.resolve())
     assert validation["ownership_after_launch"] == "agent-owned-radioactive-no-host-git"
