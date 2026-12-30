@@ -43,7 +43,13 @@ def baseline(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Path, s
         return subprocess.run(
             ["git", *args],
             cwd=root,
-            env={"PATH": os.environ["PATH"], "HOME": str(root), "GIT_CONFIG_NOSYSTEM": "1"},
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(root),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_AUTHOR_DATE": "2001-01-01T00:00:00Z",
+                "GIT_COMMITTER_DATE": "2001-01-01T00:00:00Z",
+            },
             check=True,
             capture_output=True,
             text=True,
@@ -112,8 +118,24 @@ def test_unchanged_west_cannot_enter_review(
     }
     changes["changes"].append(phantom)
     _rehash(changes)
-    with pytest.raises(CandidateDiffError):
+    with pytest.raises(CandidateDiffError) as error:
         verify_candidate_review_context(snapshot, changes)
+    if isinstance(mode, str):
+        assert WEST in str(error.value)
+
+
+def test_genuine_mode_change(baseline: tuple[Path, str, str], tmp_path: Path) -> None:
+    """Rejecting phantom rows must still allow a real mode-only edit at the upper bound."""
+    _write(tmp_path, BASE)
+    (tmp_path / WEST).chmod(0o777)
+    snapshot, changes = _build(baseline, tmp_path)
+    row, = changes["changes"]
+    assert row["path"] == WEST
+    assert row["kind"] == "mode-changed"
+    assert row["old_mode"] == 0o644
+    assert row["new_mode"] == 511
+    assert row["old_digest"] == row["new_digest"] == digest_bytes(BASE[WEST])
+    verify_candidate_review_context(snapshot, changes)
 
 
 def _check_edits(evidence: Evidence, edits: dict[str, bytes]) -> None:
@@ -144,8 +166,9 @@ def test_real_edit_requires_integer_modes(
     verify_candidate_review_context(snapshot, changes)
     changes["changes"][0][side] = value
     _rehash(changes)
-    with pytest.raises(CandidateDiffError):
+    with pytest.raises(CandidateDiffError) as error:
         verify_candidate_review_context(snapshot, changes)
+    assert EAST in str(error.value)
 
 
 @pytest.mark.parametrize("seed", range(10))
