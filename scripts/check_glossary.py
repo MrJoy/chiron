@@ -21,6 +21,7 @@ import hashlib
 import re
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 REPO = Path(__file__).resolve().parent.parent
 GLOSSARY = REPO / "docs" / "GLOSSARY.md"
@@ -30,14 +31,39 @@ _SURFACE_GLOBS = ("docs/**/*.md", "prompts/**/*.md", "*.md")
 #: Generated and historical surfaces are exempt from the uniqueness scan.
 _EXEMPT_PARTS = ("HISTORICAL_MARKDOWN", "ROLE-DOCTRINE.md", "proposals")
 
-_ENTRY = re.compile(
-    # Capture the first binding's entire suffix so a later one cannot hide it.
-    r"^- \*\*(?P<term>[^*]+)\*\* — .*?"
-    r"Referent: `(?P<module>[\w/.]+)::(?P<symbol>\w+)` @ (?P<digest>.*?)[ \t]*$",
-    re.M,
-)
-_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-_DEFINITION = re.compile(r"^- \*\*([^*]+)\*\* —(?=[ \t]|$)", re.M)
+_DEFINITION = re.compile(r"^- \*\*([^*\n]+)\*\* —(?=[ \t]|$)", re.M)
+# A label in prose is not a field. Select the first code or binding marker
+# before validating syntax, so a later valid field cannot hide a broken one.
+_FIELD = re.compile(r"\bReferent:[ \t]*(?=`|\S*::|\S*[ \t]+@|@|sha256:)")
+_BINDING = re.compile(r"Referent: `([\w/.]+)::(\w+)` @ (sha256:[0-9a-f]{64})[ \t]*")
+
+
+class Entry(NamedTuple):
+    term: str
+    module: str
+    symbol: str
+    digest: str
+
+
+def parse_entries(text: str) -> tuple[list[Entry], list[str]]:
+    """Account for each definition on its own line, even when unbound."""
+    entries: list[Entry] = []
+    problems: list[str] = []
+    for line in text.split("\n"):
+        definition = _DEFINITION.match(line)
+        if definition is None:
+            continue
+        term = definition.group(1)
+        body = line[definition.end() :]
+        field = _FIELD.search(body)
+        binding = _BINDING.fullmatch(body, field.start()) if field else None
+        if not body.startswith(" ") or binding is None:
+            problems.append(f"term {term!r}: missing or malformed referent or digest")
+        else:
+            entries.append(Entry(term, binding[1], binding[2], binding[3]))
+    if not entries:
+        problems.append("glossary has no parseable digest-bound entries")
+    return entries, problems
 
 
 def symbol_digest(module_path: Path, symbol: str) -> str | None:
@@ -58,43 +84,29 @@ def symbol_digest(module_path: Path, symbol: str) -> str | None:
     return None
 
 
-def main() -> int:
-    if not GLOSSARY.is_file():
-        print("check_glossary: RED — docs/GLOSSARY.md is missing", file=sys.stderr)
-        return 1
-    text = GLOSSARY.read_text(encoding="utf-8")
-    entries = []
+def referent_problems(entries: list[Entry]) -> list[str]:
     problems: list[str] = []
-    for definition in _DEFINITION.finditer(text):
-        entry = _ENTRY.match(text, definition.start())
-        if entry is None or not _DIGEST.fullmatch(entry.group("digest")):
-            problems.append(
-                f"term {definition.group(1)!r}: missing or malformed referent or digest"
-            )
-        else:
-            entries.append(entry)
-    if not entries:
-        problems.append("glossary has no parseable digest-bound entries")
-
-    # referent-integrity
-    for match in entries:
-        module = REPO / match.group("module")
-        recomputed = symbol_digest(module, match.group("symbol"))
+    for entry in entries:
+        module = REPO / entry.module
+        recomputed = symbol_digest(module, entry.symbol)
         if recomputed is None:
             problems.append(
-                f"term {match.group('term')!r}: referent "
-                f"{match.group('module')}::{match.group('symbol')} does not exist "
+                f"term {entry.term!r}: referent "
+                f"{entry.module}::{entry.symbol} does not exist "
                 f"as a top-level symbol"
             )
-        elif recomputed != match.group("digest"):
+        elif recomputed != entry.digest:
             problems.append(
-                f"term {match.group('term')!r}: referent "
-                f"{match.group('module')}::{match.group('symbol')} changed — the "
-                f"definition is STALE (recorded {match.group('digest')[:19]}..., "
+                f"term {entry.term!r}: referent "
+                f"{entry.module}::{entry.symbol} changed — the "
+                f"definition is STALE (recorded {entry.digest[:19]}..., "
                 f"current {recomputed[:19]}...); re-read the symbol and re-derive"
             )
 
-    # single-definition-site (exact-token, across the scanned surfaces)
+    return problems
+
+
+def definition_sites() -> dict[str, list[str]]:
     counts: dict[str, list[str]] = {}
     for pattern in _SURFACE_GLOBS:
         for path in sorted(REPO.glob(pattern)):
@@ -104,7 +116,12 @@ def main() -> int:
             for definition in _DEFINITION.finditer(body):
                 term = definition.group(1).strip().lower()
                 counts.setdefault(term, []).append(str(path.relative_to(REPO)))
-    glossary_terms = {match.group("term").strip().lower() for match in entries}
+    return counts
+
+
+def duplicate_problems(entries: list[Entry], counts: dict[str, list[str]]) -> list[str]:
+    problems: list[str] = []
+    glossary_terms = {entry.term.strip().lower() for entry in entries}
     for term in sorted(glossary_terms):
         sites = counts.get(term, [])
         if len(sites) > 1:
@@ -113,16 +130,32 @@ def main() -> int:
                 f"— the glossary is THE definition site, everything else links"
             )
 
+    return problems
+
+
+def report(count: int, problems: list[str]) -> int:
     if problems:
         print("check_glossary: RED —", file=sys.stderr)
         for problem in problems:
             print(f"  - {problem}", file=sys.stderr)
         return 1
     print(
-        f"check_glossary: GREEN — {len(entries)} digest-bound entries verified; "
+        f"check_glossary: GREEN — {count} digest-bound entries verified; "
         f"single-definition-site holds across the scanned surfaces"
     )
     return 0
+
+
+def main() -> int:
+    try:
+        entries, problems = parse_entries(GLOSSARY.read_text(encoding="utf-8"))
+    except (FileNotFoundError, IsADirectoryError):
+        print("check_glossary: RED — docs/GLOSSARY.md is missing", file=sys.stderr)
+        return 1
+    return report(
+        len(entries),
+        problems + referent_problems(entries) + duplicate_problems(entries, definition_sites()),
+    )
 
 
 if __name__ == "__main__":
