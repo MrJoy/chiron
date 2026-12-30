@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from dataclasses import asdict, replace
+from itertools import product
 from pathlib import Path
 
 WRITER = Path(__file__).resolve().parents[1] / "harness" / "receipt.sh"
@@ -116,6 +117,46 @@ class LongIdWriterTests(ReceiptCase):
 
 
 class WriterTests(ReceiptCase):
+    def test_exact_filenames_survive_both_git_lists_and_surface_mapping(self):
+        """B4 W9: stripping, quoting or splitting a name loses its surface."""
+        nested = self.repo / "nested"
+        nested.mkdir()
+        names = ["   ", "b4-雪", "b4-line\nbreak", " padded ", 'tab\t"quote"']
+        surfaces = {name: f"surface-{i}" for i, name in enumerate(names)}
+        mapping = self.repo.parent / "map.json"
+        mapping.write_text(json.dumps(surfaces))
+        self.env["HARNESS_SURFACE_MAP"] = str(mapping)
+        self.env["HARNESS_DIR"] = str(self.repo.parent / "evidence")
+        for name in names:
+            (self.repo / name).touch()
+        for staged, cwd in ((False, self.repo), (False, nested), (True, nested)):
+            with self.subTest(staged=staged, directory=cwd.name):
+                if staged:
+                    self.git("add", "--", *names)
+                row = self.record(self.head, "true", cwd=cwd)
+                self.known(row, self.head, names)
+                self.assertCountEqual(row["disturbed_surface_ids"], surfaces.values())
+                self.assertIsNotNone(row["surface_map_digest"])
+                self.assertIsNone(row["unmapped_paths"])
+
+    def test_unsupported_git_name_discards_all_comparison_evidence(self):
+        """B4 W9: a lossy decode must never yield a known or partial path set."""
+        # A deleted path can contain bytes that the host filesystem cannot create.
+        blob = self.git("rev-parse", "HEAD:tracked")
+        tree = subprocess.check_output(
+            ["git", "mktree", "-z"], cwd=self.repo, env=self.env,
+            input=b"100644 blob " + blob.encode() + b"\tbad-\xff\0",
+        ).decode().strip()
+        base = self.git("commit-tree", tree, "-m", "unsupported name")
+        mapping = self.repo.parent / "map.json"
+        mapping.write_text(json.dumps({"*": "all"}))
+        self.env["HARNESS_SURFACE_MAP"] = str(mapping)
+        row = self.record(
+            base, "bash", "-c", "touch extra && echo ran && exit 19",
+            code=19, output="ran\n", warning=True,
+        )
+        self.unknown(row)
+
     def test_replacement_cannot_hide_committed_change(self):
         """B4 safe reads: a substituted base tree would falsely report clean."""
         self.git("replace", self.base, self.head)
@@ -226,6 +267,42 @@ class FreshnessTests(unittest.TestCase):
         self.compare = freshness
         self.run = BaseReceipt("a" * 40, "b" * 40, "c" * 40, "make test", 12, 0)
         self.saved = asdict(self.run)
+
+    def test_generated_field_combinations_require_exact_valid_equality(self):
+        """B4 T8: no subset of equal fields can excuse a change or invalid fact."""
+        for size in (40, 64):
+            choices = {
+                "base": ("1".zfill(size), "2".zfill(size), "0" * size),
+                "head": ("3".zfill(size), "4".zfill(size), "a" * (size - 1)),
+                "tested_tree": ("5".zfill(size), "6".zfill(size), "F" * size),
+                "command": ("run 雪", "run 雪\n", "\u2003"),
+                "count": (0, 2**53 + 1, False),
+                "exit_code": (-1, 0, True),
+            }
+            saved = {key: values[0] for key, values in choices.items()}
+            original = replace(self.run, **saved)
+            for states in product(range(3), repeat=6):
+                # Each field independently matches (0), differs (1), or is invalid (2).
+                expected = ("fresh", "stale", "unknown")[max(states)]
+                fields = {key: choices[key][state] for key, state in zip(choices, states)}
+                current = replace(original, **fields)
+                self.assertEqual(self.compare(saved, current), expected, fields)
+                self.assertEqual(self.compare(fields, original), expected, fields)
+                same = "unknown" if 2 in states else "fresh"
+                self.assertEqual(self.compare(fields, current), same, fields)
+
+    def test_generated_malformed_values_never_become_evidence(self):
+        """B4 T13: malformed data must neither raise nor override unknown with stale."""
+        nested = []
+        for _ in range(80):
+            nested = [nested]
+        for key in self.saved:
+            for value in [[], nested, {}, float("nan"), float("inf"), -0.0, b"\0", ["雪"]]:
+                with self.subTest(key=key, kind=type(value)):
+                    fields = {**self.saved, "count": 13, key: value}
+                    self.assertEqual(self.compare(fields, self.run), "unknown")
+                    current = replace(self.run, **fields)
+                    self.assertEqual(self.compare(self.saved, current), "unknown")
 
     def test_matching_failed_empty_and_long_id_runs_are_fresh(self):
         for size in (40, 64):
