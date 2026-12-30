@@ -523,6 +523,25 @@ def read_chain(path: Path) -> list[dict[str, object]]:
 # --------------------------------------------------------------------------
 
 
+def test_receipt_appends_base_to_legacy_chain(tmp_path: Path) -> None:
+    from factory_runtime.promotion_gate import _load_chain
+
+    chain = tmp_path / "receipts" / "chain.jsonl"
+    chain.parent.mkdir()
+    legacy = {"id": "R-legacy", "git_head": "a" * 40, "prev_hash": "0" * 64}
+    legacy["hash"] = hashlib.sha256(
+        json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    chain.write_text(json.dumps(legacy) + "\n")
+    env = {"HARNESS_DIR": str(tmp_path), "HARNESS_BASE_SHA": "b" * 40}
+    result = run(["bash", str(HARNESS / "receipt.sh"), "true"], tmp_path, env)
+    assert result.returncode == 0, result.stderr
+    old, new = _load_chain(chain).values()
+    assert old == legacy
+    assert new["prev_hash"] == legacy["hash"]
+    assert new["base_sha"] == env["HARNESS_BASE_SHA"]
+
+
 def test_receipt_chains_and_propagates_exit(tmp_path: Path) -> None:
     env = {"HARNESS_DIR": str(tmp_path / ".harness")}
     ok = run(["bash", str(HARNESS / "receipt.sh"), "true"], tmp_path, env)

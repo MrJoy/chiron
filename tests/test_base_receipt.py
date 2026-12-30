@@ -29,6 +29,22 @@ class BaseReceiptTests(unittest.TestCase):
         self.assertEqual(receipt["git_head"], head)
         self.assertEqual(receipt.get("base_sha"), base)
 
+    def test_writer_records_unknown_base_as_null(self) -> None:
+        for base in (None, "", "main", "a" * 7, "z" * 40, "0" * 40, "b" * 40 + "\n"):
+            with self.subTest(base=base), tempfile.TemporaryDirectory() as directory:
+                env = {**os.environ, "HARNESS_DIR": directory}
+                env.pop("HARNESS_BASE_SHA", None)
+                if base is not None:
+                    env["HARNESS_BASE_SHA"] = base
+                subprocess.run(
+                    ["bash", "harness/receipt.sh", "true"],
+                    cwd=Path(__file__).resolve().parents[1],
+                    env=env,
+                    check=True,
+                )
+                row = json.loads((Path(directory) / "receipts" / "chain.jsonl").read_text())
+                self.assertIsNone(row["base_sha"])
+
     def setUp(self) -> None:
         self.current = BaseReceipt("a" * 40, "b" * 40, "c" * 40, "make test", 12, 0)
         self.saved = json.loads(json.dumps(asdict(self.current)))

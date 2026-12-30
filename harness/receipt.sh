@@ -240,9 +240,15 @@ with open(chain, "a+") as f:
         disturbed_surface_ids = sorted(mapped) if mapped else None
         unmapped_paths = sorted(unmapped) if unmapped else None
 
+    # Record only full object IDs. Never resolve a branch or abbreviation after the run.
+    recorded_base = None
+    if base_sha and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base_sha) and base_sha.strip("0"):
+        recorded_base = base_sha
+
     body = {"id": os.environ["_RID"], "ts": os.environ["_RSTART"],
             "cmd": os.environ["_RCMD"], "exit": int(os.environ["_REC"]),
-            "git_head": os.environ["_RHEAD"], "dirty_digest": os.environ["_RDIRTY"],
+            "git_head": os.environ["_RHEAD"], "base_sha": recorded_base,
+            "dirty_digest": os.environ["_RDIRTY"],
             "log": os.environ["_RLOG"],
             "log_digest": hashlib.sha256(log_bytes).hexdigest(),
             "test_count": test_count, "pass_count": pass_count,

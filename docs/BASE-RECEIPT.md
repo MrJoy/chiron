@@ -1,5 +1,15 @@
 # Test evidence for a specific base
 
+Set `HARNESS_BASE_SHA` before invoking `harness/receipt.sh`. The writer saves
+the supplied ID as `base_sha` alongside `git_head` before hashing the receipt.
+It checks the format (40 or 64 lowercase hex digits, excluding all zeros),
+without checking local object availability. A missing or malformed value yields
+JSON `null`. Older entries omit the key. Treat both cases as unknown and
+verify each hash using only the fields originally stored.
+
+## Comparing complete observations
+
+The six-field comparison below uses a separate object from the chain entry.
 A head can stay fixed while its base advances. Capture both commit IDs and the
 actual Git tree under test when the run starts. Add the exact command, observed
 test count and process exit code when it finishes. Leave missing facts unknown.
