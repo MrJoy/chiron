@@ -32,9 +32,13 @@ _SURFACE_GLOBS = ("docs/**/*.md", "prompts/**/*.md", "*.md")
 _EXEMPT_PARTS = ("HISTORICAL_MARKDOWN", "ROLE-DOCTRINE.md", "proposals")
 
 _DEFINITION = re.compile(r"^- \*\*([^*\n]+)\*\* —(?=[ \t]|$)", re.M)
-# A field follows whitespace. A word boundary also matches inside opening
-# quotes, where a module-qualified example can precede the real binding.
-_FIELD = re.compile(r"(?<=\s)Referent:[ \t]*(?=\S*::|\S*[ \t]+@|@|sha256:)")
+# Consume quoted examples as a whole so the first unquoted field must bind,
+# even when a second, well-formed field follows it.
+_QUOTE_OR_FIELD = re.compile(
+    r'"[^"]*"|“[^”]*”'
+    r"|(?<!\w)'[^']*'(?!\w)|‘[^’]*’"
+    r"|(?P<field>(?<=\s)Referent:[ \t]*(?=\S*::|\S*[ \t]+@|@|sha256:))"
+)
 _BINDING = re.compile(r"Referent: `([\w/.]+)::(\w+)` @ (sha256:[0-9a-f]{64})[ \t]*")
 
 
@@ -55,7 +59,7 @@ def parse_entries(text: str) -> tuple[list[Entry], list[str]]:
             continue
         term = definition.group(1)
         body = line[definition.end() :]
-        field = _FIELD.search(body)
+        field = next((m for m in _QUOTE_OR_FIELD.finditer(body) if m["field"]), None)
         binding = _BINDING.fullmatch(body, field.start()) if field else None
         if not body.startswith(" ") or binding is None:
             problems.append(f"term {term!r}: missing or malformed referent or digest")
@@ -147,6 +151,9 @@ def report(count: int, problems: list[str]) -> int:
 
 
 def main() -> int:
+    # Opening a named pipe would wait indefinitely for a writer.
+    if not GLOSSARY.is_file():
+        return report(0, ["docs/GLOSSARY.md is missing or is not a regular file"])
     try:
         entries, problems = parse_entries(GLOSSARY.read_text(encoding="utf-8"))
     except (FileNotFoundError, IsADirectoryError):
