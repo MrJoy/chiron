@@ -13,7 +13,9 @@ them, so nothing routes without landing in one.
 
 `item` is a question the run would otherwise have asked. `announce` is a
 consequential action about to be taken. Both print the routing as JSON and
-exit 0. Only a genuine impasse (`--impasse`: no role in the run knows what
+exit 0 on success. A busy or unterminated announcement register produces a
+refusal on stderr and exit 70 without appending or printing success.
+Only a genuine impasse (`--impasse`: no role in the run knows what
 needs doing) ever answers "block", and only that item waits; an announced
 action is recorded with its inverse and proceeds at every engagement.
 """
@@ -81,6 +83,16 @@ def _now() -> str:
     return datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
 
 
+def _append(root: pathlib.Path, filename: str, row: dict[str, object]) -> pathlib.Path:
+    directory = root / "registers"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / filename
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
+        handle.flush()
+    return path
+
+
 _stream_lock = threading.Lock()
 
 
@@ -92,10 +104,10 @@ def _open_register(path: pathlib.Path) -> BinaryIO:
     return open(path, "a+b")
 
 
-def _append(
-    root: pathlib.Path, filename: str, row: dict[str, object], open_register: RegisterOpener
-) -> pathlib.Path:
-    path = root / "registers" / filename
+def _append_announcement(
+    root: pathlib.Path, row: dict[str, object], open_register: RegisterOpener
+) -> None:
+    path = root / "registers" / SIDE_EFFECTS
     with ExitStack() as stack, open_register(path) as handle:
         # Keep the lock through flush and close, including on write errors.
         try:
@@ -116,7 +128,6 @@ def _append(
         line = json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n"
         handle.write(line.encode("utf-8"))
         handle.flush()
-    return path
 
 
 def _channel(root: pathlib.Path) -> str | None:
@@ -194,7 +205,7 @@ def _cited_authority(root: pathlib.Path, ref: str) -> DirectiveAuthority | None:
     return derive(utterance)
 
 
-def _item(arguments: argparse.Namespace, open_register: RegisterOpener) -> int:
+def _item(arguments: argparse.Namespace) -> int:
     root = pathlib.Path(arguments.root).resolve()
     engagement = run_engagement(root)
     subject = arguments.subject.strip()
@@ -266,7 +277,7 @@ def _item(arguments: argparse.Namespace, open_register: RegisterOpener) -> int:
         record["delivery"] = send_to_question_channel(root, subject)
     filename = REGISTERS.get(routing.action)
     if filename:
-        _append(root, filename, record, open_register)
+        _append(root, filename, record)
     print(json.dumps(record, sort_keys=True, separators=(",", ":")))
     return 0
 
@@ -284,13 +295,13 @@ def _announce(arguments: argparse.Namespace, open_register: RegisterOpener) -> i
         "inverse": arguments.inverse or None,
         "disposition": "proceeded",
     }
-    _append(root, SIDE_EFFECTS, record, open_register)
+    _append_announcement(root, record, open_register)
     print(json.dumps(record, sort_keys=True, separators=(",", ":")))
     return 0
 
 
 def main(argv: list[str] | None = None, *, open_register: RegisterOpener = _open_register) -> int:
-    """Run a command with a seekable binary append stream for each register path."""
+    """Run a command with a seekable binary append stream for announcements."""
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -327,7 +338,7 @@ def main(argv: list[str] | None = None, *, open_register: RegisterOpener = _open
     arguments = parser.parse_args(argv)
     try:
         if arguments.command == "item":
-            return _item(arguments, open_register)
+            return _item(arguments)
         return _announce(arguments, open_register)
     except EngagementError as exc:
         print(f"engagement-route refused: {exc}", file=sys.stderr)
