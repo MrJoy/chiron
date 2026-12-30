@@ -1,5 +1,6 @@
 """Regression cases for interrupted announcement writes."""
 
+import fcntl
 import io
 import json
 import pathlib
@@ -52,6 +53,40 @@ class RegisterCases(unittest.TestCase):
                     self.assertEqual(output, "")
                     self.assertIn("unterminated", error)
                     self.assertEqual(stream.getvalue(), damaged)
+
+    def test_overlapping_interrupt(self):
+        class Stream(InterruptedRegister):
+            busy = False
+
+            def write(stream, data):
+                if not stream.busy:
+                    stream.busy = True
+                    stream.inner = self.announce("/fake")
+                return super().write(data)
+
+        stream = Stream(b"{}\n")
+        with (
+            patch.object(route, "run_engagement", return_value=route.INTERACTIVE),
+            patch.object(pathlib.Path, "mkdir"),
+            patch.object(route, "open", return_value=nullcontext(stream)),
+        ):
+            outer = self.announce("/fake")
+            self.assertEqual(outer[:2], (70, ""))
+            self.assertIn("interrupted append", outer[2])
+            self.assertEqual(stream.inner[:2], (70, ""))
+            self.assertEqual(stream.getvalue(), b'{}\n{"action":"p')
+
+    def test_busy_register(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = pathlib.Path(root) / "registers" / route.SIDE_EFFECTS
+            path.parent.mkdir()
+            path.write_bytes(b"{}\n")
+            with path.open("ab") as writer:
+                fcntl.flock(writer, fcntl.LOCK_EX)
+                self.assertEqual(self.announce(root)[:2], (70, ""))
+                writer.write(b'{"action":"p')
+            self.assertEqual(self.announce(root)[:2], (70, ""))
+            self.assertEqual(path.read_bytes(), b'{}\n{"action":"p')
 
     def test_complete_register(self):
         with tempfile.TemporaryDirectory() as root:

@@ -21,12 +21,15 @@ action is recorded with its inverse and proceeds at every engagement.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import io
 import json
 import pathlib
 import shlex
 import subprocess
 import sys
+import threading
+from contextlib import ExitStack
 
 _HARNESS_ROOT = str(pathlib.Path(__file__).resolve().parent)
 if _HARNESS_ROOT not in sys.path:
@@ -76,11 +79,25 @@ def _now() -> str:
     return datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
 
 
+_stream_lock = threading.Lock()
+
+
 def _append(root: pathlib.Path, filename: str, row: dict[str, object]) -> pathlib.Path:
     directory = root / "registers"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / filename
-    with open(path, "a+b") as handle:
+    with ExitStack() as stack, open(path, "a+b") as handle:
+        # Keep the lock through flush and close, including on write errors.
+        try:
+            descriptor = handle.fileno()
+        except io.UnsupportedOperation:
+            # In-memory streams have no descriptor and are local to this process.
+            if not _stream_lock.acquire(blocking=False):
+                raise OSError(f"register busy: {path}") from None
+            stack.callback(_stream_lock.release)
+        else:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
         # An interrupted write can leave a fragment that would swallow the next row.
         if handle.seek(0, io.SEEK_END):
             handle.seek(-1, io.SEEK_END)
