@@ -434,8 +434,13 @@ func loaderPresent(path string, p FactoryPrompt, o Options) bool {
 			return false
 		}
 		end, next, _ := strings.Cut(rest, "\n")
-		if strings.TrimSpace(end) != "" {
-			return false
+		if trailing := strings.TrimSpace(end); trailing != "" {
+			if !strings.HasPrefix(trailing, "<!--") {
+				return false
+			}
+			// Let the comment scanner handle notes after the instruction.
+			body = rest
+			return true
 		}
 		body = next
 		return true
@@ -457,7 +462,7 @@ func loaderPresent(path string, p FactoryPrompt, o Options) bool {
 		body = rest
 		line = strings.TrimSpace(line)
 		if !inComment && (strings.HasPrefix(line, homePrefix) ||
-			strings.HasPrefix(line, "Read ") && strings.Contains(line, " in full")) {
+			strings.HasPrefix(line, prefix) && strings.Contains(line, suffix)) {
 			return false
 		}
 		for len(line) > 0 {

@@ -169,6 +169,21 @@ func TestAgentLoadersFollowCodeDir(t *testing.T) {
 			}
 			data, err := os.ReadFile(path)
 			must(t, err)
+			home := "$FACTORY_HOME on this machine is " + env.Opts.FactoryDir() + "."
+			for name, customized := range map[string]string{
+				"extra reading": string(data) + "\nRead README.md in full before proceeding.\n",
+				"inline note":   strings.Replace(string(data), home, home+" <!-- local note -->", 1),
+			} {
+				t.Run(name, func(t *testing.T) {
+					must(t, os.WriteFile(path, []byte(customized), 0o644))
+					before := snapshot(t, env.Opts.Home)
+					got, _, err := step.Check(ctx, env)
+					must(t, err)
+					if got != StatusDone || snapshot(t, env.Opts.Home) != before {
+						t.Fatalf("expected unchanged customized loader and done status, got %v", got)
+					}
+				})
+			}
 			crlf := strings.ReplaceAll(string(data), "\n", "\r\n")
 			must(t, os.WriteFile(path, []byte(crlf), 0o644))
 			before = snapshot(t, env.Opts.Home)
