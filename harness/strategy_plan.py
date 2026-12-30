@@ -43,6 +43,7 @@ import sys
 ORACLE_INPUT = re.compile(
     r"^\s*(?:[-*]\s+)?oracle-input:\s*(?P<path>\S+)\s+sha256:(?P<digest>[0-9a-f]{64})\s*$"
 )
+CASE_CLASSES = ("Critical", "Standard", "Cosmetic")
 PLANNED_CASE = re.compile(
     r"^\s*(?:[-*]\s+)?planned-case:\s*(?P<id>\S+)(?:\s+(?P<class>Critical|Standard|Cosmetic))?\s*$"
 )
@@ -81,6 +82,8 @@ def oracle_inputs(lines: list[str]) -> dict[str, str]:
 
 
 def planned_cases(lines: list[str]) -> dict[str, str]:
+    """Keep each case's strongest obligation regardless of declaration order."""
+
     cases: dict[str, str] = {}
     for number, line in enumerate(lines, 1):
         found = PLANNED_CASE.match(line)
@@ -88,7 +91,10 @@ def planned_cases(lines: list[str]) -> dict[str, str]:
             if PLANNED_CASE_LINE.match(line):
                 raise PlanError(f"strategy line {number} is not 'planned-case: <id> [class]'")
             continue
-        cases[found["id"]] = found["class"] or "Critical"
+        case = found["id"]
+        declared = found["class"] or "Critical"
+        if case not in cases or CASE_CLASSES.index(declared) < CASE_CLASSES.index(cases[case]):
+            cases[case] = declared
     return cases
 
 
@@ -141,7 +147,7 @@ def names_case(case: str, text: str) -> bool:
 
 
 def _gaps(cases: dict[str, str], text: str) -> dict[str, list[str]]:
-    gaps: dict[str, list[str]] = {"Critical": [], "Standard": [], "Cosmetic": []}
+    gaps: dict[str, list[str]] = {level: [] for level in CASE_CLASSES}
     for case, criticality in cases.items():
         if not names_case(case, text):
             gaps[criticality].append(case)
