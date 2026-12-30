@@ -31,11 +31,13 @@ def _minimum_excerpt(text: str) -> str:
     return f"{text[0]}\n[... {omitted} bytes omitted ...]\n{text[-1]}"
 
 
+@pytest.mark.parametrize("middle", ["界" * 9 + "é", "界" * 15], ids=["one-over", "long"])
 @pytest.mark.parametrize("first", "Aé界🟢")
 @pytest.mark.parametrize("last", "Zø雪🟣")
-def test_complete_characters_at_exact_fit(first: str, last: str) -> None:
+def test_complete_characters_at_exact_fit(first: str, middle: str, last: str) -> None:
     """Losing either character or counting interior characters as bytes fails."""
-    text = first + "界" * 15 + last
+    # The shorter interior occupies 29 bytes, just one more than its marker.
+    text = first + middle + last
     expected = _minimum_excerpt(text)
     assert bounded_excerpt(text, len(expected.encode("utf-8"))) == expected
 
