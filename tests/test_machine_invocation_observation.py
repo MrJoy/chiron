@@ -100,17 +100,28 @@ while not marker.is_file():
         entered.set()
         try:
             marker.touch()
-            assert release.wait(5), "test-owned writer release absent"
+            # Only cleanup can release publication, even if the child is slow.
+            release.wait()
             return real(*args, **kwargs)
         finally:
             finished.set()
+
+    def lane_timeout(signum, frame):
+        raise AssertionError("lane did not return within 15 seconds with publication stalled")
 
     monkeypatch.setattr(lane_agent.machine_invocation.Invocation, "running", delayed)
     try:
         command = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", sys.executable,
                    "-I", "-c", wait_for_writer, str(marker)]
-        rc = lane_agent.run_lane(command,
-            slot="coder", log=root/"lane.log", exits=root/"exits.jsonl", run_root=root)
+        # Bound a lane that waits for publication without unblocking its writer.
+        previous = signal.signal(signal.SIGALRM, lane_timeout)
+        try:
+            signal.alarm(15)
+            rc = lane_agent.run_lane(command,
+                slot="coder", log=root/"lane.log", exits=root/"exits.jsonl", run_root=root)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
         assert entered.is_set(), "writer did not start within 5 seconds"
         assert rc == 0, (root / "lane.log").read_text()
         exit_row = json.loads((root / "exits.jsonl").read_bytes())
