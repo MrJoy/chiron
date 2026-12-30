@@ -1,5 +1,6 @@
 """Project declared core coverage over the scanner's existing lexical observations."""
 
+from copy import deepcopy
 from typing import Any
 
 from factory_core.arch_policy import forbids, matches
@@ -73,13 +74,15 @@ class CoreEvidence:
             row["status"] = "partial"
 
     def report(self, partial: list[dict[str, Any]]) -> dict[str, Any]:
+        """Keep the returned detail and totals consistent with the status at this point."""
         for gap in partial:
             if gap["path"] in self._files:
                 self._files[gap["path"]]["status"] = "partial"
         files = list(self._files.values())
-        return dict(
+        report = dict(
             schema="factory-functional-core-evidence/1",
             rule_id=self._rule["id"], policy=self._policy,
             status="partial" if any(row["status"] == "partial" for row in files) else "static-only",
             outside_typescript_files=self._outside, files=files, edge_counts=self._counts,
         )
+        return deepcopy(report)
