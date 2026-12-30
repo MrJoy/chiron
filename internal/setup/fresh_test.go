@@ -144,6 +144,24 @@ func TestPreflightIgnoresBrewDirectory(t *testing.T) {
 	}
 }
 
+func TestPreflightIgnoresBrewNotExecutableByOwner(t *testing.T) {
+	env := testEnv(t, kindexOptions())
+	fakeMachine{"git": nil, "curl": nil, "bash": nil, "xcode-select": nil}.install(t, env)
+	bin := filepath.Join(t.TempDir(), ".local", "bin")
+	must(t, os.MkdirAll(bin, 0o755))
+	path := filepath.Join(bin, "brew")
+	must(t, os.WriteFile(path, nil, 0o600))
+	must(t, os.Chmod(path, 0o641))
+	env.searchDirs = []string{bin}
+
+	gaps := (&preflightStep{}).gaps(context.Background(), env, "darwin")
+	next, detail := installGaps(env, gaps, "darwin")
+	const hint = "Homebrew comes first: https://brew.sh."
+	if !strings.Contains(next.Text, hint) || !strings.Contains(detail, hint+" (brew install python@3.13)") {
+		t.Fatalf("expected Homebrew before installing Python, got %q and %q", next.Text, detail)
+	}
+}
+
 func TestPreflightFindsBrewAfterDirectory(t *testing.T) {
 	env := testEnv(t, kindexOptions())
 	fakeMachine{"git": nil, "curl": nil, "bash": nil, "xcode-select": nil}.install(t, env)

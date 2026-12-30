@@ -3,6 +3,7 @@ package setup
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -99,8 +100,13 @@ func hasBrew(env *Env) bool {
 		}, rustDirs(env.Opts.Home)...)
 	}
 	for _, dir := range dirs {
-		info, err := os.Stat(filepath.Join(dir, "brew"))
-		if err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+		path := filepath.Join(dir, "brew")
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		// An execute bit for another user does not make brew usable by us.
+		if _, err := exec.LookPath(path); err == nil {
 			return true
 		}
 	}
