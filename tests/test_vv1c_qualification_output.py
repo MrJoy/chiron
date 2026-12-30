@@ -15,8 +15,12 @@ def run_unsupported_client():
     )
 
 
+def reject_nonfinite_number(token: str):
+    raise ValueError(f"Invalid JSON number: {token}")
+
+
 def test_stdout_is_one_json_receipt():
-    receipt = json.loads(run_unsupported_client().stdout)
+    receipt = json.loads(run_unsupported_client().stdout, parse_constant=reject_nonfinite_number)
     assert receipt["evidence"] == "unsupported"
 
 
