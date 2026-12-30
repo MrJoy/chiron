@@ -295,6 +295,7 @@ def _said(rows: list[tuple[datetime, int, str, str]], detailed: bool = True) -> 
 def _title(task: str) -> str:
     """The task's first heading. A task given as plain words has none, so then its first line."""
 
+    task = task.replace("\r\n", "\n").replace("\r", "\n")
     first = re.search(r"^#{1,6}[ \t]+(\S.*)", task, re.M) or re.search(r"(\S.*)", task)
     if not first:
         raise Unreported("empty: TASK.md")
