@@ -141,6 +141,21 @@ class GlossaryCases(unittest.TestCase):
     def test_quoted_module_example_cannot_hide_a_short_digest(self) -> None:
         self.assert_rejected("upper bound", FIRST, WITH_EXAMPLE[:-1])
 
+    def test_code_spans_and_quoted_possessives_preserve_the_real_binding(self) -> None:
+        # C1/W5 regression. Inner backticks and apostrophes belong to the example.
+        for prose in (
+            "Write ``Referent: `sample.py::limit` `` to illustrate the format.",
+            "The phrase ‘a range’s Referent: `sample.py::limit`’ is an example.",
+        ):
+            line = SECOND.replace("Largest allowed value.", prose)
+            with self.subTest(prose=prose, digest="correct"):
+                self.assert_accepted(FIRST, line)
+            with self.subTest(prose=prose, digest="short"):
+                self.assert_rejected("upper bound", FIRST, line[:-1])
+            with self.subTest(prose=prose, digest="stale"):
+                stale = line.replace("ceiling_value", "floor_value")
+                self.assert_rejected("upper bound", FIRST, stale, diagnostic=r"\bstale\b")
+
     def test_first_unquoted_field_after_module_example_must_be_valid(self) -> None:
         # C1/W5 regression. Skipping ahead to the last field would report GREEN.
         valid = SECOND[len(DEFINITION) :]
@@ -150,9 +165,12 @@ class GlossaryCases(unittest.TestCase):
 
     def test_fully_bound_quoted_example_is_only_prose(self) -> None:
         example = FIRST[FIRST.index("Referent:") :]
-        line = f'{DEFINITION} Example: "{example}".'
-        self.assert_accepted(FIRST, line + SECOND[len(DEFINITION) :])
-        self.assert_rejected("upper bound", FIRST, line)
+        for quoted in (f'"{example}"', f"``{example}``", f"‘a range’s {example}’"):
+            line = f"{DEFINITION} Example: {quoted}."
+            with self.subTest(example=quoted, binding="correct"):
+                self.assert_accepted(FIRST, line + SECOND[len(DEFINITION) :])
+            with self.subTest(example=quoted, binding="missing"):
+                self.assert_rejected("upper bound", FIRST, line)
 
     def test_quoted_module_example_alone_cannot_bind_a_definition(self) -> None:
         line = DEFINITION + ' Example: "Referent: `limits.py::floor_value`".'
