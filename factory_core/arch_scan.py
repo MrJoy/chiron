@@ -31,7 +31,7 @@ class Edge(NamedTuple):
 
 
 def _resolve(path: str, spec: str, regular: set[str]) -> str | None:
-    if not spec.startswith(("./", "../")):
+    if spec != "." and not spec.startswith(("./", "../")):
         return "package:" + spec
     p = posixpath.normpath(posixpath.join(posixpath.dirname(path), spec))
     if p == ".." or p.startswith("../"):
