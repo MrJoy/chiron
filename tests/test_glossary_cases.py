@@ -1,5 +1,7 @@
 """F-chiron-205-1 — each definition needs its own binding (docs/GLOSSARY.md)."""
 
+from __future__ import annotations
+
 import hashlib
 import os
 import random
@@ -8,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 
 CHECKER = Path("scripts/check_glossary.py")
@@ -27,13 +30,21 @@ WITH_EXAMPLE = SECOND.replace(
 )
 
 
-def snapshot(root: Path) -> dict[Path, bytes]:
-    return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+def snapshot(root: Path) -> dict[Path, tuple[int, int, bytes]]:
+    # Include special files without opening a pipe in the test process.
+    return {
+        p.relative_to(root): (
+            p.lstat().st_mode,
+            p.lstat().st_mtime_ns,
+            p.read_bytes() if p.is_file() else b"",
+        )
+        for p in root.rglob("*")
+    }
 
 
 class GlossaryCases(unittest.TestCase):
     def run_checker(
-        self, *lines: str, extra_doc: str = ""
+        self, *lines: str, extra_doc: str = "", prepare: Callable[[Path], None] | None = None
     ) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -41,7 +52,11 @@ class GlossaryCases(unittest.TestCase):
             (root / "docs").mkdir()
             shutil.copyfile(Path(__file__).resolve().parents[1] / CHECKER, root / CHECKER)
             (root / "limits.py").write_text(f"{LOW}\n\n\n{HIGH}\n", encoding="utf-8")
-            (root / "docs/GLOSSARY.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            glossary = root / "docs/GLOSSARY.md"
+            if lines:
+                glossary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            elif prepare is not None:
+                prepare(glossary)
             if extra_doc:
                 (root / "docs/limits.md").write_text(extra_doc + "\n", encoding="utf-8")
             before = snapshot(root)
@@ -70,12 +85,25 @@ class GlossaryCases(unittest.TestCase):
         extra_doc: str = "",
     ) -> None:
         result = self.run_checker(*lines, extra_doc=extra_doc)
+        self.assert_red(result)
+        self.assertIn(term, result.stderr.lower())
+        self.assertRegex(result.stderr.lower(), diagnostic)
+
+    def assert_red(self, result: subprocess.CompletedProcess[str]) -> None:
         self.assertEqual(result.returncode, 1, result)
         self.assertRegex(result.stderr, r"\bRED\b")
         self.assertNotIn("Traceback (most recent call last)", result.stderr)
-        self.assertIn(term, result.stderr.lower())
-        self.assertRegex(result.stderr.lower(), diagnostic)
         self.assertNotRegex(result.stdout + "\n" + result.stderr, r"\bGREEN\b")
+
+    def test_missing_glossary_is_rejected(self) -> None:
+        self.assert_red(self.run_checker())
+
+    def test_directory_is_rejected_as_glossary(self) -> None:
+        self.assert_red(self.run_checker(prepare=Path.mkdir))
+
+    def test_fifo_is_rejected_without_waiting_for_a_writer(self) -> None:
+        # C4/T13 regression. A blocking open would hit the subprocess timeout.
+        self.assert_red(self.run_checker(prepare=os.mkfifo))
 
     def test_two_correct_source_digests_pass(self) -> None:
         self.assert_accepted(FIRST, SECOND)
@@ -112,6 +140,19 @@ class GlossaryCases(unittest.TestCase):
 
     def test_quoted_module_example_cannot_hide_a_short_digest(self) -> None:
         self.assert_rejected("upper bound", FIRST, WITH_EXAMPLE[:-1])
+
+    def test_first_unquoted_field_after_module_example_must_be_valid(self) -> None:
+        # C1/W5 regression. Skipping ahead to the last field would report GREEN.
+        valid = SECOND[len(DEFINITION) :]
+        for bad in (WITH_EXAMPLE[:-1], WITH_EXAMPLE.split(" @")[0]):
+            with self.subTest(first=bad):
+                self.assert_rejected("upper bound", FIRST, bad + valid)
+
+    def test_fully_bound_quoted_example_is_only_prose(self) -> None:
+        example = FIRST[FIRST.index("Referent:") :]
+        line = f'{DEFINITION} Example: "{example}".'
+        self.assert_accepted(FIRST, line + SECOND[len(DEFINITION) :])
+        self.assert_rejected("upper bound", FIRST, line)
 
     def test_quoted_module_example_alone_cannot_bind_a_definition(self) -> None:
         line = DEFINITION + ' Example: "Referent: `limits.py::floor_value`".'
