@@ -40,11 +40,15 @@ class TestReceipt(unittest.TestCase):
         self.repo = Path(folder.name)
         self.env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1"}
         self.git("init", "-q")
+        # Receipt output is outside the candidate paths in both harness layouts.
+        exclude = self.repo / ".git/info/exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        exclude.write_text("/.factory/receipts/\n/sample evidence/receipts/\n")
         self.base, self.head, self.tree = revisions(self.repo)
         self.git("reset", "--hard", self.head)
 
     def git(self, *args):
-        subprocess.run(
+        return subprocess.run(
             ["git", *args], cwd=self.repo, env=self.env, check=True, capture_output=True,
             timeout=10,
         )
@@ -93,7 +97,8 @@ class TestReceipt(unittest.TestCase):
         return row
 
     def assert_unavailable(self, row):
-        for key in ("base_sha", "head_sha", "changed_paths", "changed_paths_digest"):
+        self.assertEqual(row["git_head"], self.head)
+        for key in ("base_sha", "changed_paths", "changed_paths_digest"):
             self.assertIn(key, row)
             self.assertIsNone(row[key], key)
 
@@ -106,15 +111,17 @@ class TestReceipt(unittest.TestCase):
                 self.assert_unavailable(self.record(base, 0, warning=True))
 
     def test_missing_tree_prevents_comparison_and_warns(self):
-        # Both revisions still resolve, but Git cannot enumerate the head tree.
+        # Use the commit with the missing tree as the diff base.
         (self.repo / ".git" / "objects" / self.tree[:2] / self.tree[2:]).unlink()
-        self.assert_unavailable(self.record(self.base, 19, warning=True))
+        self.assert_unavailable(self.record(self.head, 19, warning=True))
 
     def test_moving_head_during_command_does_not_relabel_evidence(self):
         row = self.record(self.base, 0, move=True)
         self.assertEqual(row["base_sha"], self.base)
-        self.assertEqual(row["head_sha"], self.head)
-        self.assertEqual(row["changed_paths"], ["a file", "z"])
+        self.assertEqual(row["git_head"], self.head)
+        self.assertEqual(self.git("rev-parse", "HEAD").stdout.decode().strip(), self.base)
+        self.assertEqual(row["changed_paths"], [])
+        self.assertEqual(row["changed_paths_digest"], hashlib.sha256(b"").hexdigest())
 
 
 class TestFreshness(unittest.TestCase):
@@ -127,24 +134,34 @@ class TestFreshness(unittest.TestCase):
 
         self.current = BaseReceipt
         self.freshness = freshness
-        # Use the public constructor's names for the saved JSON dictionary.
-        fields = list(signature(BaseReceipt).parameters)
-        self.assertEqual(len(fields), 6)
         self.saved = {
-            name: evidence_value(name, index) for index, name in enumerate(fields, start=1)
+            "base": "1" * 40,
+            "head": "2" * 40,
+            "tested_tree": "3" * 40,
+            "command": "check sample",
+            "count": 5,
+            "exit_code": 0,
         }
-        [self.exit_field] = [name for name in fields if "exit" in name]
+        self.assertEqual(set(signature(BaseReceipt).parameters), set(self.saved))
 
     def test_matching_nonzero_exit_is_as_fresh_as_zero(self):
         for code in (0, 23):
             with self.subTest(code=code):
-                saved = {**self.saved, self.exit_field: code}
+                saved = {**self.saved, "exit_code": code}
                 self.assertEqual(self.freshness(saved, self.current(**saved)), "fresh")
 
     def test_each_valid_difference_alone_is_stale_in_either_direction(self):
+        alternatives = {
+            "base": "4" * 40,
+            "head": "5" * 40,
+            "tested_tree": "6" * 40,
+            "command": "check other",
+            "count": 9,
+            "exit_code": 23,
+        }
         for name in self.saved:
             with self.subTest(field=name):
-                changed = {**self.saved, name: evidence_value(name, 9)}
+                changed = {**self.saved, name: alternatives[name]}
                 self.assertEqual(self.freshness(self.saved, self.current(**changed)), "stale")
                 self.assertEqual(self.freshness(changed, self.current(**self.saved)), "stale")
 
@@ -157,7 +174,7 @@ class TestFreshness(unittest.TestCase):
 
     def test_missing_or_malformed_fields_cannot_be_fresh_or_stale(self):
         for name in self.saved:
-            wrong_type = "0" if name == self.exit_field else 42
+            wrong_type = "0" if name in ("count", "exit_code") else 42
             for bad in (None, "", False, wrong_type, [], {}):
                 invalid = {**self.saved, name: bad}
                 for side, saved, current in (
@@ -167,15 +184,3 @@ class TestFreshness(unittest.TestCase):
                 ):
                     with self.subTest(field=name, value=bad, side=side):
                         self.assertEqual(self.freshness(saved, self.current(**current)), "unknown")
-
-
-def evidence_value(name, index):
-    if "exit" in name:
-        return 0 if index != 9 else 23
-    if "digest" in name or "hash" in name or "sha256" in name:
-        return str(index) * 64
-    if "head" in name or "base" in name or "sha" in name:
-        return str(index) * 40
-    if name == "changed_paths":
-        return [f"sample-{index}"]
-    return f"check sample-{index}"

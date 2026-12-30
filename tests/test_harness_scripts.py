@@ -7870,7 +7870,7 @@ def test_b4_failed_command_and_recovery_keep_distinct_chained_evidence():
         assert recovered["prev_hash"] == failed["hash"]
         assert failed["base_sha"] == case.base
         assert recovered["base_sha"] == case.head
-        assert failed["head_sha"] == recovered["head_sha"] == case.head
+        assert failed["git_head"] == recovered["git_head"] == case.head
         assert failed["changed_paths"] == ["a file", "z"]
         assert recovered["changed_paths"] == []
         assert failed["changed_paths_digest"] != recovered["changed_paths_digest"]
