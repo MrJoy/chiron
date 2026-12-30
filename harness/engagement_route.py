@@ -29,7 +29,9 @@ import shlex
 import subprocess
 import sys
 import threading
-from contextlib import ExitStack
+from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack
+from typing import BinaryIO
 
 _HARNESS_ROOT = str(pathlib.Path(__file__).resolve().parent)
 if _HARNESS_ROOT not in sys.path:
@@ -82,11 +84,19 @@ def _now() -> str:
 _stream_lock = threading.Lock()
 
 
-def _append(root: pathlib.Path, filename: str, row: dict[str, object]) -> pathlib.Path:
-    directory = root / "registers"
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / filename
-    with ExitStack() as stack, open(path, "a+b") as handle:
+RegisterOpener = Callable[[pathlib.Path], AbstractContextManager[BinaryIO]]
+
+
+def _open_register(path: pathlib.Path) -> BinaryIO:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return open(path, "a+b")
+
+
+def _append(
+    root: pathlib.Path, filename: str, row: dict[str, object], open_register: RegisterOpener
+) -> pathlib.Path:
+    path = root / "registers" / filename
+    with ExitStack() as stack, open_register(path) as handle:
         # Keep the lock through flush and close, including on write errors.
         try:
             descriptor = handle.fileno()
@@ -184,7 +194,7 @@ def _cited_authority(root: pathlib.Path, ref: str) -> DirectiveAuthority | None:
     return derive(utterance)
 
 
-def _item(arguments: argparse.Namespace) -> int:
+def _item(arguments: argparse.Namespace, open_register: RegisterOpener) -> int:
     root = pathlib.Path(arguments.root).resolve()
     engagement = run_engagement(root)
     subject = arguments.subject.strip()
@@ -256,12 +266,12 @@ def _item(arguments: argparse.Namespace) -> int:
         record["delivery"] = send_to_question_channel(root, subject)
     filename = REGISTERS.get(routing.action)
     if filename:
-        _append(root, filename, record)
+        _append(root, filename, record, open_register)
     print(json.dumps(record, sort_keys=True, separators=(",", ":")))
     return 0
 
 
-def _announce(arguments: argparse.Namespace) -> int:
+def _announce(arguments: argparse.Namespace, open_register: RegisterOpener) -> int:
     """A consequential action: recorded with its inverse, then taken. Nothing waits."""
 
     root = pathlib.Path(arguments.root).resolve()
@@ -274,12 +284,13 @@ def _announce(arguments: argparse.Namespace) -> int:
         "inverse": arguments.inverse or None,
         "disposition": "proceeded",
     }
-    _append(root, SIDE_EFFECTS, record)
+    _append(root, SIDE_EFFECTS, record, open_register)
     print(json.dumps(record, sort_keys=True, separators=(",", ":")))
     return 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None, *, open_register: RegisterOpener = _open_register) -> int:
+    """Run a command with a seekable binary append stream for each register path."""
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -313,11 +324,11 @@ def main() -> int:
     announce.add_argument("--reversibility", default="reversible")
     announce.add_argument("--inverse", default="")
 
-    arguments = parser.parse_args()
+    arguments = parser.parse_args(argv)
     try:
         if arguments.command == "item":
-            return _item(arguments)
-        return _announce(arguments)
+            return _item(arguments, open_register)
+        return _announce(arguments, open_register)
     except EngagementError as exc:
         print(f"engagement-route refused: {exc}", file=sys.stderr)
         return 64
