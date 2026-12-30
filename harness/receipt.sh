@@ -32,7 +32,8 @@ def receipt_paths(base):
     if git("rev-parse", "--verify", base + "^{commit}") != base.encode() + b"\n":
         raise ValueError("base did not resolve to itself")
     root = os.fsdecode(git("rev-parse", "--show-toplevel")[:-1])
-    tracked = git("-C", root, "diff", "--name-only", "-z", base, "--")
+    # With rename detection, --name-only omits the deleted path.
+    tracked = git("-C", root, "diff", "--no-renames", "--name-only", "-z", base, "--")
     untracked = git("-C", root, "ls-files", "-z", "--others", "--exclude-standard")
     # Shell variables cannot carry NULs. Decode strictly and preserve all whitespace.
     paths = set()
