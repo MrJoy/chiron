@@ -12,38 +12,48 @@ export _RID="R-$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
 export _RLOG="$R/$_RID.log" _RCHAIN="$R/chain.jsonl"
 export _RCMD="$*" _RSTART="$(date -u +%FT%TZ)"
 export _RHEAD="$(git --no-replace-objects rev-parse --verify HEAD 2>/dev/null || echo none)"
-readonly _RBASE="${HARNESS_BASE_SHA:-}"
 export _RDIRTY="$(git status --porcelain 2>/dev/null | python3 -c \
   'import sys,hashlib;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
 # Keep wrapped builtins such as export from changing the writer's evidence.
 ( "$@" ) >"$_RLOG" 2>&1; export _REC=$?
-# Compare the post-command tree. A partial listing must never look like a clean diff.
-receipt_paths() {
-  local commit root
-  # Compare the named object itself, without changing Git for the wrapped command.
-  local -x GIT_NO_REPLACE_OBJECTS=1
-  [[ $_RBASE =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
-  root=$(git rev-parse --show-toplevel) || return 1
-  commit=$(git rev-parse --verify "$_RBASE^{commit}") || return 1
-  # Reject tag IDs and abbreviations that resolve to a different full ID.
-  [[ $commit == "$_RBASE" ]] || return 1
-  # ls-files otherwise limits discovery to the caller's directory.
-  { git -C "$root" diff --name-only "$commit" -- &&
-    git -C "$root" ls-files --others --exclude-standard
-  } | sort -u
-}
-
-export _RVERIFIED_BASE="" _RCHANGED=""
-if [ "${HARNESS_BASE_SHA+x}" = x ]; then
-  if _RCHANGED=$(receipt_paths 2>/dev/null); then
-    export _RVERIFIED_BASE="$_RBASE"
-  else
-    _RCHANGED=""
-    echo "receipt.sh: warning: base comparison failed, base and changed paths are unknown" >&2
-  fi
-fi
 python3 - <<'PY'
-import fcntl, hashlib, json, os, re
+import fcntl, hashlib, json, os, re, subprocess, sys
+
+def receipt_paths(base):
+    """Read both complete Git listings before accepting any path evidence."""
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", base):
+        raise ValueError("expected a full commit ID")
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "--no-replace-objects", *args], stderr=subprocess.DEVNULL)
+
+    # Reject tags and abbreviations that resolve to a different full ID.
+    if git("rev-parse", "--verify", base + "^{commit}") != base.encode() + b"\n":
+        raise ValueError("base did not resolve to itself")
+    root = os.fsdecode(git("rev-parse", "--show-toplevel")[:-1])
+    tracked = git("-C", root, "diff", "--name-only", "-z", base, "--")
+    untracked = git("-C", root, "ls-files", "-z", "--others", "--exclude-standard")
+    # Shell variables cannot carry NULs. Decode strictly and preserve all whitespace.
+    paths = set()
+    for listing in (tracked, untracked):
+        if listing:
+            if not listing.endswith(b"\0"):
+                raise ValueError("incomplete Git listing")
+            paths.update(listing[:-1].decode("utf-8").split("\0"))
+    return sorted(paths)
+
+# The wrapped command runs in a subshell, so the original base is still intact.
+base_sha = os.environ.get("HARNESS_BASE_SHA")
+changed_paths = None
+if base_sha is not None:
+    try:
+        changed_paths = receipt_paths(base_sha)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        base_sha = None
+        print("receipt.sh: warning: base comparison failed, base and changed paths are unknown",
+              file=sys.stderr)
+
 chain = os.environ["_RCHAIN"]
 with open(chain, "a+") as f:
     fcntl.flock(f, fcntl.LOCK_EX)          # concurrent lanes: no interleaved links
@@ -207,20 +217,17 @@ with open(chain, "a+") as f:
     # bare plugin print does not — is partial and only helps when TERM/color is on, so it is
     # not relied on here.)
 
-    # Gate M (slice 4): changed paths machine-derived in the bash above (git diff against
+    # Gate M (slice 4): changed paths machine-derived above (git diff against
     # the run base, taken after the command ran), and — when the caller supplies a surface
     # map (target data, read from a file: data-driven, not a code import, so the generic
     # boundary holds) — the mapped disturbed-surface set. Both are machine-derived; neither
     # is agent-supplied. The promotion gate verifies the request binds to these. An unmapped
     # path is reported under unmapped_paths, not silently dropped into the surface set (a
     # path with no surface mapping is a target-config gap for the runtime to resolve).
-    base_sha = os.environ["_RVERIFIED_BASE"] or None
-    if base_sha:
-        changed_paths = [p for p in os.environ.get("_RCHANGED", "").splitlines() if p.strip()]
+    if changed_paths is not None:
         changed_paths_digest = hashlib.sha256(
             "\n".join(changed_paths).encode()).hexdigest()
     else:
-        changed_paths = None
         changed_paths_digest = None
     disturbed_surface_ids = None
     surface_map_digest = None
