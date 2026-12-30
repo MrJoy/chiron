@@ -101,7 +101,13 @@ def scan(
                     if forbids(rule, target):
                         key = Identity(rule["id"], path, target, kind)
                         groups[key].append(
-                            dict(commit=commit, tree=tree, blob=oid, span=span, specifier=spec)
+                            dict(
+                                commit=commit,
+                                tree=tree,
+                                blob=oid,
+                                span=span.copy(),
+                                specifier=spec,
+                            )
                         )
     partial.sort(key=lambda item: item["path"])
     report = dict(
