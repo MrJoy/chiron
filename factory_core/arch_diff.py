@@ -101,12 +101,13 @@ def _moves(
             by_source[before[key.source_path]].add(key)
         for key in new:
             by_target[after[key.source_path]].add(key)
-        if new and any(not gained[oid] for oid in by_source):
-            # Exact moves with no matching head edge are disconnected from this group.
+        # Each exact destination can account for at most one disappearing source.
+        unmatched = {oid for oid, sources in by_source.items() if len(sources) > len(gained[oid])}
+        if new and unmatched:
             joined = {
                 k
                 for k in old
-                if not gained[before[k.source_path]] or before[k.source_path] in by_target
+                if before[k.source_path] in unmatched or before[k.source_path] in by_target
             }
             _ambiguous(rows, joined, new, base, head)
             for key in joined:
