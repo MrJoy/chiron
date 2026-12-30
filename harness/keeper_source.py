@@ -194,7 +194,7 @@ def _strings(values: object) -> tuple[str, ...]:
     return tuple(_text(v) for v in values)
 
 
-def _task(row: dict, completion: str | None) -> Task:
+def _task(row: dict, completion: str | None) -> tuple[Task, tuple[str, ...]]:
     spec = row["specification"]
     folder = row["handover"]
     approval = row.get("approval")
@@ -215,7 +215,9 @@ def _task(row: dict, completion: str | None) -> Task:
         _strings(folder["order"]),
         _text(row["completion"]) if "completion" in row else completion,
     )
-    return replace(task, revision=hashlib.sha256(repr(task).encode()).hexdigest())
+    after = _strings(row.get("after", []))
+    revision = hashlib.sha256(repr((task, after)).encode()).hexdigest()
+    return replace(task, revision=revision), after
 
 
 class FileSource:
@@ -240,10 +242,10 @@ class FileSource:
             completion = _text(doc["completion"]) if "completion" in doc else None
             rows = {}
             for row in doc["tasks"]:
-                task = _task(row, completion)
+                task, after = _task(row, completion)
                 if task.id in rows:
                     raise SourceUnavailable(cause="invalid-file")
-                rows[task.id] = task, _strings(row.get("after", []))
+                rows[task.id] = task, after
             return rows
         except FileNotFoundError as exc:
             raise SourceUnavailable(cause="missing-file") from exc
