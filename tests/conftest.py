@@ -16,6 +16,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -28,6 +30,27 @@ for _offset, _key in enumerate(("commit.gpgsign", "tag.gpgsign")):
     os.environ[f"GIT_CONFIG_KEY_{_GIT_CONFIG_COUNT + _offset}"] = _key
     os.environ[f"GIT_CONFIG_VALUE_{_GIT_CONFIG_COUNT + _offset}"] = "false"
 os.environ["GIT_CONFIG_COUNT"] = str(_GIT_CONFIG_COUNT + 2)
+
+@pytest.fixture
+def fixture_coordinator_env(tmp_path, monkeypatch):
+    """Non-autouse seed shared by every module importing the launch fixture."""
+    from tests.fixture_environment import establish_fixture_environment, fixture_environment
+
+    env = fixture_environment(tmp_path, include_runner=False)
+    establish_fixture_environment(monkeypatch, env)
+    return env
+
+
+@pytest.fixture(autouse=True)
+def no_other_factory_runs(tmp_path_factory, monkeypatch):
+    """A keeper counts every Factory run on this machine, so tests side by side would fill
+    each other's slots."""
+    from harness import keeper_settings
+
+    none = tmp_path_factory.getbasetemp() / "no-sockets"
+    none.touch()
+    monkeypatch.setattr(keeper_settings, "LINUX_SOCKETS", none)
+
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 SYNTHETIC_TARGET = FIXTURES / "synthetic_target" / "target.toml"

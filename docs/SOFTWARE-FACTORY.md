@@ -56,7 +56,7 @@ The goal is clean, extensible, local, durable, maintainable, reliable software. 
 | Coder | Implementation against the task and public contract. | Validator only | Read the independent oracle, negotiate with the Tester, or accept its own work. |
 | Tester | Independently derive and implement checks from the task and public contract. | Validator only | Inspect Coder implementation to manufacture expected results or weaken checks to fit it. |
 
-Preserve three distinct concerns: the requested capability, architecture guidance, and testing/monitoring strategy. Their size follows the task; they may be concise sections in a brief. They are not three mandatory ceremonies. The current user request is authoritative intent. The Validator records consequential interpretations and resolves routine ambiguity; real uncertainty about intent remains visible.
+Preserve three distinct concerns: the requested capability, architecture guidance, and testing/monitoring strategy. Their size follows the task; they may be concise sections in a brief. They are not three mandatory ceremonies. The Validator writes the capability down as the contract both authors work from, and keeps architecture guidance apart from it for the Coder alone; [How We Write Contracts](standards/CONTRACTS.md) says what it holds and how it changes. The Orchestrator challenges it at the initial approach with the [challenge lenses](standards/REVIEW.md#challenge-lenses). The current user request is authoritative intent. The Validator records consequential interpretations and resolves routine ambiguity; real uncertainty about intent remains visible.
 
 Plans and optional recipes describe implementation mechanisms; they cannot add requirements or change expected behavior. The Tester never receives the Coder's construction plan, recipe selection or implementation. The writer of a fix does not control the judge, cannot negotiate the verdict, and cannot talk to the Tester.
 
@@ -166,6 +166,20 @@ The user sets models; configuration supplies defaults; shipped configuration sup
 Create a catalog only when the particular operation needs one, and only then. Optional plans, historical checkpoints and unread events do not delay ordinary work. Act on recoverable problems autonomously. Ask for optional inputs when useful, require an input only when the next action actually cannot work without it, and let the user control the flow.
 
 For readable output, set `--log /absolute/path/status.jsonl` and ask your LLM to summarize that file or explain a particular event. The optional file contains structured records, not a polished narrative. Its default is `/dev/null`; required decisions and messages remain in the run inboxes. No extra log-processing service is required.
+
+The Validator, including a kickoff Validator, uses its own configured Dash MCP connector
+for the run's one official report at actual start, material progress or blockers, and
+completion. Summarize author progress without links, private evidence, test details,
+credentials or customer or production data. Record each delivery result locally and
+continue if reporting fails. Coder and Tester give progress and evidence to the Validator
+through commits and the lane protocol. Neither uses Dash.
+
+The Orchestrator verifies delivery from local status and makes no Dash writes. If its
+configured connector supports reading a single task by ID, it may confirm receipt on the
+Validator's task alone. Alert the Validator and escalate missing or undelivered updates
+to the operator through the existing escalation path. Local records remain authoritative.
+Dash provides no channel between lanes and grants no approval, acceptance, deployment
+or merge authority.
 
 Herald is optional outward reporting, not the transport between Factory roles and not a startup prerequisite. `harness/escalate.py` retains run status, attention items, questions and heartbeat results under the run's `orchestrator/` directory. `FACTORY_HERALD=auto` (default) also reports through the existing Herald MCP connection when `HERALD_FACTORY_TOKEN` or `~/.harness/secrets/HERALD_FACTORY_TOKEN` is configured. `HERALD_URL` selects its base URL (default `https://dash.herald.tools`). `FACTORY_HERALD=off` never reads that credential or contacts Herald; it does not remove the user's connector or credentials.
 

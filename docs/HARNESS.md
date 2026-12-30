@@ -14,10 +14,54 @@ harness/factory.sh my-task /path/to/task.md --repo /path/to/project
 harness/status.sh my-task
 ```
 
+For an owner-selected resident run, [Dash task admission](DASH-ADMISSION.md) describes
+the local contract, claim readback and single-start recovery rules. Ordinary runs keep
+the behavior below. A Dash hold takes precedence over the ordinary retry instructions.
+
 Use `--runs PATH` for a different local run directory. Use `--log PATH` only when optional
 human-readable status copies are wanted; the default is `/dev/null`. A reader may ask an
 LLM to summarize retained logs. Durable decisions, questions, blockers and handoffs are
 retained regardless of that option.
+
+The `dash` section of `harness/status.sh` shows local observations for all four seats.
+Only the Validator records delivery results, under `dash-status/validator.jsonl` in the
+run. The Orchestrator checks `dash.validator.last_agent` and `dash.validator.degraded`.
+Delivery is degraded until the latest Validator report confirms success and any
+ordered observation obligation is covered. `reporting_due` identifies an unresolved
+ordered obligation; `last_due` retains its cause (a startup receipt cannot clear a
+blocker or exit). `reporting_coverage: observed-only` covers only explicit ordered
+observations, not arbitrary activity; `unsequenced-observations` means an origin
+material observation or ordering marker lacks its exact event-identity counterpart
+and is degraded even after a delivered report. A retained `ordering_unavailable`
+flag records the historical access failure, not a permanent obligation: once the
+ledgers are readable and every material event and marker matches, an ordinary
+startup or progress observation no longer degrades coverage. Other seats
+have no agent reports and always show `degraded: false`. Session end does not imply
+task completion. An unreadable ledger yields `"dash": {"error": "unreadable"}` while
+the rest of run status remains available. New runs pin role instructions with
+`dash_instruction` in `harness.json` to preserve older prompts.
+
+For a bound run the Validator, including a kickoff Validator, reports on the existing
+resident task. Only the controller may create or claim it. The Validator uses its own
+configured connector and checks the assigned identity and current task version. For
+example, this command prepares scrubbed arguments locally for a progress update.
+
+```sh
+python harness/dash_status.py update --root RUN_DIRECTORY --seat validator \
+  --state progress --expected-version VERSION --summary "Review in progress"
+```
+
+Use the same task for authenticated readback. Record delivery only after confirmation.
+If the connector or exact readback is unavailable, record the failure and continue.
+The Orchestrator can check delivery on that task but cannot publish. An observation,
+a delivery report and a dispatch receipt have separate meanings. In particular,
+`dash-check` requires the exact dispatched version. A later edit can therefore block
+that check. Reconcile the task before another decision. A restart needs a new owner
+grant and a separately authorized requeue. Neither seat gets the controller selectors.
+When Dash admission is selected, the CLI waits for a successful start before emitting
+optional invocation telemetry. A rejected identity leaves the provisioned run intact.
+On a required restart the controller also checks the prior seat before claiming
+the task. A live or unconfirmed previous owner holds the restart at that point.
 
 The task record pins the repository, commit, tree, task bytes and private tmux socket.
 An existing run is never silently overwritten or converted. Model selection follows
@@ -36,6 +80,13 @@ the same sources as that wake (`inbox_wake.events`): it returns as soon as an in
 message or a lane exit is past the cursors, one from before the wait included, or
 `inbox_wake.py stop` has run. `N` may be up to 3600 for a wait run in the background, and
 stays at most 60 without `--inbox`.
+
+The Orchestrator observer distinguishes a current, identity-verified native report of an
+operator question (`FACTORY_SEAT_DIALOG`) from a stable pane that resembles a prompt or
+usage limit (`FACTORY_SEAT_DIALOG_POSSIBLE`). Two identical screen captures do not establish
+that the agent itself is blocked. Possible indications are unverified inbox notices, not
+new Dash blocked events. The observer never answers a prompt or changes the agent's
+permission settings; a person may inspect the actual seat if needed.
 
 The launcher reports a run started only after each seat has registered its process. A
 seat that stops or never registers fails the start: the launcher closes the run's tmux
@@ -78,6 +129,169 @@ when it cannot be told.
 Start runs from a shell outside any sandbox. On macOS the run's tmux server and every
 seat inherit the launching shell's sandbox, and an agent there cannot save its state; the
 launcher warns when it detects one.
+
+### Preview host capacity without launching workers
+
+The default remains off. Unset `FACTORY_HOST_CAPACITY` or set it to `off` for the
+ordinary start path, which never opens the capacity registry. The only supported
+opt-in value is `shadow`. It is a local dry run. Both the shell and public CLI reach
+the same `run_record.start` as these direct commands.
+
+```sh
+FACTORY_HOST_CAPACITY=shadow python harness/run_record.py start --runs RUNS --run RUN
+FACTORY_HOST_CAPACITY=shadow python harness/run_record.py start --runs RUNS --run RUN --seat orchestrator
+```
+
+Use a disposable, newly created record. `factory run` and `factory.sh` still create
+the task pin first. Shadow returns a JSON decision on stderr before reopening lifecycle
+records, preparing agents or invoking tmux. Exit 75 indicates a transient deferral
+with `retry_after_s`. Exit 70 includes refusals and previews that would fit. Neither
+reports a running session. Unknown modes also refuse. A record showing previous work
+cannot be adopted from a process list or a missing tmux session.
+
+On a bound run creation also provisions the private and local Dash fences. Shadow
+leaves them intact and makes no Dash call, including with an injected test broker.
+Capacity deferral or refusal also precedes any task call.
+
+On Darwin the observation combines one-minute host load, active logical CPU count
+(`hw.logicalcpu`) and `kern.bootsessionuuid` read around the sample. Partial readings
+remain visible. Missing, stale, future, slow, invalid or cross-boot observations cannot
+admit work. Load divided by logical CPUs gives a pressure signal. The owner must supply
+the host budget, load limit, freshness limit and exact run grants. The sample proves
+neither memory headroom nor containment. Other platforms have no adapter here.
+
+Shadow only reads an existing private `.local/state/factory/capacity` directory under
+the effective user's account home. Its `host-id` must match the UUID in the owner's
+`capacity.sqlite3` shadow registry. The schema lives in
+[`capacity_registry.py`](../harness/capacity_registry.py). The launcher never creates
+this policy or selects its location from environment variables. A registry must carry
+its device/inode and unique provisioned generation in the policy row. The reader
+matches both against the SQLite connection it actually opened; a path check is not
+a substitute. Provision on a fresh file. Stop registry writers and leave no SQLite
+sidecar before publishing by same-filesystem rename. Copied or unstamped databases
+are refused, and a replaced registry must be bound again. This owner-only protocol
+does not authenticate a database whose owner rewrites its identity fields or swaps
+individual SQLite sidecars. No CLI flag, role,
+model, task label or PR title grants Unity priority, diagnostic access or a worker permit.
+
+### Remote dispatch handoff (transport adapter prerequisite)
+
+The local host preview above does **not** admit or launch real work. The remote
+dispatch journal in [capacity_remote.py](../harness/capacity_remote.py) is a
+separate handoff for one already allocated whole-run lease on an explicitly
+provisioned remote pool. It uses the existing retained lease identity; the work
+digest identifies an exact assignment resolved by the external transport, not
+a command. It does not confer access, grant allocation or verify provider
+identity. A real adapter must supply current trusted admission, exact receipt
+provenance and bounded network calls. No live backend is bundled.
+
+One owner-private durable journal per pool accounts for weighted nonterminal
+jobs, including a launch whose response was lost. It retains the launch intent
+before external IO and refuses repeat launch of the same run, attempt or scope.
+A retry can retrieve status or observe the exact provider job/key, never
+relaunch it. Cancel requires an existing job ID and current admission; only an
+exact exited receipt releases the charge. Lost or contradictory observations
+remain unknown and charged. An identity-bound rejected receipt advances a
+separate durable conflict watermark; recovery must be strictly newer than
+that watermark, not merely newer than the last accepted receipt. The last
+accepted observation remains intact. Foreign or missing receipts cannot
+advance the watermark. Version 1 journals lack this evidence and are refused,
+not silently upgraded or reset. A replaced or lost journal is not an empty pool;
+reconcile it with the provider before provisioning another. Pool budget covers
+this journal only, not unmanaged provider jobs or arbitrary local processes.
+
+The return value is last observed remote state, not instantaneous liveness,
+Validator acceptance, or delivery. Validator remains the sole Dash workstream
+reporter; the Orchestrator must independently oversee and observe actual work.
+This seam does not write Dash updates or imitate a heartbeat. Existing native
+start and local host shadow paths are unchanged.
+
+Execute the same handoff with a disposable synthetic transport:
+
+```sh
+python scripts/remote_capacity_drill.py
+```
+
+Expect queued, duplicate queued, capacity deferred, running, exited, ambiguous
+launch unknown, duplicate unknown, and exact reconciliation running. Both
+assignments launch exactly once. This developer drill makes no remote requests
+and does not prove real provider eligibility, identity, deadlines or remote
+containment. Each journal connection enables and checks SQLite's fullfsync
+flag before setting synchronous EXTRA, which can itself recover a hot journal.
+The pragma ordering and abrupt process-crash recovery checks do not prove
+physical power-loss durability on any storage stack.
+
+### Reproduce the reservation invariant offline
+
+From the Factory checkout, use its existing Python 3.12+ interpreter and dependencies.
+
+```sh
+python scripts/capacity_drill.py
+```
+
+The drill creates two temporary local Git clones and same-named runs. It injects a
+synthetic broker into the real start function. After local Git setup, a Python audit
+hook rejects subprocesses, network calls and signals. Expect one initial admission,
+one seat recovery, priority for the trusted Unity grant, and a final interrupted
+attempt still charged. In the separate `ordinary_after_return` cases, expect
+`deferred` for a pending trusted claim and `simulated` for bait, cancellation and
+expiry. All PIDs and scope attestations in this exercise are fabricated.
+The synthetic registry is separate from shadow and disappears with the temporary
+directory. Schema 4 keeps retired run, attempt and scope identities but releases
+their socket paths only after verified retirement. Older unstamped registries,
+including shadow registries, are held rather than migrated or used for a budget.
+This is a developer safety check. Independent acceptance remains separate.
+
+When a simulation also requires Dash, the broker commits the charge first. The
+controller verifies identity, then fences the attempt before any task write. The
+journal links the dispatch operation to its exact lease and revision in
+`synthetic_capacity`. The registry and run locks are released during remote I/O.
+Before launch the controller checks the retained task, grant, journal and readback
+again, and the broker rechecks the reservation, sample and any prior seat fence.
+An initial deferral cannot switch dispatch grants while waiting for capacity.
+A transient SQLite conflict before registration starts may retry that registration
+with the same fresh launch evidence and generation. It releases the run locks before
+waiting and never launches again. An unconfirmed attempt keeps its charge. A
+registered observation hold may return to live only with fresh exact owner and
+journal proof. A simulation cannot become a native restart.
+
+* One SQLite writer transaction checks weighted use across clones and commits the
+  reservation before the simulated launch. The grant binds an immutable attempt to
+  the retained record and directory identities. The lease adds host, boot and scope.
+  Each successful registration retains exact wrapper and worker identities under
+  its revision. A seat replacement needs a live session and an explicit fence for
+  that seat's previous generation. It advances the revision under the same charge.
+* Only capacity, pressure and temporary contention acquiring the transaction can
+  defer. Synthetic starts resample and retry in the same invocation, at most five
+  checks within one monotonic second. Jittered waits are capped at 250 ms and hold
+  neither run lock nor the registry lock. Shadow samples once.
+* On the first synthetic capacity or pressure deferral, a trusted Unity whole run
+  gets a single 30-second window on that boot's monotonic clock. Its caller can exit.
+  On reopen the broker matches host, boot, retained run, granted attempt, weight and
+  Unity class before giving that request the next opening ahead of ordinary work.
+  A matching claim consumes interest in the transaction that charges the lease.
+  Retries never extend the window. No background task wakes up or launches work.
+* For explicit cancellation the synthetic owner may supply a private `uuid.uuid4()`
+  as `cancel_key` to `Registry.simulate`. Only its host-bound digest is persisted.
+  The owner calls `broker.cancel_interest(binding, attempt, key=cancel_key)` while
+  the exact request is pending. The public attempt ID alone conveys no authority.
+  Cancellation stops retries of that assignment. Expiry lets ordinary work proceed
+  and a later start can still compete for free space. An inactive row prevents a
+  delayed caller from opening another window on the same grant. Interest never
+  counts toward usage, authorizes recovery or releases a lease. The registry
+  refuses unstamped or unsupported schemas without rewriting their records.
+* The broker serializes observation and reconciliation in one nonblocking control
+  transaction, even at full capacity. It accepts no command. Only independent
+  synthetic proof of a fenced, empty scope matching the exact registered generation
+  can retire it once. A CLI or leader exit, lost heartbeat, PID reuse, missing session,
+  reboot or ambiguous startup leaves the weight charged. A missing registration
+  requires investigation and cannot be retired automatically.
+
+**Live enforcement is unavailable.** File permissions alone cannot isolate a broker
+from workers with the same user ID. A host owner would need to qualify that boundary,
+inventory existing work, account for every launch path including separate tool runners
+and indexing, and prove containment and emptiness for tmux and all descendants.
+There is no Darwin verifier or production enable switch in this change.
 
 ## Author inputs and conversations
 
@@ -1206,3 +1420,395 @@ the compact path; use the ordinary native resume and original evidence.
 For a token benchmark, keep identical provider/model/settings and cache conditions
 and count any compaction, follow-up evidence reads and final judgement. The index
 alone does not shrink the provider's stored conversation or establish token savings.
+
+
+### Report-only native trust handoff
+
+Before a first author launch for a trust-observation task, inspect the retained role input and
+request the read-only handoff with `factory native-trust-handoff RUN --runs RUNS --role tester
+--agent cursor-agent --transport-observation denied`. The command records exact retained run,
+role, checkout and current prepared HEAD, plus the caller's explicitly *reported* transport
+observation. It never probes or expands socket access, starts an agent, supplies a trust
+answer or creates permission. Exit 77 is deliberate: it is a structural handoff receipt, not
+a launch authority or proof of an actual owner's decision. Current Cursor and Codex auto-trust adapters
+are incompatible with report-only observation; unknown adapters remain unsupported, not
+substituted. Even a reported available transport is not a verified report-only launch path.
+An observed denial remains blocked. The report-only command admits at most 4 MiB each for
+retained run, task and role receipt files; larger retained runs are not changed or invalidated.
+The receipt does not verify full role input bytes or a native control; ordinary run controls
+must perform their own checks.
+
+## Keeping local runs active
+
+Use `factory keeper run --tasks FILE --slots 3` to process a local work source.
+The file uses schema `factory-keeper-tasks/1` and a `tasks` array. Give each task an
+id, workstream, title, absolute repo path, goal, dependency ids in `after`, approval
+(by, at, source, none of them blank), specification (file, sha256) and handover (absolute dir, order).
+List at least two distinct handover files, conversation first and specification
+second, with no repeated entries. A workstream name may be longer than 64 characters. Its
+run, branch and folders then use the first 31 characters and a digest of the whole name, which
+is the same on every machine. The full name stays in the run's task text, its `start` event and
+`factory keeper list`, and `stop`, `say` and `accept` take either one. Reserve `all` for stopping every live run.
+An optional `completion` string describes where the build ends. A task's string
+takes precedence over the file's default. Without either, the handover decides.
+The keeper never merges, deploys or releases.
+
+Use `factory keeper run --synedrion SETTINGS` instead to take approved work from a
+Synedrion service. The settings file is JSON:
+
+```json
+{"url": "https://ledger.example", "token_file": "~/.config/ledger-token",
+ "worker": "mac-1", "engineer": "ada", "model": "builder-model",
+ "repos": {"shop": "/work/shop"},
+ "handover_order": ["1-conversation.md", "2-spec.md"]}
+```
+
+`worker` is the name the service knows this token by. `repos` maps ledger names to
+checkouts here, and work in any other repository is left for another machine.
+`handover_order` lists the files each handover folder holds, conversation first.
+The ledger names a handover folder by one path, which this machine must be able to
+read. Where it is mounted elsewhere, add `folders`, such as
+`{"/srv/handovers": "/Volumes/handovers"}`, to map the start of the path.
+A ledger on this machine can have an `http` address, such as `http://127.0.0.1:8787`. It then needs
+`ledger_account`, the account that runs the ledger here, because without TLS nothing else shows who
+answers. The keeper sends its token only while that account alone holds the port. When it finds
+another one there, it sends nothing and records `source-unreachable` with the cause
+`another-serves-ledger`.
+A claim names the whole offer, so a task that changed since it was read starts nothing.
+A run that is waiting tells the ledger what it waits for, so it never looks idle.
+
+Only Synedrion plans that work: it says what comes first, who has each task and when it is
+finished. The keeper confirms each claim there before it starts or carries on a run. What it
+keeps itself is a copy. `factory keeper list --json` names the ledger in `copy_of` and says in
+`copied_at` when it last answered. Without an answer from the ledger, nothing new starts and
+nothing is finished.
+
+Set `FACTORY_KEEPER_SYNEDRION` to the settings file on a machine whose work is planned in
+Synedrion. `factory keeper run` then needs no source, and `--tasks` is refused with
+`planned-by-synedrion`, because the claims beside a tasks file are a second ledger that
+Synedrion can't see. Once Synedrion has answered a home, that home refuses a tasks file for
+the same reason, with or without that setting.
+
+The setting reaches only keepers started after it. To move a machine that works from a tasks
+file, pause its keeper, let its runs finish or stop them, and stop the keeper. Then set the
+variable and start the keeper again. Runs from before keep their old source in `planned_by`.
+
+Synedrion finishes a task by receipts for one exact commit. The keeper asks GitHub for the
+pull request again, and records a `draft` receipt with its head and link once GitHub shows
+the commit the run recorded. It does so for a pull request that awaits review too, so whoever
+validates or takes over knows the commit. If the head moved, nothing is recorded for either commit.
+Then it asks to finish the task with that commit. A receipt sent again after a restart or a lost
+answer is recorded once. The file source keeps no receipts, and completes as before.
+
+The keeper never gives the `validated` receipt. Synedrion takes that only from somebody who never
+held the task, and the keeper holds it for the whole run. It also starts the Validator, on its own
+account. A result under `validation/` is an unsigned file there that names no seat, so the keeper
+or a Coder could have written the same one. It is evidence to look at, and proves nothing about
+who checked the work. Until somebody else has validated the commit the task stays claimed and
+`undecided`, and no other build of it starts. `factory keeper list`, the `undecided` event and the
+ledger give the reason, and the event lists the results that the run kept for the commit:
+
+| Reason | What the run's own Validator recorded |
+| --- | --- |
+| `needs-independent-validation` | Its checks passed on this commit |
+| `validation-failed` | A check failed or timed out, and has not passed since |
+| `not-validated` | No check ran on this commit |
+| `validated-another-commit` | Checks ran, on other commits only |
+| `validation-unreadable` | A result is damaged, or a check was cut off before it wrote one |
+
+An independent validator needs its own caller name at the service, with a token that the keeper's
+account cannot read. That takes another account, another machine or a build system. It takes the
+commit from the task's draft, runs the jobs itself and sends `receipt/validated` with each job it
+ran. The keeper finishes the task at its next look, about a minute later. The receipt then proves
+that the holder of that token vouched for this commit. It does not prove that the jobs ran. Two
+tokens on one account would satisfy the ledger and separate nothing.
+
+`receipts-unsupported` means that the service is older than receipts. The build waits for the
+upgrade, and other work goes on. A record without a typed commit is held as `commit-needed`, and
+contradictory check evidence holds either source under `completion-evidence-invalid`.
+`contract-not-landed` and `coding-waits` mean that the ledger still wants the contract that the
+task changes or builds to. To give a held task up, use `factory keeper stop NAME`.
+
+Any other refusal to finish hands the build back, because the claim has become useless. The keeper
+releases the task and says `claim-lost` with the ledger's reason. Two are part of normal work:
+
+- `decision-changed` means that a question the task rests on was asked again after the run began,
+  and Synedrion takes that work only from a later claim. The handover names the drafted commit and
+  its pull request, and no keeper builds it again while that pull request is open or merged.
+- `revision-superseded` means that the task is a ticket with a newer revision, so this one can no
+  longer be finished. The keeper also gives a build up for this reason while its pull request only
+  waits, for a review or in `undecided`, because the newer revision waits for that claim to end. A
+  build that is still going is left to end first. `factory keeper stop NAME` ends it sooner.
+
+Each revision of a ticket is built once, by a run of its own. Revision 2 of `ticket-01` is the run
+`ticket-01-r2` on the branch `keeper/ticket-01-r2`, and its receipts name only that branch's commit.
+Synedrion alone decides when a revision may start, and the keeper builds only what it offers. The
+run's task text names the revision and its task document. The pull request of an earlier revision
+stays as it is, open or not, and somebody has to close it by hand. Merging it finishes nothing in
+the ledger for the newer revision. Keepers from before this used one branch, `keeper/ticket-01`,
+for all revisions. A pull request there still refuses the ticket with `pull-request-exists`,
+because nothing shows which revision it is. Upgrade all keepers of a ledger together: an older one
+would not see the new branches, and would start from its local checkout.
+
+Every run starts from the repository's remote, and never from what the checkout here holds. Before
+a start the keeper fetches from the checkout's `origin`, with the operator's own Git sign-in. The
+checkout is not used and not changed, so nobody has to pull it. The `start` event has the commit
+that the run started from as its `base`.
+
+An ordinary task starts at the newest commit of the remote's default branch. A task that waited for
+a merge therefore has the merged work, once the merge is there. Commits that are only in the
+checkout are not in the build. A repository without an `origin` can't be built from. If a start was
+held after its run was on record, as for a sign-in, the run goes on from the commit in that record.
+`newer_on_default_branch` in the event is then the number of commits that it lacks, and 0 otherwise.
+
+A run of a prepared request is built from what was approved. Its branch starts at the exact commit
+that the request names, because the plan was made and approved for that commit. The keeper also
+fetches the commit with the task document, and checks that the file at the named path has the named
+digest and describes this very request. The run gets those bytes in its task text and as
+`approved-request.json`, last in its handover.
+
+Work that landed on the default branch since then is not in the base, and is not lost: merging the
+pull request keeps it. That goes for a merge that this very request waited for too. The run finds
+the newer work at `origin/HEAD`, is told never to undo it, and asks the operator if its change
+conflicts with it or needs it. `newer_on_default_branch` says how many commits the base lacks. To
+build on newer work, prepare a new revision for a newer commit.
+
+If any of this fails the keeper claims nothing, and tries again on its next pass. The
+`start-refused` event says why. The last three reasons are for prepared requests only:
+
+| Reason | What is wrong |
+| --- | --- |
+| `no-remote` | The checkout has no `origin` |
+| `remote-unreachable` | `git` can't list or fetch from it. Try `git ls-remote ADDRESS`, outside the checkout |
+| `no-default-branch` | The remote's `HEAD` names no branch |
+| `commit-not-on-remote` | The remote didn't give one of the two commits. A checkout that has it doesn't count |
+| `document-missing` | The commit has no ordinary file at that path. A link doesn't count |
+| `document-mismatched` | The path leaves the repository, the digest differs, or the file describes another request |
+
+Of the checkout's own Git settings the keeper takes only the address of `origin`, which has to be
+absolute. Whatever is needed to sign in belongs in the operator's global settings.
+
+What was fetched stays under `origins` in the keeper's home, one folder for each remote. The first
+fetch brings the whole history, and has 15 minutes for it. For a repository that needs longer, run
+`git -C FOLDER fetch -u origin main:main` there once by hand, with the name of its default branch.
+The folders can be deleted while no keeper runs. A receipt without a task document pins the commit
+only.
+
+[`factory receipts --synedrion SETTINGS`](CI-RECEIPTS.md) can be the caller that vouches for a
+build where GitHub runs its tests. It is a program of its own, on an account of its own, with its
+own name and token at the service. About once a minute it looks at each claimed task that has a
+draft. It sends `validated` for that exact commit once every job that its settings name has passed
+on it. When another task waits for a finished one, it sends `merged` once GitHub shows that commit's
+pull request as merged into the named branch.
+
+It validates nothing unless it can show that it isn't on the account that builds. A build that
+changes how it is tested, or a test that was there before, is left to somebody else. A receipt it
+can't give is printed once as a JSON line with the reason. [Validating from GitHub's
+jobs](CI-RECEIPTS.md) has the steps to set it up, its settings, each reason, and what its receipt
+doesn't prove. Where something else validates a repository's builds, such as a Validator with an
+account of its own, set `"jobs": null` on that repository. For it the program then sends only
+`merged`, so that tasks waiting for a merge can start.
+
+Keep the tasks file beside its writable claim records. Once a claim has been written, a
+claim file that is missing counts as an outage, because it no longer says who has what.
+Restore it. If no build is running anywhere, delete the `.claims.lock` file beside it too. Each pass reads the current
+owner without extending the lease. If a person gave the task to another worker, the keeper
+stops its local run and preserves the work.
+
+A started task goes to nobody else until its run is confirmed stopped. The end of a lease
+shows only that a machine went quiet. Its keeper and its watcher may both be dead while the
+seats work on, and nothing on another machine can tell. So the keeper gives every run a name
+of its own, and has the claim kept for that run before it opens the first seat. From then on
+the claim ends only with a stop of that very run that its own machine has verified. Neither
+time nor a general "it stopped" ends it. A claim that never led to a start still lapses with
+its lease. Tmux and the Validator can both be gone while a seat works on, so a stop also
+looks for each process that the run's watcher and its receipts recorded.
+
+Until then the other keepers start nothing for that task. They record `not-confirmed-stopped`
+once, and `factory keeper list --json` names the machine and the run it waits for, and since
+when. When that machine is back, its keeper carries the run on or hands the task back.
+`factory keeper stop NAME` on that machine also works while no keeper is running there. It
+ends the seats, looks until nothing of the run is left, and only then releases the task.
+If the source cannot be reached at that moment, it says that the task stays claimed and
+exits 75. Repeat it later, or let the next pass release the task.
+
+A machine can be gone for good. Then somebody can break the glass from another one:
+
+```sh
+factory keeper break-glass TASK --run RUN --may-overlap --by ada --why "that laptop was wiped"
+```
+
+This verifies nothing. If the old run is still going, two builds of the task overlap. It is
+an override and not a way to release, so it has its own `break-glass` event with who, why,
+the run and `may_overlap`. It is refused while the lease still runs, for any other run, and
+on the machine that has the run. Synedrion takes it only from a listed approver. Until then,
+a machine that dies takes its started tasks out of play.
+
+Upgrading from the version before run names strands nothing. Its claims stay held under the
+one name `unnamed`. The keeper that has such a run on record carries it on, or stops it,
+looks until nothing of it is left and releases the task. It looks again even where the older
+version had recorded a stop. With Synedrion, stop the keepers, upgrade the service, then
+upgrade and start each keeper. The runs may stay open. An older keeper that is still up gets
+an error it takes for an outage. It hands nothing back, stops its run before the claim ends,
+and the upgraded keeper on that machine takes over from there.
+
+A claim lasts an hour from the last progress or declared wait. A run stops two minutes
+before its claim can end, so a task is rarely left waiting for a machine that is still up.
+Those two minutes hold a launch that has just begun, the watcher's next look and a
+shutdown that has to be forced. `--lease-seconds` sets the hour, and refuses less than
+480, because a shorter claim could end before its run has stopped.
+The run's own watcher stops it when no keeper is there to do so. A source that stays
+out of reach for most of an hour therefore stops the builds that depend on it. They
+carry on once it answers and the claim is confirmed, and that restart is not counted.
+A run that shows no progress for the whole hour is stopped too, and that one is counted.
+A machine that sleeps past the end of a claim stops the run within seconds of waking.
+
+The keeper notes each claim before it asks for it. If the answer is lost, the next pass
+asks for the same claim again, then starts the task or hands it back.
+A run is started or restarted only under a claim renewed just before, after any slow
+clone. A first start also needs the very offer that was read, so an approval withdrawn
+meanwhile starts nothing. A restart goes on with accepted work and needs the claim only.
+To end a run whose approval was withdrawn later, use `factory keeper stop NAME`.
+Startup looks at the claim again as it opens each seat. A launch that outlasts
+its claim is stopped. A lapsed claim is taken back on the same terms first.
+A task is handed back only once its run has verifiably stopped, also after a failed start.
+The run's watcher is there before its first seat opens, and no seat opens without it. If the
+keeper dies during a start, the watcher stops what was opened. If the keeper hangs there, the
+watcher stops it two minutes before the claim ends. When the keeper comes back, it starts the
+run again, and that restart is not counted.
+A task is done only when its required checks are green. A run closed without that
+gives its task back, and nothing that depends on it starts. A run that cannot be started
+again after ten passes ends the same way. One that only waits for a sign-in does not.
+
+A run that is over but left an open pull request has not failed. Its state is `review`, and
+`awaiting-review` names the pull request once. A draft counts, and is not completed work: the
+task stays claimed, nobody builds it again and nothing that depends on it starts. The run gives
+up its slot and has no process left. Each minute the keeper asks GitHub again. The task is done
+when the pull request is no draft and its required checks are green, and it fails when somebody
+closes the pull request.
+
+Where the target branch has no required checks, GitHub names none, and the build would wait in
+`review` for ever. There the run has to name its checks when it publishes, with one
+`--shutdown-check WORKFLOW/CHECK` for each. Say so in the specification of the work, with the
+names, because the keeper can't tell.
+
+Where GitHub does not settle that, the state is `undecided` and `factory keeper list` gives the
+reason: `github-unreachable`, `pull-request-head-changed` when its head is not the commit the
+run recorded, or `merged-without-green-checks`. The first ends once `gh` can read the pull
+request again. For the others, `factory keeper stop NAME` gives the task back once somebody has
+decided.
+
+A machine can die after GitHub opened a pull request and before the run wrote that down. So
+the run notes what it asks for first, and the keeper looks on GitHub before it restarts such a
+run or calls any run failed. It takes a pull request over, and records `adopted`, only with
+proof that it is this run's own: the same branch, a head that this run committed, and the run's
+attribution in its commits and in the pull request. A similar title proves nothing. A resumed
+Validator is told about it. If the proof is missing the run is `undecided` with
+`pull-request-not-proven`, or `several-pull-requests` if more than one has it.
+
+The keeper also looks before it builds. A task whose branch already has an open or merged pull
+request is refused with `pull-request-exists`, because a build here would be a second one. Close
+the pull request to have the task built again. Without an answer from GitHub, as when `gh` is not
+signed in, tasks from a GitHub checkout wait with `github-unreachable`.
+
+Use a separate durable home per keeper and work source. While a home has open runs, its
+keeper refuses any other source with `another-source`.
+The default is `~/.local/state/factory/keeper`. Set `FACTORY_KEEPER_HOME` or pass
+`--home DIR` on each command to change it. Use `--once` for one pass.
+
+Each run gets an independent branch and private handover copy. The configured
+Validator must support automatic inbox wake and session resume. Of the shipped agents only
+Claude Code does, and the default is Codex. So on the keeper's account set `agent = "claude"` under
+`[roles.validator]` in `~/.config/factory/config.toml`, or `FACTORY_VALIDATOR_AGENT=claude`. With an
+agent that lacks either, the keeper claims nothing new, and builds that are going go on. It says so
+once, in a `start-refused` event with `validator-unsupported` and the agent's name. Work starts at
+the next pass after the setting in the file is right.
+
+Unattended startup of each fresh clone depends on the operator's existing
+seat-trust setting (`FACTORY_SEAT_TRUST`) for the configured agents. The keeper
+never grants trust or answers a prompt. Without prior trust, each new run pauses
+at its folder-trust question. The keeper reports it as `waiting` and names the
+seat so the operator can inspect its window. A waiting run keeps its slot until
+the operator accepts the explanation. Only then can it yield its slot to another task.
+
+A held run waits for you only once its explanation is open as a question. A silent
+one is asked, then restarted, like any other quiet run.
+
+Review the Validator's explanation before `factory keeper accept NAME --by WHO --source TEXT`.
+That releases the author hold. It is refused with `not-explained` until the Validator has
+finished a turn or asked something. Use `factory keeper say -- NAME TEXT` for a single
+quoted message and `factory keeper list --json` for current capacity and questions.
+The home retains `events.jsonl` and all work after a stop. A retry reuses a clone
+only if the keeper's record outside the checkout matches the task and source,
+the expected branch is checked out, and there are no staged, modified or untracked
+files. A clone that no run began in is first brought up to the remote's newest commit, unless
+it has commits that the remote lacks.
+A `leftover-repo` refusal leaves the directory intact and releases the claim.
+For unexpected failures, look for `keeper-error`. Each affected workstream and
+step reports the exception class once until that step succeeds. The event omits
+the exception message and task contents.
+
+`factory keeper pause` suspends new work. Use `unpause` to refill slots or
+`stop NAME` to release one claim. `stop all` also pauses the keeper.
+For a standalone run whose native Validator exited early, use
+`factory resume NAME --runs DIR` after teardown. A deliberate close stays final.
+
+## Telling other tools
+
+A run folder belongs to Factory, and its files can change in any release. A tool that wants to know
+how a run goes reads what Factory says about it:
+
+```sh
+factory report --runs ~/src/orchard/.factory/runs --runs ~/src/shop/.factory/runs
+```
+
+Each pass prints one line of JSON, a minute apart. `--every SECONDS` changes that, and `--once`
+prints one line and ends. The command only reads. It opens no connection and writes to no run,
+clone or store. It ends when its reader does, so it can start a pipe.
+
+A line is a whole message, and a reader that missed one loses nothing by reading the next:
+
+```json
+{"id": "5b1c…", "schema": "factory-runs/1", "from": {"tool": "factory", "version": "0.9.0"},
+ "said_at": "2031-04-03T08:03:10Z", "runs": [{
+  "run": "orchard-labels", "repo": "orchard", "engineer": "ada", "title": "Print fruit labels",
+  "last_event": {"at": "2031-04-03T08:02:00Z", "line": 4},
+  "attention": {"at": "2031-04-03T08:01:30Z", "line": 3, "detail": "Use the backup printer?"},
+  "lanes": {"coder": {"commits": {"1111…": "2031-04-03T08:01:00Z"},
+    "said": {"at": "2031-04-03T08:02:00Z", "line": 4, "detail": "coder: added label layout"}}},
+  "paths": ["labels.py"], "stopped": false,
+  "check": {"result": "validation/round-1/result.json", "finished_at": "2031-04-03T08:03:00Z",
+    "requested": "1111…", "commit": "1111…", "passed": true},
+  "seats": [{"seat": "validator", "why": null, "sessions": [{"session": "…",
+    "heard_at": "2031-04-03T08:02:30Z",
+    "asks": [{"id": "77f0…", "at": "2031-04-03T08:02:30Z", "type": "permission_prompt"}]}]}]}]}
+```
+
+- `id` is a hash of everything else in the message, so the same content has the same ID.
+- `said_at` is when the pass began to read. Of two messages, the later one is the newer account.
+- `repo` is the folder name of the checkout that the run was started for, wherever its run folder is
+  kept. For a keeper's run that is the checkout it cloned.
+- `last_event` and the rows below it carry the line of `events.jsonl` they came from, because two
+  events can share a moment. `attention` is the newest row that waits for a person: an `attention`
+  or a `refusal`.
+- `title` is the first heading of the task, or its first line when it has no heading.
+- `lanes` has each author role that was launched, with its own commits. A role's later rounds count
+  under the same name, and a probe doesn't count. `paths` is every path that one of those commits
+  changed.
+- `check` is the latest finished test result, or null. `commit` is null when the result doesn't
+  name the full commit that was tested. This is the builder's word about its own work. It isn't a
+  validation, and nothing should be marked finished on it alone.
+- `seats` says when each seat's own session last reported, and which questions it raised. An ask
+  keeps its ID in every later message. What the session asked isn't in the message. A seat's `why`
+  is `invalid` when a row of its journal couldn't be read, and `unreadable` when none could. It is
+  `unfinished` when the last row is still being written, so a newer question may be missing.
+
+A run whose files don't say enough has a `why` in place of all but its name, `repo` and `seats`. It
+names the first file at fault, as in `missing: TASK.md` or `git: coder`. When `repo` or `seats` is
+null, it couldn't be told, which isn't the same as none. The other runs of the pass are still told.
+
+A line is never longer than 16 MiB. In a pass that would be, the largest runs are only named, with
+`too large` as their `why`. Fewer `--runs` in one command leaves more room.
+
+A field that a reader doesn't know can appear at any time. A changed meaning gets a
+new `schema`.

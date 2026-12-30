@@ -7,6 +7,7 @@ Test actual arguments/environment and visible failures instead.
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -14,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from factory_runtime import cli
 from harness import run_record
 
 _RUN = subprocess.run  # tests below replace subprocess.run; reading a launcher is not a seat
@@ -35,7 +37,7 @@ def seat_words(tmux_command):
 
 
 @pytest.fixture
-def launch(tmp_path, monkeypatch):
+def launch(tmp_path, monkeypatch, fixture_coordinator_env):
     repository = tmp_path / "source with spaces"
     repository.mkdir()
     subprocess.run(["git", "init", "-q", str(repository)], check=True)
@@ -45,7 +47,6 @@ def launch(tmp_path, monkeypatch):
         check=True,
     )
     runs = tmp_path / "runs"
-    root = run_record.create(runs, "task", repository, b"Keep this exact task.\n")
     binary = tmp_path / "bin"
     binary.mkdir()
     stub = (
@@ -57,15 +58,10 @@ def launch(tmp_path, monkeypatch):
         path = binary / name
         path.write_text(stub)
         path.chmod(0o755)
-    # A new home and explicit adapter choices keep real user configuration out of fixtures.
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    # The seed dependency already removed ambient values; bind only fixture-native
+    # PATH, preserving explicit entrypoint or role overrides selected by dependencies.
     monkeypatch.setenv("PATH", str(binary) + ":/usr/bin:/bin")
-    monkeypatch.delenv("FACTORY_CONFIG", raising=False)
-    for role in ("VALIDATOR", "ORCHESTRATOR", "CODER", "TESTER"):
-        monkeypatch.setenv(f"FACTORY_{role}_AGENT", "agy" if role == "ORCHESTRATOR" else "codex")
-        monkeypatch.setenv(f"FACTORY_{role}_MODEL", "")
-        monkeypatch.setenv(f"FACTORY_{role}_EFFORT", "")
-    monkeypatch.setenv("FACTORY_SEAT_BILLING", "plan")
+    root = run_record.create(runs, "task", repository, b"Keep this exact task.\n")
     real_run = subprocess.run
 
     def capture(*, model_probe=False, fail_start=False):
@@ -83,7 +79,9 @@ def launch(tmp_path, monkeypatch):
             calls.append(argv)
             if fail_start and "new-session" in argv:
                 raise subprocess.CalledProcessError(1, argv)
-            return subprocess.CompletedProcess(argv, 1 if "has-session" in argv else 0)
+            if "has-session" in argv:
+                return subprocess.CompletedProcess(argv, 1, "", "can't find session: task")
+            return subprocess.CompletedProcess(argv, 0)
 
         with monkeypatch.context() as isolated:
             isolated.setattr(subprocess, "run", tmux_only)
@@ -118,6 +116,9 @@ def launch(tmp_path, monkeypatch):
         # Run only the temporary CLI, preserving the exact environment and argv produced
         # for the native wrapper. Wrapper exit/process behavior has separate real-process tests.
         call, environment, command = invocation(calls, role)
+        fixture_cli = shutil.which(command[0], path=environment["PATH"])
+        assert fixture_cli and Path(fixture_cli).resolve().is_relative_to(tmp_path.resolve())
+        assert environment["HOME"] == str(tmp_path / "home")
         result = real_run(command, env=environment, cwd=call[call.index("-c") + 1],
                           capture_output=True, text=True, check=True)
         return json.loads(result.stdout)
@@ -277,8 +278,16 @@ def test_native_coordinator_gets_a_usable_terminal(launch, monkeypatch, terminal
     ("EFFORT", "high"),
 ])
 def test_user_model_and_effort_reach_agy_unchanged(launch, monkeypatch, field, value):
-    _, repository, _, capture, _, execute = launch
+    _, repository, binary, capture, _, execute = launch
     monkeypatch.setenv(f"FACTORY_ORCHESTRATOR_{field}", value)
+    if field == "MODEL":
+        agy = binary / "agy"
+        lines = agy.read_text().splitlines(keepends=True)
+        catalog = value + "\tFixture model"
+        lines.insert(
+            2, f"if sys.argv[1:] == ['models']: print({catalog!r}); raise SystemExit(0)\n",
+        )
+        agy.write_text("".join(lines))
     result = execute(capture(), "orchestrator")
     assert result["argv"][result["argv"].index("--" + field.lower()) + 1] == value
     assert result["env"][f"FACTORY_ORCHESTRATOR_{field}"] == value
@@ -314,6 +323,8 @@ def test_unsupported_native_flag_records_failure_without_model_substitution(laun
     receipt = binary / "invocations.jsonl"
     agy.write_text(
         f"#!{sys.executable}\nimport json, sys\n"
+        "if sys.argv[1:] == ['models']:\n"
+        "    print('operator-selected\\tFixture model'); raise SystemExit(0)\n"
         f"with open({str(receipt)!r}, 'a') as out: out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
         "print('unsupported option --model', file=sys.stderr)\nraise SystemExit(64)\n"
     )
@@ -513,7 +524,7 @@ def test_codex_startup_preserves_user_selected_native_permission_mode(launch, mo
     ("claude", "claude", "--dangerously-skip-permissions"),
     ("agy", "agy", "--dangerously-skip-permissions"),
     ("muse", "muse", "--yolo"),
-    ("cursor-agent", "agent", "--yolo"),
+    ("cursor-agent", "cursor-agent", "--yolo"),
 ])
 def test_native_permission_choice_reaches_other_coordinators(
     launch, monkeypatch, agent, executable, flag,
@@ -645,7 +656,9 @@ def _seats(monkeypatch, on_wait=lambda role: None):
         calls.append(argv)
         if "wait-for" in argv:
             on_wait(argv[-1].split("-")[2])  # factory-ready-<role>-<nonce>
-        return subprocess.CompletedProcess(argv, 1 if "has-session" in argv else 0, "", "")
+        if "has-session" in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "can't find session: task")
+        return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(subprocess, "run", tmux)
     return calls
@@ -701,6 +714,227 @@ def test_a_restarted_claude_orchestrator_gets_its_inbox_wake_back_once(launch, m
         assert [c[c.index("-n") + 1] for c in calls if "new-window" in c] == opened
 
 
+@pytest.fixture
+def watchers(monkeypatch):
+    """The real watcher of each start, ended with the test: the tmux here cannot answer it."""
+    started, spawn = [], subprocess.Popen
+
+    def popen(argv, **kwargs):
+        process = spawn(argv, **kwargs)
+        if "harness.run_lifecycle" in argv:
+            started.append(process)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    yield started
+    for process in started:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.parametrize("ends", ["before", "between"])
+def test_no_seat_starts_once_the_keepers_claim_is_ending(launch, monkeypatch, watchers, ends):
+    """The checks before a launch can take minutes, and another machine may then own the
+    task. The claim is looked at again right before each seat."""
+    from harness import keeper_prepare
+
+    root = launch[0]
+    calls = _seats(monkeypatch)
+    keeper_prepare.set_stop_at(root, time.time() + 600 if ends == "between" else 0)
+    fixture = subprocess.run
+
+    def slow(argv, **kwargs):
+        if "new-session" in argv:
+            keeper_prepare.set_stop_at(root, 0)
+        return fixture(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    with pytest.raises(ValueError, match="claim on this run is ending"):
+        run_record.start(root.parent, "task")
+    opened = [c for c in calls if "new-session" in c or "new-window" in c]
+    assert len(opened) == (ends == "between")
+    assert any("kill-session" in c for c in calls) == (ends == "between")
+
+
+@pytest.mark.parametrize("fails", ["at once", "after a seat"])
+def test_a_keepers_run_opens_no_seat_without_its_watcher(launch, monkeypatch, watchers, fails):
+    """Whatever happens to the keeper, something outside it has to be able to stop the run."""
+    from harness import keeper_prepare, run_lifecycle
+
+    root = launch[0]
+    calls = _seats(monkeypatch)
+    keeper_prepare.set_stop_at(root, time.time() + 600)
+    if fails == "at once":
+        monkeypatch.setattr(run_lifecycle, "GUARD_READY_SECONDS", 0)
+    fixture = subprocess.run
+
+    def seat(argv, **kwargs):
+        if "new-session" in argv:
+            watchers[0].kill()
+            watchers[0].wait()
+        return fixture(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", seat)
+    with pytest.raises(ValueError, match="the run's watcher"):
+        run_record.start(root.parent, "task")
+    opened = [c for c in calls if "new-session" in c or "new-window" in c]
+    assert len(watchers) == 1 and len(opened) == (fails == "after a seat")
+    assert any("kill-session" in c for c in calls) == (fails == "after a seat")
+
+
+def test_a_resumed_run_wakes_its_seats_despite_an_earlier_completion_stop(launch, monkeypatch):
+    # chiron#196: a stop left by an earlier seat kept a resumed run's Validator from being woken.
+    from harness import inbox_wake
+
+    root, _, _, capture, _, _ = launch
+    inbox_wake.stop(root)
+    capture()
+    assert not inbox_wake.stopped(root)
+    assert json.loads((root / "inbox-wake/stop.resumed-0.json").read_text()) == {"stopped": True}
+    # Nothing moves for a start that is refused or that restarts only the Orchestrator.
+    inbox_wake.stop(root)
+    _live_run(monkeypatch)
+    with pytest.raises(ValueError, match="run session already exists"):
+        run_record.start(root.parent, "task")
+    run_record.start(root.parent, "task", "orchestrator")
+    assert inbox_wake.stopped(root)
+    assert not (root / "inbox-wake/stop.resumed-1.json").exists()
+
+
+@pytest.mark.parametrize("newer", [False, True])
+def test_a_resume_that_fails_to_start_leaves_the_earlier_stop_in_place(launch, monkeypatch,
+                                                                       newer):
+    # PLAT-5549: a failed whole start must not leave the inbox reopened with no seat running.
+    from harness import inbox_wake
+    root, _, _, capture, _, _ = launch
+    inbox_wake.stop(root)
+
+    def fails(role):
+        if newer:  # a stop written during the attempt is the one that stays
+            (root / "inbox-wake/stop.json").write_text('{"stopped": true, "newer": true}')
+        with open(root / f"{role}-exits.jsonl", "a") as exits:
+            exits.write(json.dumps({"rc": 1, "slot": role}) + "\n")
+
+    calls = _seats(monkeypatch, on_wait=fails)
+    with pytest.raises(ValueError, match="stopped during startup"):
+        run_record.start(root.parent, "task")
+    assert any("kill-session" in c for c in calls)
+    assert inbox_wake.stopped(root)
+    kept = list((root / "inbox-wake").glob("stop.resumed-*.json"))
+    if newer:
+        assert json.loads((root / "inbox-wake/stop.json").read_text())["newer"] is True
+        assert [k.name for k in kept] == ["stop.resumed-0.json"]
+        (root / "inbox-wake/stop.json").write_text('{"stopped": true}')
+    else:
+        assert kept == []
+    # The retry that succeeds reopens it and wakes its seats.
+    capture()
+    assert not inbox_wake.stopped(root)
+
+
+def test_a_session_that_outlives_a_failed_resume_keeps_its_inbox_open(launch, monkeypatch):
+    # Its seats may still run: the earlier stop stays aside, kept, and the notice says so.
+    from harness import inbox_wake
+    root, _, _, _, _, _ = launch
+    inbox_wake.stop(root)
+
+    def fails(role):
+        with open(root / f"{role}-exits.jsonl", "a") as exits:
+            exits.write(json.dumps({"rc": 1, "slot": role}) + "\n")
+
+    calls = _seats(monkeypatch, on_wait=fails)
+    seats = subprocess.run
+    started: list = []
+
+    def survives(argv, **kwargs):
+        if "new-session" in argv:
+            started.append(True)
+        if "has-session" in argv and started:  # kill-session did not take it down
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return seats(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", survives)
+    with pytest.raises(ValueError, match="session is still running; close it with") as failed:
+        run_record.start(root.parent, "task")
+    assert "TMUX_TMPDIR=" in str(failed.value) and "Its inbox stays open" in str(failed.value)
+    assert str(failed.value).rstrip().endswith("--run task")  # the retry command stays last
+    assert not inbox_wake.stopped(root)
+    assert (root / "inbox-wake/stop.resumed-0.json").exists()
+
+
+def test_a_session_this_start_cannot_prove_it_made_is_left_running(launch, monkeypatch, capsys):
+    # tmux may have made it before an interrupt, or refused it as a duplicate someone else
+    # made: never closed by name, and the earlier stop stays aside while it runs.
+    from harness import inbox_wake
+    root, _, _, _, _, _ = launch
+    for failure in (KeyboardInterrupt(), subprocess.CalledProcessError(1, ["tmux"])):
+        inbox_wake.stop(root)
+        for kept in (root / "inbox-wake").glob("stop.resumed-*.json"):
+            kept.unlink()
+        calls = _seats(monkeypatch)
+        seats = subprocess.run
+        made: list = []
+
+        def uncertain(argv, failure=failure, made=made, seats=seats, **kwargs):
+            if "new-session" in argv:
+                made.append(True)
+                raise failure
+            if "has-session" in argv and made:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return seats(argv, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", uncertain)
+        with pytest.raises((KeyboardInterrupt, ValueError)):
+            run_record.start(root.parent, "task")
+        assert not any("kill-session" in c for c in calls)
+        assert not inbox_wake.stopped(root)
+        assert (root / "inbox-wake/stop.resumed-0.json").exists()
+        assert "is still running; close it with `env TMUX_TMPDIR=" in capsys.readouterr().err
+        (root / "inbox-wake/stop.resumed-0.json").rename(root / "inbox-wake/stop.json")
+
+
+def test_a_resume_whose_first_session_is_refused_keeps_the_exact_earlier_stop(launch,
+                                                                              monkeypatch):
+    from harness import inbox_wake
+    root, _, _, _, _, _ = launch
+    (root / "inbox-wake").mkdir(mode=0o700, exist_ok=True)
+    original = b'{"stopped": true, "by": "orchestrator at completion"}'
+    (root / "inbox-wake/stop.json").write_bytes(original)
+    calls = _seats(monkeypatch)
+    seats = subprocess.run
+
+    def refused(argv, **kwargs):
+        if "new-session" in argv:
+            raise subprocess.CalledProcessError(1, argv)
+        return seats(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", refused)
+    with pytest.raises(ValueError, match="startup failed with exit 1"):
+        run_record.start(root.parent, "task")
+    assert not any("kill-session" in c for c in calls)  # tmux refused it: not this attempt's
+    assert (root / "inbox-wake/stop.json").read_bytes() == original
+    assert not list((root / "inbox-wake").glob("stop.resumed-*.json"))
+    assert inbox_wake.stopped(root)
+
+
+@pytest.mark.parametrize("recorded", ["mode", "legacy"])
+def test_a_kickoff_validators_stop_stays_its_close_on_resume(launch, monkeypatch, recorded):
+    from harness import inbox_wake
+
+    root, _, _, capture, _, _ = launch
+    if recorded == "mode":
+        monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "kickoff")
+    else:  # a run recorded before validator-mode.json, resumed with the default selection
+        metadata = json.loads((root / "harness.json").read_text())
+        (root / "harness.json").write_text(json.dumps({**metadata, "validator_agent": "kickoff"}))
+    inbox_wake.stop(root)
+    capture()
+    capture()  # again, after the first start pinned its selection
+    assert inbox_wake.stopped(root)
+    assert not list((root / "inbox-wake").glob("stop.resumed-*.json"))
+
+
 def test_a_restarted_orchestrator_that_fails_closes_only_its_window(launch, monkeypatch):
     root, _, _, _, _, _ = launch
 
@@ -716,6 +950,38 @@ def test_a_restarted_orchestrator_that_fails_closes_only_its_window(launch, monk
     notice = json.loads((root / "validator/inbox.jsonl").read_text().splitlines()[-1])["text"]
     assert "the run's session and lanes are untouched" in notice
     assert notice.endswith("--seat orchestrator")
+
+
+def test_a_notice_names_the_factory_that_holds_the_run(tmp_path, monkeypatch):
+    """The `factory` on PATH can be another installation, which cannot read this run."""
+    runs = tmp_path / "with space"
+    root = runs / "task"
+    root.mkdir(parents=True)
+    monkeypatch.delenv("FACTORY_ATTACH_VIA_CLI", raising=False)
+    command = run_record.operator_command("resume", "task", runs, "--seat", "orchestrator")
+    # No `factory` anywhere on PATH, and the command still reaches this checkout's launcher.
+    ran = _RUN(["/bin/sh", "-c", command], capture_output=True, text=True, cwd=tmp_path,
+               env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)})
+    assert ran.returncode != 0 and "unrecognized" not in ran.stderr
+    assert str(root) in ran.stderr, ran.stderr
+    monkeypatch.setenv("FACTORY_ATTACH_VIA_CLI", "1")
+    assert shlex.split(run_record.operator_command("resume", "task", runs)) == [
+        "factory", "resume", "task", "--runs", str(runs)]
+
+
+@pytest.mark.parametrize("seat", [[], ["--seat", "orchestrator"]])
+def test_factory_resume_passes_the_seat_to_restart(tmp_path, monkeypatch, seat):
+    """The host's notices tell the Validator to run `factory resume RUN --seat orchestrator`."""
+    class Started(Exception):
+        pass
+
+    def execv(program, argv):
+        raise Started(argv[2:])
+
+    monkeypatch.setattr(cli.os, "execv", execv)
+    with pytest.raises(Started) as started:
+        cli.main(["resume", "task", "--runs", str(tmp_path), *seat])
+    assert started.value.args[0] == ["resume", "--runs", str(tmp_path), "--run", "task", *seat]
 
 
 def test_a_long_operator_path_still_starts_every_seat(launch, monkeypatch):
@@ -770,8 +1036,8 @@ def test_a_seat_that_stops_during_startup_fails_the_start_and_can_be_retried(
                        "lane-agent: env started as pid 4242, but the lane failed"):
         run_record.start(root.parent, "task")
     _, record = run_record.load(root.parent, "task")
-    assert calls[-1] == [str(Path(os.environ["PATH"].split(os.pathsep)[0]) / "tmux"),
-                         "-L", record["tmux_socket"], "kill-session", "-t", "=task"]
+    assert [str(Path(os.environ["PATH"].split(os.pathsep)[0]) / "tmux"),
+            "-L", record["tmux_socket"], "kill-session", "-t", "=task"] in calls[-2:]
     assert " attach -t task" not in capsys.readouterr().out
     notice = json.loads((root / "validator/inbox.jsonl").read_text())
     retry = shlex.join([sys.executable, str(Path(run_record.__file__).resolve()), "start",
@@ -808,7 +1074,9 @@ def test_a_seat_that_never_registers_fails_the_start(launch, monkeypatch):
         calls.append(argv)
         if "wait-for" in argv:
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
-        return subprocess.CompletedProcess(argv, 1 if "has-session" in argv else 0, "", "")
+        if "has-session" in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "can't find session: task")
+        return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(subprocess, "run", hung)
     with pytest.raises(ValueError, match="the validator did not register within 30 seconds"):
@@ -868,7 +1136,9 @@ def test_a_first_seat_that_closes_the_session_is_reported_by_name(launch, monkey
             with open(root / "validator-exits.jsonl", "a") as exits:
                 exits.write('{"rc":127,"slot":"validator"}\n')
             raise subprocess.CalledProcessError(1, argv)
-        return subprocess.CompletedProcess(argv, 1 if "has-session" in argv else 0, "", "")
+        if "has-session" in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "can't find session: task")
+        return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(subprocess, "run", tmux)
     with pytest.raises(ValueError, match="the validator stopped during startup; "
