@@ -56,7 +56,8 @@ if base_sha is not None:
               file=sys.stderr)
 
 chain = os.environ["_RCHAIN"]
-with open(chain, "a+") as f:
+# Preserve a trailing CR so only an actual LF counts as a JSONL terminator.
+with open(chain, "a+", newline="") as f:
     fcntl.flock(f, fcntl.LOCK_EX)          # concurrent lanes: no interleaved links
     f.seek(0)
     contents = f.read()
