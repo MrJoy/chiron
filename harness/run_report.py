@@ -456,6 +456,11 @@ def _fitted(runs: list[Row], room: int) -> list[Row]:
         named: Row = {key: runs[number][key] for key in ("run", "repo") if key in runs[number]}
         warning = {**named, "seats": None, "why": "too large"}
         size = len(json.dumps(warning)) + 2
+        # A name that cannot fit even on its own must go before we
+        # sacrifice detail from any other run.
+        if size > room and named.get("repo") is not None:
+            warning["repo"] = None
+            size = len(json.dumps(warning)) + 2
         if size >= sizes[number] and "why" in runs[number]:
             continue
         runs[number] = warning
