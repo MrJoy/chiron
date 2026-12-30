@@ -1,5 +1,7 @@
 """Lane execution contract from S-chiron-126-1, observed through a real child."""
 
+from __future__ import annotations
+
 import json
 import os
 import subprocess
@@ -9,13 +11,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 WRAPPER = Path(__file__).resolve().parents[1] / "harness" / "lane_env.sh"
-ARGUMENTS = ("first", "", "two words", "--last")
+ARGUMENTS = ("first", "", "two words", "*", "--last", "")
 PROBE = """
 import json
 import os
 import sys
 
-keys = ("HOME", "TERM", "LANG", "SAMPLE_SECRET")
+keys = ("HOME", "TERM", "LANG", "SAMPLE_SECRET", "SECOND_SECRET")
 print(json.dumps({"args": sys.argv[1:], "env": {key: os.getenv(key) for key in keys}}))
 """
 
@@ -47,9 +49,12 @@ class TestLaneExecution(unittest.TestCase):
             secrets = home / ".harness" / "secrets"
             secrets.mkdir(parents=True)
             (secrets / "SAMPLE_SECRET").write_text("synthetic-value", encoding="utf-8")
+            (secrets / "SECOND_SECRET").write_text("another-value", encoding="utf-8")
             env["HOME"] = str(home)
             manifest = cwd / "manifest"
-            manifest.write_text("\n# synthetic grant\n\nSAMPLE_SECRET\n\n", encoding="utf-8")
+            manifest.write_text(
+                "\n# synthetic grants\nSAMPLE_SECRET\n\nSECOND_SECRET\n\n", encoding="utf-8"
+            )
             child = cwd / "report.py"
             child.write_text(PROBE + f"sys.exit({status})\n", encoding="utf-8")
             result = subprocess.run(
@@ -69,3 +74,4 @@ class TestLaneExecution(unittest.TestCase):
         self.assertEqual(report["env"]["TERM"], expected_term)
         self.assertEqual(report["env"]["LANG"], "C.UTF-8")
         self.assertEqual(report["env"]["SAMPLE_SECRET"], "synthetic-value")
+        self.assertEqual(report["env"]["SECOND_SECRET"], "another-value")
