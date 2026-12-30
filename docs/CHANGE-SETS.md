@@ -3,7 +3,8 @@
 Use one `ChangeSet` for pull requests that must ship together. Give each
 member a unique pull request identifier and a full lowercase Git commit ID
 (40 or 64 hex digits). The caller verifies that each ID resolves to the
-current pull request head. The helper checks the format offline.
+current pull request head. The helper checks the format offline and
+rejects an all-zero ID because it can stand for a missing object.
 
 ```python
 from harness.change_set import ChangeSet, Member
@@ -50,6 +51,25 @@ iterables without a length raise `ValueError` because they cannot prove
 the diff was empty. After a path
 error, retry with the complete corrected diff in a fresh collection.
 
+### Why validation happens before review
+
+Interface declarations and changed files use the same path rules because
+a spelling accepted on only one side can leave an outdated approval in
+place. The helper rejects ambiguous spellings instead of normalizing them.
+For example, `api//schema.json` must fail before a caller can mistake it
+for an unrelated change to `api/schema.json`. Reordering or repeating valid
+paths has no effect on which reviews become stale.
+
+Each member validates its own identifiers, pin, flags and collections
+together so the same constraints hold at construction and after an update.
+Names and repository identifiers must be nonblank strings. Use tuples for
+dependencies and interface paths so editing a caller's list cannot change
+a snapshot. Both review flags require actual booleans because a nonempty
+string such as `"false"` would otherwise count as approval. Invalid values
+raise `ValueError` and leave the previous snapshot unchanged.
+
+### Repository scope
+
 Give members in the same repository the same `repository` identifier.
 The constructor also accepts `repo=` as shorthand. It supplies the value
 when `repository` is `"default"`. A conflicting nondefault identifier raises
@@ -72,6 +92,8 @@ its paths and `interfaces=[]` clears them. In this list form a colon
 separates a repository identifier from the path. A foreign prefix raises
 `ValueError` before diff consumption. Use the mapping form for paths
 containing literal colons.
+
+### Review generations
 
 Each pin change creates a new generation. The change set assigns its
 generation to every member in the snapshot, including unchanged peers.
