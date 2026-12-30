@@ -50,6 +50,7 @@ def test_ordinary_claim_reopens_exactly_at_expiration(claims):
     assert "ordinary" in {task.id for task in source.ready()}
     source.claim("ordinary", "worker-c", branch="retry", lease_seconds=60)
     assert source.holder("ordinary") == "worker-c"
+    assert source.holder("kept") == "worker-b"
 
 
 def test_kept_claim_goes_silent_without_releasing_at_expiration(claims):
@@ -71,6 +72,12 @@ def test_kept_claim_goes_silent_without_releasing_at_expiration(claims):
         source.claim("kept", "worker-c", branch="retry", lease_seconds=60)
     assert denied.value.reason == "held-by"
     assert denied.value.detail["holder"] == "worker-b"
+    assert source.holder("kept") == "worker-b"
+    assert source.silent() == [row]
+
+    with pytest.raises(Refused) as stale:
+        source.break_glass("kept", run="second-0", by="operator", why="worker offline")
+    assert stale.value.reason == "stop-not-verified"
     assert source.holder("kept") == "worker-b"
     assert source.silent() == [row]
 
