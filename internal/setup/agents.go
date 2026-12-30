@@ -424,8 +424,7 @@ func loaderPresent(path string, p FactoryPrompt, o Options) bool {
 		return false
 	}
 	suffix, _, _ := strings.Cut(tail, "\n")
-	// Match path bytes exactly. TrimSpace below handles a trailing CR only
-	// after the entire instruction has matched.
+	// Match path bytes exactly before scanning any trailing notes.
 	wantRead := prefix + rolePath + suffix
 	wantHome := homePrefix + o.FactoryDir() + "."
 	consume := func(want string) bool {
@@ -433,37 +432,38 @@ func loaderPresent(path string, p FactoryPrompt, o Options) bool {
 		if !ok {
 			return false
 		}
-		end, next, _ := strings.Cut(rest, "\n")
-		if trailing := strings.TrimSpace(end); trailing != "" {
-			if !strings.HasPrefix(trailing, "<!--") {
-				return false
-			}
-			// Let the comment scanner handle notes after the instruction.
-			body = rest
-			return true
+		if rest != "" && !strings.HasPrefix(rest, "<!--") && strings.TrimLeftFunc(rest, unicode.IsSpace) == rest {
+			return false
 		}
-		body = next
+		body = rest
 		return true
 	}
-	var read, home bool
+	var read, home, pendingRead bool
 	for len(body) > 0 {
 		body = strings.TrimLeftFunc(body, unicode.IsSpace)
 		switch {
 		case consume(wantRead):
 			read = true
+			pendingRead = false
 			continue
 		case consume(wantHome):
 			home = true
+			pendingRead = false
 			continue
 		}
 		line, rest, _ := strings.Cut(body, "\n")
-		if strings.HasPrefix(line, homePrefix) ||
-			strings.HasPrefix(line, prefix) && strings.Contains(line, suffix) {
+		// An unmatched Read may be unrelated prose or a stale path spanning
+		// several lines. Only the role sentence ending confirms a conflict.
+		visible, _, comment := strings.Cut(line, "<!--")
+		if strings.HasPrefix(visible, prefix) {
+			pendingRead = true
+		}
+		if strings.HasPrefix(visible, homePrefix) || pendingRead && strings.Contains(visible, suffix) {
 			return false
 		}
 		// Resume immediately after the comment, even on the same line.
-		if start := strings.Index(line, "<!--"); start >= 0 {
-			_, rest, _ = strings.Cut(body[start+len("<!--"):], "-->")
+		if comment {
+			_, rest, _ = strings.Cut(body[len(visible)+len("<!--"):], "-->")
 		}
 		body = rest
 	}

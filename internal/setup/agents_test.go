@@ -170,7 +170,11 @@ func TestAgentLoadersFollowCodeDir(t *testing.T) {
 			data, err := os.ReadFile(path)
 			must(t, err)
 			home := "$FACTORY_HOME on this machine is " + env.Opts.FactoryDir() + "."
+			oldRole := "Read /tmp/work\nfirst/factory/prompts/validate.md in full and act as that role for the rest of this session."
 			for name, customized := range map[string]string{
+				"plain note":    strings.Replace(string(data), home, home+" Local checkout.", 1),
+				"hidden role":   string(data) + "\n<!-- " + oldRole + " -->\n",
+				"read first":    "Read README.md in full before proceeding.\n" + string(data),
 				"extra reading": string(data) + "\nRead README.md in full before proceeding.\n",
 				"inline note":   strings.Replace(string(data), home, home+" <!-- local note -->", 1),
 				"leading note":  strings.Replace(string(data), home, "<!-- local note --> "+home, 1),
@@ -185,6 +189,14 @@ func TestAgentLoadersFollowCodeDir(t *testing.T) {
 					}
 				})
 			}
+			must(t, os.WriteFile(path, []byte(string(data)+"\n"+oldRole+"\n"), 0o644))
+			check(StatusMissing)
+			must(t, step.Apply(ctx, env))
+			check(StatusDone)
+			if FileContains(path, oldRole) {
+				t.Fatal("stale multiline role survived repair")
+			}
+
 			conflict := string(data) + "\n<!-- local note --> $FACTORY_HOME on this machine is " + old + ".\n"
 			must(t, os.WriteFile(path, []byte(conflict), 0o644))
 			check(StatusMissing)
