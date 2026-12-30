@@ -119,6 +119,140 @@ func TestPiMCPServersMergeIntoMCPJSON(t *testing.T) {
 	}
 }
 
+func TestAgentLoadersFollowCodeDir(t *testing.T) {
+	for _, id := range []AgentID{AgentCodex, AgentOpenCode} {
+		t.Run(string(id), func(t *testing.T) {
+			env := testEnv(t, Options{Components: []Component{ComponentFactory}})
+			a, _ := agentByID(id)
+			step := agentConfigureStep{agent: a}
+			ctx := context.Background()
+			check := func(want Status) {
+				t.Helper()
+				got, _, err := step.Check(ctx, env)
+				must(t, err)
+				if got != want {
+					t.Fatalf("check for %s got %v, want %v", env.Opts.FactoryDir(), got, want)
+				}
+			}
+
+			must(t, step.Apply(ctx, env))
+			check(StatusDone)
+			old := env.Opts.FactoryDir()
+			env.Opts.CodeDir = filepath.Join(env.Opts.Home, "other")
+			check(StatusMissing)
+			must(t, step.Apply(ctx, env))
+
+			skills, _ := codexPaths(env.Opts)
+			commands, _ := opencodePaths(env.Opts)
+			for _, p := range FactoryPrompts {
+				if p.Path != nil {
+					continue
+				}
+				path := filepath.Join(commands, p.Name+".md")
+				if id == AgentCodex {
+					path = filepath.Join(skills, p.Name, "SKILL.md")
+				}
+				if FileContains(path, old) || !FileContains(path, p.resolve(env.Opts)) ||
+					!FileContains(path, "$FACTORY_HOME on this machine is "+env.Opts.FactoryDir()+".") {
+					t.Errorf("%s does not point to the new checkout", path)
+				}
+			}
+			before := snapshot(t, env.Opts.Home)
+			check(StatusDone)
+			if snapshot(t, env.Opts.Home) != before {
+				t.Fatal("checking the same checkout changed files")
+			}
+
+			path := filepath.Join(commands, "validate.md")
+			if id == AgentCodex {
+				path = filepath.Join(skills, "validate", "SKILL.md")
+			}
+			data, err := os.ReadFile(path)
+			must(t, err)
+			home := "$FACTORY_HOME on this machine is " + env.Opts.FactoryDir() + "."
+			oldRole := "Read /tmp/work\nfirst/factory/prompts/validate.md in full and act as that role for the rest of this session."
+			for name, customized := range map[string]string{
+				"plain note":    strings.Replace(string(data), home, home+" Local checkout.", 1),
+				"hidden role":   string(data) + "\n<!-- " + oldRole + " -->\n",
+				"read first":    "Read README.md in full before proceeding.\n" + string(data),
+				"extra reading": string(data) + "\nRead README.md in full before proceeding.\n",
+				"inline note":   strings.Replace(string(data), home, home+" <!-- local note -->", 1),
+				"leading note":  strings.Replace(string(data), home, "<!-- local note --> "+home, 1),
+			} {
+				t.Run(name, func(t *testing.T) {
+					must(t, os.WriteFile(path, []byte(customized), 0o644))
+					before := snapshot(t, env.Opts.Home)
+					got, _, err := step.Check(ctx, env)
+					must(t, err)
+					if got != StatusDone || snapshot(t, env.Opts.Home) != before {
+						t.Fatalf("expected unchanged customized loader and done status, got %v", got)
+					}
+				})
+			}
+			must(t, os.WriteFile(path, []byte(string(data)+"\n"+oldRole+"\n"), 0o644))
+			check(StatusMissing)
+			must(t, step.Apply(ctx, env))
+			check(StatusDone)
+			if FileContains(path, oldRole) {
+				t.Fatal("stale multiline role survived repair")
+			}
+
+			conflict := string(data) + "\n<!-- local note --> $FACTORY_HOME on this machine is " + old + ".\n"
+			must(t, os.WriteFile(path, []byte(conflict), 0o644))
+			check(StatusMissing)
+			must(t, step.Apply(ctx, env))
+			check(StatusDone)
+			if FileContains(path, old) {
+				t.Fatal("stale instruction after a comment survived repair")
+			}
+
+			crlf := strings.ReplaceAll(string(data), "\n", "\r\n")
+			must(t, os.WriteFile(path, []byte(crlf), 0o644))
+			before = snapshot(t, env.Opts.Home)
+			check(StatusDone)
+			if snapshot(t, env.Opts.Home) != before {
+				t.Fatal("checking the same checkout changed CRLF files")
+			}
+			stale := strings.Replace(crlf, "$FACTORY_HOME on this machine is "+env.Opts.FactoryDir(),
+				"$FACTORY_HOME on this machine is "+old, 1)
+			must(t, os.WriteFile(path, []byte(stale), 0o644))
+			check(StatusMissing)
+
+			stale = strings.ReplaceAll(crlf, env.Opts.FactoryDir(), old)
+			must(t, os.WriteFile(path, []byte(stale+"\r\n"+crlf), 0o644))
+			check(StatusMissing)
+			commented := stale + "\r\n<!--\r\n" + crlf + "-->\r\n"
+			must(t, os.WriteFile(path, []byte(commented), 0o644))
+			check(StatusMissing)
+			must(t, step.Apply(ctx, env))
+			check(StatusDone)
+			if FileContains(path, old) {
+				t.Fatal("stale instructions survived repair")
+			}
+
+			env.Opts.CodeDir = filepath.Join(env.Opts.Home, "work<!--archive")
+			check(StatusMissing)
+			must(t, step.Apply(ctx, env))
+			before = snapshot(t, env.Opts.Home)
+			check(StatusDone)
+			if snapshot(t, env.Opts.Home) != before {
+				t.Fatal("checking a literal comment delimiter in the path changed files")
+			}
+
+			for _, dir := range []string{"work\r\nfirst", "work\nfirst", "work\nsecond", "work"} {
+				env.Opts.CodeDir = filepath.Join(env.Opts.Home, dir)
+				check(StatusMissing)
+				must(t, step.Apply(ctx, env))
+				before = snapshot(t, env.Opts.Home)
+				check(StatusDone)
+				if snapshot(t, env.Opts.Home) != before {
+					t.Fatalf("checking checkout %q changed files", dir)
+				}
+			}
+		})
+	}
+}
+
 func TestPromptLoadersPointAtCheckout(t *testing.T) {
 	o := allComponents()
 	o.Agents = []AgentID{AgentCodex}
