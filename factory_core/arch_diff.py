@@ -103,7 +103,11 @@ def _moves(
             by_target[after[key.source_path]].add(key)
         # Each exact destination can account for at most one disappearing source.
         unmatched = {oid for oid, sources in by_source.items() if len(sources) > len(gained[oid])}
-        if new and unmatched:
+        # A missing copy alone doesn't connect otherwise independent exact moves.
+        if unmatched and any(
+            oid not in by_source or len(targets) > len(by_source[oid])
+            for oid, targets in by_target.items()
+        ):
             joined = {
                 k
                 for k in old
