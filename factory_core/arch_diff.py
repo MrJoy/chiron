@@ -88,7 +88,7 @@ def _ambiguous(
 def _moves(
     rows: _Rows, base: _Counts, head: _Counts, before: dict[str, str], after: dict[str, str]
 ) -> dict[Identity, str]:
-    """Partition same-edge moves by blob. An edited move connects all new same-edge paths."""
+    """Only blobs with unmatched sources or destinations can participate in edited moves."""
     lost = _by_blob(before, after)
     gained = _by_blob(after, before)
     added = _by_edge(head, before)
@@ -103,19 +103,15 @@ def _moves(
             by_target[after[key.source_path]].add(key)
         # Each exact destination can account for at most one disappearing source.
         unmatched = {oid for oid, sources in by_source.items() if len(sources) > len(gained[oid])}
-        # A missing copy alone doesn't connect otherwise independent exact moves.
-        if unmatched and any(
-            oid not in by_source or len(targets) > len(by_source[oid])
-            for oid, targets in by_target.items()
-        ):
-            joined = {
-                k
-                for k in old
-                if before[k.source_path] in unmatched or before[k.source_path] in by_target
-            }
-            _ambiguous(rows, joined, new, base, head)
-            for key in joined:
-                by_source.pop(before[key.source_path], None)
+        surplus = {
+            oid for oid, targets in by_target.items() if len(targets) > len(by_source.get(oid, ()))
+        }
+        if unmatched and surplus:
+            # Keep indistinguishable copies together, leaving balanced exact moves independent.
+            connected = unmatched | surplus
+            joined = {k for oid in connected for k in by_source.pop(oid, set())}
+            targets = {k for oid in connected for k in by_target[oid]}
+            _ambiguous(rows, joined, targets, base, head)
         for oid, sources in by_source.items():
             candidates = gained[oid]
             if len(candidates) == len(lost[oid]) == 1:
