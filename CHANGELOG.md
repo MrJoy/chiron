@@ -95,9 +95,12 @@ public API is still pre-1.0.
 
 ### Fixed
 
-- `factory resume RUN --seat orchestrator`, the command the Validator is told to run when the
-  Orchestrator ends, works from the `factory` command. Only `harness/run_record.py` took `--seat`.
-- `/build` checks a contract file with the Factory's own Python. It called `python`, which a Mac
+- `factory resume RUN --seat orchestrator` works from the `factory` command. Only
+  `harness/run_record.py` took `--seat`.
+- When an Orchestrator ends or a run's session is gone, the restart command that the Validator is
+  given reaches the Factory that holds the run. It always said `factory`, which on a machine that
+  `factory-setup` prepared is the devshell's, and that one can't read a run a checkout started.
+- `/build` and the Validator's prompt call Factory's own Python. They called `python`, which a Mac
   doesn't have by default.
 - `factory receipts` works with Python and a copy of Factory alone, as its setup says. It passed
   `--check` and then ended at its first question to GitHub, for want of the `jsonschema` package.
