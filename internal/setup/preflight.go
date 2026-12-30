@@ -33,12 +33,33 @@ func (s *preflightStep) Check(ctx context.Context, env *Env) (Status, string, er
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		return StatusBlocked, "factory-setup supports macOS and Linux", nil
 	}
+	if next, ok := intelMac(ctx, env, runtime.GOOS, runtime.GOARCH); ok {
+		s.next = next
+		return StatusBlocked, next.Title, nil
+	}
 	gaps := s.gaps(ctx, env, runtime.GOOS)
 	if len(gaps) == 0 {
 		return StatusDone, runtime.GOOS + "/" + runtime.GOARCH, nil
 	}
 	s.next = installGaps(env, gaps, runtime.GOOS)
 	return StatusBlocked, "missing " + strings.Join(gapNames(gaps), ", ") + " (" + strings.Join(s.next.Cmds, "; ") + ")", nil
+}
+
+// intelMac stops an Intel Mac before its devshell checkout moves to a pin that
+// has no build for it. A devshell ref the person chose is theirs to try, and an
+// Intel factory-setup translated on Apple silicon builds the arm64 devshell.
+func intelMac(ctx context.Context, env *Env, goos, goarch string) (NextStep, bool) {
+	o := env.Opts
+	if goos != "darwin" || goarch != "amd64" || !o.Has(ComponentDevshell) || o.DevshellRef != PinnedDevshellRev {
+		return NextStep{}, false
+	}
+	if v, err := env.Output(ctx, "sysctl", "-n", "sysctl.proc_translated"); err == nil && strings.TrimSpace(v) == "1" {
+		return NextStep{}, false
+	}
+	return NextStep{
+		Title: "This devshell has no Intel Mac build",
+		Text:  "Your checkout was not changed. Run factory-setup again with --components kindex,factory,agents, which installs Kindex and Kinbase without Nix, or keep an older devshell with --tooling-devshell-ref.",
+	}, true
 }
 
 func (*preflightStep) Apply(context.Context, *Env) error { return nil }

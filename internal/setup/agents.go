@@ -290,9 +290,8 @@ func mcpServers(o Options) []MCPServer {
 		servers = devshellMCPServers(o)
 	}
 	if kindexReady(o) {
-		// The kindex component's kindex is at the devshell's newest pin, the
-		// one with the Kinbase tools, so it takes the kindex server even
-		// beside a devshell whose own kindex is older.
+		// The kindex component's kindex takes the kindex server beside a
+		// devshell whose own kindex is no newer.
 		lean := MCPServer{"kindex", o.LocalBin("kin-mcp"), nil}
 		if i := slices.IndexFunc(servers, func(s MCPServer) bool { return s.Name == "kindex" }); i >= 0 {
 			servers[i] = lean

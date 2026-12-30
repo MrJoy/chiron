@@ -67,6 +67,34 @@ func python312(extra map[string]string) map[string]string {
 	return py
 }
 
+// The pinned devshell has no Intel Mac build, so an Intel Mac stops before its
+// checkout moves there. Everyone else, and a ref the person chose, goes on.
+func TestAnIntelMacStopsBeforeItsDevshellMoves(t *testing.T) {
+	older := allComponents()
+	older.DevshellRef = "cef6c1a9fc25e050e3f08e48eaffaace4937bee7"
+	for _, c := range []struct {
+		name, goarch, translated string
+		o                        Options
+		want                     bool
+	}{
+		{"Intel", "amd64", "0", allComponents(), true},
+		{"Apple silicon", "arm64", "0", allComponents(), false},
+		{"Intel program on Apple silicon", "amd64", "1", allComponents(), false},
+		{"without the devshell", "amd64", "0", kindexOptions(), false},
+		{"on an older devshell", "amd64", "0", older, false},
+	} {
+		env := testEnv(t, c.o)
+		fakeMachine{"sysctl": {"-n sysctl.proc_translated": c.translated}}.install(t, env)
+		next, got := intelMac(context.Background(), env, "darwin", c.goarch)
+		if got != c.want {
+			t.Errorf("%s: stopped = %v, want %v", c.name, got, c.want)
+		}
+		if got && !strings.Contains(next.Text, "--components kindex") {
+			t.Errorf("%s: no way forward in %q", c.name, next.Text)
+		}
+	}
+}
+
 func TestPreflightNamesEveryMissingBuildToolAtOnce(t *testing.T) {
 	env := testEnv(t, kindexOptions())
 	fakeMachine{"git": nil, "curl": nil, "bash": nil, "apt-get": nil}.install(t, env)

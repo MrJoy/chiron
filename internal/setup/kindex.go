@@ -16,8 +16,8 @@ import (
 // Keep these at the pins in wandercom/tooling-devshell's flake.nix (its
 // kindex and kinbase packages), so both routes run the same code.
 const (
-	PinnedKindexRev  = "75dde5adcd6b11759427e339009327b8d574fb30" // kindex 0.50.1 (the commit its v0.50.1 tag, which the flake pins, points at)
-	PinnedKinbaseRev = "c9267aee54dffa6f907be304bc70fbbe73ea93b3" // kinbase 0.1.2, the flake's kinbase input
+	PinnedKindexRev  = "e0b97fb754924820d9d55a9c477558436dc781c3" // kindex 0.54.3 plus wandercom/kindex#149, which asks Kinbase what stands now
+	PinnedKinbaseRev = "038c72d717c551ceb2b42710c4289cbc04ea42eb" // kinbase main, 2026-12-29: takes its clock from a verified snapshot, and reads .kin notes instead of Kindex's database
 
 	kindexRepoURL  = "https://github.com/wandercom/kindex"
 	kinbaseRepoURL = "https://github.com/wandercom/kinbase"
@@ -55,8 +55,20 @@ func (o Options) KindexVenv() string {
 	return filepath.Join(o.Home, ".local", "share", "wander", "kindex")
 }
 
+// kindexReady reports whether this machine uses the kindex component's Kindex
+// and Kinbase rather than the devshell's. Ones left by an earlier install give
+// way to a devshell at the current pins: only selecting the component updates
+// them, so agents would go on using the old pair beside the new one.
 func kindexReady(o Options) bool {
-	return o.Has(ComponentKindex) || FileContains(o.LocalBin("kin-mcp"), kindexMarker)
+	if o.Has(ComponentKindex) {
+		return true
+	}
+	if !FileContains(o.LocalBin("kin-mcp"), kindexMarker) {
+		return false
+	}
+	atPins := FileContains(o.LocalBin("kin-mcp"), "(kindex "+shortRef(PinnedKindexRev)+")") &&
+		FileContains(o.LocalBin("kinbase"), "(kinbase "+shortRef(PinnedKinbaseRev)+")")
+	return atPins || !FileContains(filepath.Join(o.DevshellDir(), "flake.nix"), PinnedKinbaseRev)
 }
 
 // cargoFor finds a cargo that runs, at Rust 1.minor or newer (0 for any),
