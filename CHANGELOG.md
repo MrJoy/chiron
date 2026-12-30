@@ -66,6 +66,8 @@ public API is still pre-1.0.
   Transmogrifier commands. That devshell has no Intel Mac build, so setup stops on an Intel Mac
   before moving its checkout and says what to run instead. Kindex and Kinbase from an earlier
   `--components kindex` give way to that devshell unless they are at its pins.
+- `factory-setup` clones the Factory of 2026-12-30 instead of the one of 2026-11-16. Its roles write
+  and challenge the contract themselves.
 - `factory receipts` also needs the names of the steps that run the tests, because a job is green
   when it skipped them. **`jobs` maps each job to its steps now**, such as
   `{"unit": ["Run the tests"]}`, and a list of jobs is refused. A step that was skipped, failed or
@@ -93,6 +95,13 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- `factory resume RUN --seat orchestrator` works from the `factory` command. Only
+  `harness/run_record.py` took `--seat`.
+- When an Orchestrator ends or a run's session is gone, the restart command that the Validator is
+  given reaches the Factory that holds the run. It always said `factory`, which on a machine that
+  `factory-setup` prepared is the devshell's, and that one can't read a run a checkout started.
+- `/build` and the Validator's prompt call Factory's own Python. They called `python`, which a Mac
+  doesn't have by default.
 - `factory receipts` works with Python and a copy of Factory alone, as its setup says. It passed
   `--check` and then ended at its first question to GitHub, for want of the `jsonschema` package.
 - A copy of Factory that another account owns, such as one that root installed, knows its own
