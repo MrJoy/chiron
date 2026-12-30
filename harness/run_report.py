@@ -116,7 +116,7 @@ def _opened(root: Path, name: str, folder: bool = False) -> Iterator[int]:
         os.close(held)
 
 
-def _contents(root: Path, name: str) -> str | None:
+def _read_bytes(root: Path, name: str) -> bytes | None:
     """One regular file of the run, or None if there is none."""
 
     try:
@@ -124,12 +124,20 @@ def _contents(root: Path, name: str) -> str | None:
             if not stat.S_ISREG(os.fstat(found).st_mode):
                 raise OSError
             with open(found, "rb", closefd=False) as stream:
-                return stream.read().decode("utf-8")
+                return stream.read()
     except FileNotFoundError:
         return None
     except OSError:
         raise Unreported("unreadable: " + name) from None
     except ValueError:
+        raise Unreported("invalid: " + name) from None
+
+
+def _contents(root: Path, name: str) -> str | None:
+    content = _read_bytes(root, name)
+    try:
+        return content.decode("utf-8") if content is not None else None
+    except UnicodeDecodeError:
         raise Unreported("invalid: " + name) from None
 
 
@@ -364,16 +372,16 @@ def inspect(root: Path) -> Row:
         "paths": sorted(paths), "stopped": stopped, "check": check}
 
 
-def _sessions(run: str, seat: str, content: str) -> tuple[dict[str, Row], str | None]:
+def _sessions(run: str, seat: str, content: bytes) -> tuple[dict[str, Row], str | None]:
     """Each session's newest report and its questions, and why that may not be everything."""
 
     sessions: dict[str, Row] = {}
-    *lines, rest = content.split("\n")
-    # A last line without its newline is still being written. It may be a question.
+    # The writer may be partway through a UTF-8 character in the last line.
+    *lines, rest = content.split(b"\n")
     why = "unfinished" if rest else None
     for number, line in enumerate(lines, 1):
         try:
-            row = _object(line)
+            row = _object(line.decode("utf-8"))
             session, at = text(row["session_id"]), stamp(moment(row["ts"]))
             event, kind = text(row["event"]), row.get("notification_type")
         except BAD:
@@ -404,7 +412,7 @@ def seats(root: Path) -> list[Row]:
     for seat, name in sorted(journals.items()):
         sessions: dict[str, Row] = {}
         try:
-            content = _contents(root, name)
+            content = _read_bytes(root, name)
             if content is None:
                 continue
             sessions, why = _sessions(root.name, seat, content)
