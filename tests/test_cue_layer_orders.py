@@ -86,7 +86,16 @@ def test_combined_import_never_loses_its_observation(policy, binding, present):
 
 
 @pytest.mark.parametrize(
-    "clause", ["type, { glow }", "type, * as lamps", "type { glow }", "type Lamp"]
+    "clause",
+    [
+        "cue, * as lamps",
+        "type, { glow }",
+        "type, * as lamps",
+        "type { glow }",
+        "type Lamp",
+        "type * as lamps",
+        "type",
+    ],
 )
 def test_combined_and_type_only_imports_keep_the_quoted_span(policy, clause):
     data = source(clause)
@@ -96,8 +105,9 @@ def test_combined_and_type_only_imports_keep_the_quoted_span(policy, clause):
     assert literal_edges_complete(data, tsx=False, specifiers={span["start_byte"]: SPEC})
 
 
-def test_missing_clause_after_comma_cannot_claim_lexical_coverage():
-    data = source("type,")
+@pytest.mark.parametrize("binding", ["cue", "type"])
+def test_missing_clause_after_comma_cannot_claim_lexical_coverage(binding):
+    data = source(binding + ",")
     assert list(edges(data, tsx=False)) == []
     assert not literal_edges_complete(data, tsx=False, specifiers={})
 
@@ -117,6 +127,28 @@ def check_inherited(before, after, policy):
 
 def test_binding_rename_cannot_resolve_either_parent(policy):
     check_inherited(inventory("cue"), inventory("type"), policy)
+
+
+@pytest.mark.parametrize("binding", ["cue", "type"])
+def test_four_files_count_both_importing_parents(policy, binding):
+    check_report(inventory(binding), policy)
+
+
+@pytest.mark.parametrize("binding", ["cue", "type"])
+def test_same_target_in_one_parent_keeps_both_occurrences(policy, binding):
+    # A surviving ordinary import could hide the dropped combined import.
+    ordinary = source("{ glow as spark }")
+    before = {LIGHT: LEAF, RISE: ordinary + source("cue, { glow }")}
+    data = ordinary + source(binding + ", { glow }")
+    after = {LIGHT: LEAF, RISE: data}
+    spans = [specifier_span(data, SPEC, occurrence=i) for i in range(2)]
+    assert list(edges(data, tsx=False)) == [("import", SPEC, span) for span in spans]
+    (relationship,) = comparison(before, after, policy)["differential"]
+    assert relationship["identity"]["source_path"] == RISE
+    assert relationship["identity"]["target"] == "path:" + LIGHT
+    assert relationship["identity"]["edge_kind"] == "import"
+    assert relationship["status"] == "inherited"
+    assert relationship["base_occurrences"] == relationship["head_occurrences"] == 2
 
 
 @pytest.mark.parametrize("seed", range(10))
