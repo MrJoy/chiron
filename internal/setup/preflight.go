@@ -2,6 +2,9 @@ package setup
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -41,8 +44,9 @@ func (s *preflightStep) Check(ctx context.Context, env *Env) (Status, string, er
 	if len(gaps) == 0 {
 		return StatusDone, runtime.GOOS + "/" + runtime.GOARCH, nil
 	}
-	s.next = installGaps(env, gaps, runtime.GOOS)
-	return StatusBlocked, "missing " + strings.Join(gapNames(gaps), ", ") + " (" + strings.Join(s.next.Cmds, "; ") + ")", nil
+	var detail string
+	s.next, detail = installGaps(env, gaps, runtime.GOOS)
+	return StatusBlocked, detail, nil
 }
 
 // intelMac stops an Intel Mac before its devshell checkout moves to a pin that
@@ -72,25 +76,62 @@ func gapNames(gaps []toolGap) []string {
 	return names
 }
 
-// installGaps is the next step that installs every gap at once: the macOS
-// commands, or one apt or dnf line.
-func installGaps(env *Env, gaps []toolGap, goos string) NextStep {
+// installGaps builds the next step and the blocked detail shown before it.
+func installGaps(env *Env, gaps []toolGap, goos string) (NextStep, string) {
 	var cmds, apt, dnf []string
+	needsBrew := false
 	for _, g := range gaps {
 		if g.macCmd != "" && !slices.Contains(cmds, g.macCmd) {
 			cmds = append(cmds, g.macCmd)
+			needsBrew = needsBrew || strings.HasPrefix(g.macCmd, "brew ")
 		}
 		apt, dnf = appendNew(apt, g.apt...), appendNew(dnf, g.dnf...)
 	}
 	next := NextStep{Title: "Install the tools this machine is missing", Text: "Missing: " + listed(gapNames(gaps)) + "."}
+	detail := "missing " + strings.Join(gapNames(gaps), ", ")
 	if goos == "darwin" {
 		next.Cmds = cmds
+		if needsBrew && !hasBrew(env) {
+			const hint = " Homebrew comes first: https://brew.sh."
+			next.Text += hint
+			detail += "." + hint
+		}
 	} else if cmd := linuxInstall(env, apt, dnf); cmd != "" {
 		next.Cmds = []string{cmd}
 	} else {
 		next.Text += " Install them with your package manager."
 	}
-	return next
+	return next, detail + " (" + strings.Join(next.Cmds, "; ") + ")"
+}
+
+func hasBrew(env *Env) bool {
+	if _, err := env.lookPath("brew"); err == nil {
+		return true
+	}
+	// Keep the fallback order in sync with Env.Have, but continue past
+	// directories named brew so they cannot hide a later executable.
+	dirs := env.searchDirs
+	if dirs == nil {
+		dirs = append([]string{
+			"/nix/var/nix/profiles/default/bin",
+			filepath.Join(env.Opts.Home, ".nix-profile", "bin"),
+			"/opt/homebrew/bin",
+			"/usr/local/bin",
+			filepath.Join(env.Opts.Home, ".local", "bin"),
+		}, rustDirs(env.Opts.Home)...)
+	}
+	for _, dir := range dirs {
+		path := filepath.Join(dir, "brew")
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		// An execute bit for another user does not make brew usable by us.
+		if _, err := exec.LookPath(path); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *preflightStep) gaps(ctx context.Context, env *Env, goos string) []toolGap {
