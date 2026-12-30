@@ -231,7 +231,7 @@ def _loader_checks(layout: Layout) -> list[Check]:
 
 def _kindex_version(output: str) -> tuple[int, ...] | None:
     """Require an identifiable version that agrees with lane_kindex._version."""
-    versions = re.findall(r"([0-9]+)\.([0-9]+)\.([0-9]+)", output)
+    versions = re.findall(r"(\d+)\.(\d+)\.(\d+)", output)
     if len(versions) != 1:
         return None
     number = re.escape(".".join(versions[0]))

@@ -14,8 +14,6 @@ from tempfile import TemporaryDirectory
 from scripts.install import (
     COMMANDS,
     Layout,
-    _require_kindex,
-    _require_tmux,
     doctor,
     install,
     render_loader,
@@ -126,6 +124,8 @@ class LaneProbeTests(InstallerFixture):
 
     def test_missing_kindex_blocks_launch(self):
         (self.bin / "kindex-lite").unlink()
+        # A missing optional tool must not mask the required server failure.
+        (self.bin / "claude").unlink()
         self.blocked("kindex")
 
     def test_minimum_version_ready(self):
@@ -195,7 +195,7 @@ class LaneProbeTests(InstallerFixture):
                 path = self.bin / name
                 path.unlink()
                 try:
-                    self.ready(warnings=(name,))
+                    self.ready(make=True, warnings=(name,))
                 finally:
                     executable(path, "exit 0")
 
@@ -266,26 +266,6 @@ class LaneProbeTests(InstallerFixture):
                 self.assertEqual(result.returncode, 1, result)
                 self.assertIn("doctor: NOT READY", result.stdout)
                 self.assertIn("unset FACTORY_DOCTOR_TIMEOUT_SECONDS", result.stdout)
-
-    def test_generated_version_banners(self):
-        for minor in range(100):
-            for patch in (0, 1, 99):
-                version = f"0.{minor}.{patch}"
-                banner = f"kin {version} (Kindex)".encode()
-                if minor < 48:
-                    with self.assertRaises(ValueError):
-                        _require_kindex(banner)
-                else:
-                    self.assertEqual(_require_kindex(banner), version)
-                with self.assertRaises(ValueError):
-                    _require_kindex(b"runtime 0.1.0\n" + banner)
-                with self.assertRaises(ValueError):
-                    _require_tmux(banner)
-                _require_tmux(f"tmux {minor}.{patch}a".encode())
-        for byte in range(256):
-            for parse in (_require_kindex, _require_tmux):
-                with self.assertRaises(ValueError):
-                    parse(bytes([byte]) + b"\x00")
 
     def test_probe_deadlines(self):
         # Supply the subprocess timeout at the probe boundary without waiting on a clock.
@@ -553,9 +533,37 @@ class DoctorTests(unittest.TestCase):
                 self.assertIn(value, checks)
                 self.assertIn("0.48", fixes)
 
+    def test_generated_version_banners(self):
+        def verify(kin, tmux, failures, version=None):
+            def probe(path, option, timeout):
+                return {"--version": kin, "--help": b"", "-V": tmux}[option]
+
+            checks = doctor(self.layout, self.env["PATH"], probe=probe, env=self.env)
+            output, ready = report(checks)
+            self.assertEqual(ready, not failures, output)
+            self.assertEqual({c.name for c in checks if c.status == "fail"}, failures, output)
+            if version:
+                self.assertIn(version, next(c.detail for c in checks if c.name == "kindex"))
+
+        for minor in range(100):
+            for patch in (0, 1, 99):
+                version = f"0.{minor}.{patch}"
+                banner = f"kin {version} (Kindex)".encode()
+                with self.subTest(version=version):
+                    tmux = f"tmux {minor}.{patch}a".encode()
+                    if minor < 48:
+                        verify(banner, tmux, {"kindex"})
+                    else:
+                        verify(banner, tmux, set(), version)
+                    verify(b"runtime 0.1.0\n" + banner, banner, {"kindex", "tmux"})
+        for byte in range(256):
+            invalid = bytes([byte]) + b"\x00"
+            with self.subTest(byte=byte):
+                verify(invalid, invalid, {"kindex", "tmux"})
+
     def test_conflicting_version_output_cannot_establish_readiness(self):
         for first, second in (("0.48.1", "0.47.9"), ("0.47.9", "0.48.1"),
-                              ("0.48.1", "0.49.0")):
+                              ("0.48.1", "0.49.0"), ("０.４７.９９", "0.49.0")):
             for separator in (" ", "\n", " / "):
                 with self.subTest(first=first, second=second, separator=separator):
                     self.tool("kin", f"kin {first}{separator}kin {second}")
