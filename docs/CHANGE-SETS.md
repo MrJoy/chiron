@@ -37,6 +37,11 @@ exactly. A new pin clears that member's readiness. An interface change
 also marks every other review stale, even outside the dependency chain.
 An unrelated change cannot clear a peer's stale flag.
 
+Use nonblank strings for both changed paths and interface declarations.
+Separate components with a single forward slash. Absolute paths, drive
+prefixes, backslashes, NULs, trailing slashes and `.` or `..` components
+raise `ValueError`. Pass a collection of paths even for a single change.
+
 Give members in the same repository the same `repository` identifier.
 Omitting it places them in the shared `"default"` repository. A change
 matches any interface declared in the advancing member's repository,
@@ -55,6 +60,13 @@ the latest snapshot. A mismatched generation or commit raises `ValueError`,
 even if only a peer moved. Recording a review preserves the generation so
 other results from the same assessment round can still arrive. Never
 substitute the latest generation for the one the reviewer saw.
+
+Record one terminal result per member per generation. The initial flags
+and results carried over from an earlier generation are starting values.
+The first result for a member in this generation replaces those values.
+An identical retry has no effect. A conflicting retry raises `ValueError`.
+To change a terminal decision, wait for a new generation after a pin
+change. Serialize updates against the latest snapshot.
 
 The caller owns storage and review evidence. This in-memory record grants
 no merge authority and performs no Git or provider operations.

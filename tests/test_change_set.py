@@ -112,3 +112,33 @@ class ChangeSetTests(unittest.TestCase):
         for owner in ("missing", "three"):
             with self.subTest(owner=owner), self.assertRaises(ValueError):
                 group.advance("two", A, [], interfaces={owner: ()})
+
+    def test_conflicting_retry_cannot_replace_terminal_result(self) -> None:
+        generation = self.group.generation
+        for result in (False, True):
+            with self.subTest(result=result):
+                current = self.group.record_review("api", A, generation=generation, ready=result)
+                retry = current.record_review("api", A, generation=generation, ready=result)
+                self.assertEqual(retry.ready, result)
+                with self.assertRaises(ValueError):
+                    retry.record_review("api", A, generation=generation, ready=not result)
+                moved = retry.advance("docs", B, ["notes"])
+                moved = moved.record_review("docs", B, generation=moved.generation, ready=True)
+                moved = moved.record_review("api", A, generation=moved.generation, ready=True)
+                self.assertTrue(moved.ready)
+
+    def test_invalid_diff_and_interface_paths(self) -> None:
+        for files in ("schema.json", b"schema.json", [b"schema.json"], [""], [1]):
+            with self.subTest(files=files), self.assertRaises(ValueError):
+                self.group.advance("api", B, files)
+        for path in (
+            b"schema.json", 1, "", " ", "/schema.json", "./schema.json", "a/../schema.json",
+            "a//schema.json", "a/.", "a/", "a\0b", "C:/schema.json", "a\\schema.json",
+        ):
+            with self.subTest(path=path):
+                with self.assertRaises(ValueError):
+                    self.group.advance("api", B, iter(["notes", path]))
+                with self.assertRaises(ValueError):
+                    Member("api", A, interfaces=(path,))
+                with self.assertRaises(ValueError):
+                    self.group.advance("api", B, [], interfaces={"api": (path,)})

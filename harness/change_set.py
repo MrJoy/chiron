@@ -7,6 +7,24 @@ from graphlib import TopologicalSorter
 from uuid import UUID, uuid4
 
 
+def _validated_paths(paths: Iterable[str]) -> set[str]:
+    if isinstance(paths, (str, bytes, bytearray)) or not isinstance(paths, Iterable):
+        raise ValueError("expected a collection of paths")
+    result = set()
+    for path in paths:
+        if (
+            not isinstance(path, str)
+            or not path.strip()
+            or "\x00" in path
+            or "\\" in path
+            or re.match(r"[A-Za-z]:", path)
+            or any(part in ("", ".", "..") for part in path.split("/"))
+        ):
+            raise ValueError("expected a canonical repository-relative path")
+        result.add(path)
+    return result
+
+
 @dataclass(frozen=True)
 class Member:
     name: str
@@ -28,17 +46,20 @@ class Member:
             raise ValueError("expected a full nonzero Git object ID")
         if type(self.ready) is not bool or type(self.stale) is not bool:
             raise ValueError("review flags must be boolean")
-        for paths in (self.depends_on, self.interfaces):
-            if not isinstance(paths, tuple) or any(
-                not isinstance(item, str) or not item.strip() for item in paths
-            ):
-                raise ValueError("expected a tuple of nonempty strings")
+        if not isinstance(self.depends_on, tuple) or any(
+            not isinstance(item, str) or not item.strip() for item in self.depends_on
+        ):
+            raise ValueError("expected a tuple of nonempty strings")
+        if not isinstance(self.interfaces, tuple):
+            raise ValueError("expected a tuple of interface paths")
+        _validated_paths(self.interfaces)
 
 
 @dataclass(frozen=True)
 class ChangeSet:
     members: tuple[Member, ...]
     generation: UUID = field(default_factory=uuid4)
+    _reviewed: frozenset[str] = field(default_factory=frozenset, repr=False)
 
     def __post_init__(self) -> None:
         by_name = {member.name: member for member in self.members}
@@ -72,14 +93,12 @@ class ChangeSet:
         old = self._lookup(name)
         if commit == old.commit:
             raise ValueError("expected a new commit")
-        if isinstance(changed_files, str):
-            raise ValueError("expected a collection of paths")
+        paths = _validated_paths(changed_files)
         declarations = dict(interfaces) if interfaces is not None else {}
         for owner in declarations:
             if self._lookup(owner).repository != old.repository:
                 raise ValueError("cannot update interfaces in another repository")
 
-        paths = set(changed_files)
         members = []
         shared = False
         for member in self.members:
@@ -107,5 +126,13 @@ class ChangeSet:
             raise ValueError("review does not match current generation")
         if commit != old.commit:
             raise ValueError("review does not match pinned commit")
+        if name in self._reviewed:
+            if ready is not old.ready:
+                raise ValueError("conflicting review for this generation")
+            return self
         updated = replace(old, ready=ready, stale=False)
-        return replace(self, members=tuple(updated if m == old else m for m in self.members))
+        return replace(
+            self,
+            members=tuple(updated if m == old else m for m in self.members),
+            _reviewed=self._reviewed | {name},
+        )
