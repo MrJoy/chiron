@@ -220,19 +220,6 @@ def _task(row: dict, completion: str | None) -> tuple[Task, tuple[str, ...]]:
     return replace(task, revision=revision), after
 
 
-def _legacy_renewal(
-    task: Task, revision: str, record: dict, worker: str, branch: str, keep: str | None
-) -> bool:
-    # keeper_source.py:218 at a0c87d7 omitted prerequisites. Only an already
-    # kept run can renew on those terms, never a claim awaiting its first start.
-    if not keep or record.get("keep") != keep:
-        return False
-    if record.get("worker") != worker or record.get("branch") != branch:
-        return False
-    original = replace(task, revision=None)
-    return revision == hashlib.sha256(repr(original).encode()).hexdigest()
-
-
 class FileSource:
     receipts = False
 
@@ -384,11 +371,9 @@ class FileSource:
     ) -> None:
         with self._transaction() as (rows, records, time):
             self._check(rows, records, task_id)
+            if revision and revision != rows[task_id][0].revision:
+                raise Refused("offer-changed")
             record = records.get(task_id, {})
-            task = rows[task_id][0]
-            if revision and revision != task.revision:
-                if not _legacy_renewal(task, revision, record, worker, branch, keep):
-                    raise Refused("offer-changed")
             if record.get("keep") and record["worker"] == worker:
                 self._verified(record, keep or record["keep"])
                 record.update(waiting=False, lease=lease_seconds, until=time + lease_seconds)
