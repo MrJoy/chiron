@@ -77,7 +77,8 @@ def record(root, head, base, *command, code=0, output="", warning=False, cwd=Non
     assert row["hash"] == body_hash(row)
     if before:
         assert row["prev_hash"] == json.loads(before.splitlines()[-1])["hash"]
-    assert row["git_head"] == row["head_sha"] == head
+    assert row["git_head"] == head
+    assert row["head_sha"] == head
     assert row["base_sha"] == (None if warning else base)
     return row
 
@@ -170,7 +171,27 @@ def test_unborn_head_and_omitted_base(tmp_path):
     root = tmp_path / "empty"
     root.mkdir()
     git(root, "init", "-q")
-    unknown(record(root, "none", None, "true"))
+    unknown(record(root, "none", None, "bash", "-c", "echo ran; exit 23",
+                   code=23, output="ran\n"))
+
+
+@pytest.mark.parametrize("kind", ["dangling", "tree", "replaced"])
+def test_unavailable_starting_commit_stays_unknown_after_head_repair(repo, kind):
+    """Neither a full ID, a replacement nor the repaired HEAD proves a starting commit."""
+    root, commit = repo
+    branch = git(root, "symbolic-ref", "HEAD")
+    target = git(root, "rev-parse", "HEAD^{tree}") if kind == "tree" else "f" * len(commit)
+    if kind == "replaced":
+        git(root, "update-ref", f"refs/replace/{target}", commit)
+        assert git(root, "cat-file", "-t", target) == "commit"
+    # Git's normal checkout refuses to create a broken detached HEAD.
+    (root / ".git" / "HEAD").write_text(target + "\n")
+    assert git(root, "rev-parse", "HEAD") == target
+
+    command = 'git symbolic-ref HEAD "$1" || exit 1; echo ran; echo failed >&2; exit 23'
+    unknown(record(root, "none", None, "bash", "-c", command, "_", branch,
+                   code=23, output="ran\nfailed\n"))
+    assert git(root, "rev-parse", "HEAD") == commit
 
 
 @pytest.mark.parametrize("kind", ["unset", "empty", "ref", "short", "upper", "missing", "tree"])
