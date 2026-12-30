@@ -66,7 +66,10 @@ def record(workspace, *command, code=0, output="", warning=False):
         ["bash", str(WRITER), *command], cwd=work, env=env, capture_output=True, text=True
     )
     assert result.returncode == code, result.stderr
-    assert ("base comparison failed" in result.stderr) == warning, result.stderr
+    if warning:
+        assert result.stderr.strip(), "expected a warning on stderr"
+    else:
+        assert result.stderr == ""
     after = chain.read_bytes()
     assert after.startswith(before)
     [line] = after[len(before):].splitlines()
@@ -102,6 +105,26 @@ def test_clean_then_omitted_base_appends_in_default_directory(repo):
     del env["HARNESS_BASE_SHA"]
     (work / "extra").touch()
     check_evidence(record(repo, "false", code=1), head)
+
+
+def test_b4_failed_command_and_recovery_keep_distinct_chained_evidence(repo):
+    work, env = repo
+    base = env["HARNESS_BASE_SHA"]
+    (work / "added").touch()
+    head = commit(repo)
+    failed = record(
+        repo, "bash", "-c", 'echo "$1"; echo error >&2; touch leftover; exit 17',
+        "fixture", "two words", code=17, output="two words\nerror\n",
+    )
+    check_evidence(failed, head, base, ["added", "leftover"])
+
+    env["HARNESS_BASE_SHA"] = head
+    recovered = record(repo, "rm", "leftover")
+    check_evidence(recovered, head, head, [])
+    assert not (work / "leftover").exists()
+    assert failed["id"] != recovered["id"]
+    first_log = Path(env["HARNESS_DIR"]) / "receipts" / f"{failed['id']}.log"
+    assert first_log.read_bytes() == b"two words\nerror\n"
 
 
 def test_append_preserves_legacy_receipt(repo):

@@ -7856,25 +7856,3 @@ def test_inject_oracle_leak_refusal_names_what_matched(tmp_path: Path) -> None:
     )
     shutil.rmtree(plain)
     assert r.returncode == 80 and "Matched: test_refund_twice\n" in r.stderr, r.stderr
-
-
-def test_b4_failed_command_and_recovery_keep_distinct_chained_evidence():
-    """B4 BASE-RECEIPT.md requires both logs and the original failed row after retry."""
-    from tests.test_base_receipt import ReceiptCase
-
-    case = ReceiptCase()
-    try:
-        case.setUp()
-        case.env["HARNESS_DIR"] = "evidence"
-        failed = case.record(
-            case.base, "bash", "-c", 'echo "$1"; echo error >&2; touch leftover; exit 17',
-            "fixture", "two words", code=17, output="two words\nerror\n",
-        )
-        recovered = case.record(case.head, "rm", "leftover")
-        case.assertNotEqual(failed["id"], recovered["id"])
-        first_log = case.repo / "evidence/receipts" / f"{failed['id']}.log"
-        case.assertEqual(first_log.read_bytes(), b"two words\nerror\n")
-        case.known(failed, case.base, ["added", "leftover"])
-        case.known(recovered, case.head, [])
-    finally:
-        case.doCleanups()
