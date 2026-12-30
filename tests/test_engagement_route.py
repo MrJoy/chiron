@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from factory_core import engagement as eng
 
 HARNESS = Path(__file__).resolve().parents[1] / "harness"
@@ -226,16 +228,19 @@ def assert_refused(result: subprocess.CompletedProcess[str]) -> None:
     assert result.returncode == 70, (result.stdout, result.stderr)
     assert not result.stdout.strip()
     assert result.stderr.strip()
+    assert "proceeded" not in result.stderr
 
 
-def test_retry_cannot_append_to_an_interrupted_announcement(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prior", [b"", HISTORY], ids=["first-entry", "after-history"])
+def test_retry_cannot_append_to_an_interrupted_announcement(tmp_path: Path, prior: bytes) -> None:
+    """F-chiron-259-1 regression: even a fragment with no prior rows blocks retry."""
     root = run_root(tmp_path, "interactive")
     path = root / "registers" / "side-effects.jsonl"
     path.parent.mkdir()
-    path.write_bytes(HISTORY)
-    damaged = HISTORY + b'{"action":"p'
+    path.write_bytes(prior)
+    damaged = prior + b'{"action":"p'
 
-    assert_refused(announce(root, limit=len(HISTORY) + 12))
+    assert_refused(announce(root, limit=len(prior) + 12))
     assert path.read_bytes() == damaged
 
     assert_refused(announce(root))
@@ -252,34 +257,39 @@ def test_valid_json_without_a_final_newline_still_blocks_announcement(tmp_path: 
     assert path.read_bytes() == unterminated
 
 
-def test_announcement_requires_exclusive_access(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prior", [b"", HISTORY], ids=["empty", "complete"])
+@pytest.mark.parametrize("lock", [fcntl.LOCK_SH, fcntl.LOCK_EX], ids=["reader", "writer"])
+def test_announcement_requires_exclusive_access(tmp_path: Path, prior: bytes, lock: int) -> None:
+    """F-chiron-259-1: an empty file must not bypass a competing lock."""
     root = run_root(tmp_path, "interactive")
     path = root / "registers" / "side-effects.jsonl"
     path.parent.mkdir()
-    path.write_bytes(HISTORY)
-    for lock in (fcntl.LOCK_SH, fcntl.LOCK_EX):
-        with path.open("r+b") as held:
-            fcntl.flock(held, lock)
-            assert_refused(announce(root))
-        assert path.read_bytes() == HISTORY
+    path.write_bytes(prior)
+    with path.open("r+b") as held:
+        fcntl.flock(held, lock)
+        assert_refused(announce(root))
+    assert path.read_bytes() == prior
 
 
-def test_empty_and_complete_registers_gain_one_readable_announcement(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prior", [b"", HISTORY], ids=["empty", "complete"])
+def test_empty_and_complete_registers_gain_one_readable_announcement(
+    tmp_path: Path, prior: bytes
+) -> None:
     root = run_root(tmp_path, "interactive")
     path = root / "registers" / "side-effects.jsonl"
     path.parent.mkdir()
-    for prior in (b"", HISTORY):
-        path.write_bytes(prior)
-        result = announce(root)
-        assert result.returncode == 0, result.stderr
-        decision = json.loads(result.stdout)
-        assert decision["action"] == "publish demo"
-        assert decision["disposition"] == "proceeded"
-        contents = path.read_bytes()
-        assert contents.startswith(prior)
-        line, end = contents[len(prior) :].split(b"\n")
-        assert end == b""
-        assert json.loads(line) == decision
+    path.write_bytes(prior)
+    result = announce(root)
+    assert result.returncode == 0, result.stderr
+    decision = json.loads(result.stdout)
+    assert decision["action"] == "publish demo"
+    assert decision["disposition"] == "proceeded"
+    assert decision["engagement"] == "interactive"
+    contents = path.read_bytes()
+    assert contents.startswith(prior)
+    line, end = contents[len(prior) :].split(b"\n")
+    assert end == b""
+    assert json.loads(line) == decision
 
 
 def test_busy_assumptions_register_still_records_the_decision(tmp_path: Path) -> None:
