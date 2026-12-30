@@ -102,8 +102,8 @@ const (
 	PinnedDevshellRev = "d30f398d13eac339e4b14d8c03b12a65360e6b4f"
 	// wandercom/chiron, 2026-12-30 (#294): Factory 0.8.31. Its roles write and challenge the
 	// contract themselves, so /build does without constrain, pact and transmogrifier, which the
-	// pinned devshell no longer has. #294 also made `factory resume --seat` work.
-	PinnedFactoryRev = "5a0433c81b21aa2009970d3c7b57c9317f882106"
+	// pinned devshell no longer has.
+	PinnedFactoryRev = "8463cdae1bbe2bf288643caafac6726ebf66a55a"
 )
 
 // Has reports whether a component was selected.
