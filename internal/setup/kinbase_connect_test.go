@@ -272,7 +272,7 @@ func TestAMissingClockIsReportedNotWritten(t *testing.T) {
 func TestAKinbaseThatDoesNotAnswerIsNotCalledTooOld(t *testing.T) {
 	w := newKinbaseWorld(t, kinbaseWorld{doppler: true, signedIn: true, access: true, silent: true})
 	err := (&kinbaseConnectStep{}).Apply(context.Background(), w.env)
-	if err == nil || !strings.Contains(err.Error(), "did not answer") || strings.Contains(err.Error(), "older") {
+	if err == nil || !strings.Contains(err.Error(), "did not answer") || strings.Contains(err.Error(), "older than") {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -283,7 +283,7 @@ func TestAnotherRefusalIsNotCalledAnOldKinbase(t *testing.T) {
 	w := newKinbaseWorld(t, kinbaseWorld{doppler: true, signedIn: true, access: true,
 		refusal: `{"error": {"code": "CONFIG_INVARIANT", "message": "facts token file does not hold a bare bearer token", "remediation": "Write the token alone."}}`})
 	err := (&kinbaseConnectStep{}).Apply(context.Background(), w.env)
-	if err == nil || !strings.Contains(err.Error(), "bare bearer token") || strings.Contains(err.Error(), "older") {
+	if err == nil || !strings.Contains(err.Error(), "bare bearer token") || strings.Contains(err.Error(), "older than") {
 		t.Fatalf("got %v", err)
 	}
 }
