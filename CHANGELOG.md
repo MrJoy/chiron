@@ -95,6 +95,10 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- `factory resume RUN --seat orchestrator`, the command the Validator is told to run when the
+  Orchestrator ends, works from the `factory` command. Only `harness/run_record.py` took `--seat`.
+- `/build` checks a contract file with the Factory's own Python. It called `python`, which a Mac
+  doesn't have by default.
 - `factory receipts` works with Python and a copy of Factory alone, as its setup says. It passed
   `--check` and then ended at its first question to GitHub, for want of the `jsonschema` package.
 - A copy of Factory that another account owns, such as one that root installed, knows its own

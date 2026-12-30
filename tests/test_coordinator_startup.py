@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from factory_runtime import cli
 from harness import run_record
 
 _RUN = subprocess.run  # tests below replace subprocess.run; reading a launcher is not a seat
@@ -949,6 +950,21 @@ def test_a_restarted_orchestrator_that_fails_closes_only_its_window(launch, monk
     notice = json.loads((root / "validator/inbox.jsonl").read_text().splitlines()[-1])["text"]
     assert "the run's session and lanes are untouched" in notice
     assert notice.endswith("--seat orchestrator")
+
+
+@pytest.mark.parametrize("seat", [[], ["--seat", "orchestrator"]])
+def test_factory_resume_passes_the_seat_to_restart(tmp_path, monkeypatch, seat):
+    """The host's notices tell the Validator to run `factory resume RUN --seat orchestrator`."""
+    class Started(Exception):
+        pass
+
+    def execv(program, argv):
+        raise Started(argv[2:])
+
+    monkeypatch.setattr(cli.os, "execv", execv)
+    with pytest.raises(Started) as started:
+        cli.main(["resume", "task", "--runs", str(tmp_path), *seat])
+    assert started.value.args[0] == ["resume", "--runs", str(tmp_path), "--run", "task", *seat]
 
 
 def test_a_long_operator_path_still_starts_every_seat(launch, monkeypatch):
