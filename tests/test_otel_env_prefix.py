@@ -33,6 +33,9 @@ import pytest
 from harness import run_record
 from tests.otel_observe import apply_env, base_env, git_repo, stop_watchers, write_executable
 
+# CI selects this module explicitly. Include the prerequisites for those same seats.
+from tests.test_install import DoctorTests as DoctorTests
+
 REPO = Path(__file__).resolve().parents[1]
 HARNESS = REPO / "harness"
 SYSTEM_ENV = "/usr/bin/env"
@@ -116,10 +119,13 @@ def _assert_child(got: dict[str, bytes], user_id: str) -> None:
     assert SENTINEL not in got, got.get(SENTINEL)
 
 
-def _run(argv: list[str], env: dict[str, str], out: Path) -> dict[str, bytes]:
+def _run(
+    argv: list[str], env: dict[str, str], out: Path, *, cwd: Path | None = None
+) -> dict[str, bytes]:
     out.mkdir(parents=True, exist_ok=True)
     result = subprocess.run(
         argv,
+        cwd=cwd,
         env=env,
         capture_output=True,
         timeout=10,
@@ -443,6 +449,19 @@ def test_seat_prefix_delivers_header_bytes(
     is the recorded ``-e`` values plus the ambient sentinels.
     """
 
+    _check_seats(headers, tmp_path, monkeypatch)
+
+
+def test_seats_keep_relative_kindex_override(tmp_path, monkeypatch):
+    """P1. The selected server must survive both environment filtering and a cwd change."""
+    server = tmp_path.resolve() / "selected tools" / "kindex-lite"
+    server.parent.mkdir()
+    write_executable(server, "#!/bin/sh\nexit 0\n")
+    monkeypatch.setenv("FACTORY_KINDEX_LITE_BIN", os.path.relpath(server))
+    _check_seats(_HEADER_VALUES[0], tmp_path, monkeypatch, server)
+
+
+def _check_seats(headers, tmp_path, monkeypatch, server=None):
     _system_env()
     layout = _seat_layout(tmp_path)
     home = layout["home"]
@@ -470,7 +489,7 @@ def test_seat_prefix_delivers_header_bytes(
         "out.mkdir(parents=True, exist_ok=True)\n"
         "for key, value in os.environb.items():\n"
         "    if key.startswith(b'FACTORY_OTEL') or key in "
-        "(b'FACTORY_ENV_PREFIX_SENTINEL', b'GH_TOKEN'):\n"
+        "(b'FACTORY_ENV_PREFIX_SENTINEL', b'GH_TOKEN', b'FACTORY_KINDEX_LITE_BIN'):\n"
         "        (out / key.decode('ascii')).write_bytes(value)\n",
         encoding="utf-8",
     )
@@ -499,8 +518,10 @@ def test_seat_prefix_delivers_header_bytes(
                 assert "seat-credential-sentinel" not in content
                 pane = _pane(home, tmp_path / "pane", list(pairs))
                 pane["FACTORY_OTEL_AMBIENT_SENTINEL"] = SENTINEL_VALUE
-                got = _run(segment[1:], pane, child / role)
+                got = _run(segment[1:], pane, child / role, cwd=root / role)
                 _assert_child(got, headers)
+                if server is not None:
+                    assert got.get("FACTORY_KINDEX_LITE_BIN") == os.fsencode(server), role
                 assert "FACTORY_OTEL_AMBIENT_SENTINEL" not in got
                 if role == "validator":
                     assert got.get("GH_TOKEN") == b"seat-credential-sentinel"
