@@ -13,20 +13,28 @@ SUBJECT = digest_obj({"candidate": "alpha"})
 
 def _passing_item(item_id: str, recorded_at: int) -> ChecklistItemResult:
     # Bind the canonical ID and both observation fields independently of the verifier.
+    detail = f"All samples matched for {item_id}"
     body = {
         "checklist_item_id": item_id,
         "subject_digest": SUBJECT,
         "passed": True,
-        "detail": "All samples matched",
+        "detail": detail,
         "recorded_at": recorded_at,
     }
     return ChecklistItemResult(
         id=item_id,
         passed=True,
-        detail="All samples matched",
+        detail=detail,
         recorded_at=recorded_at,
         evidence=EvidenceIntegrity(body=body, claimed_digest=digest_obj(body)),
     )
+
+
+def test_serialized_result_preserves_observation_detail_and_timestamp() -> None:
+    result = _passing_item("checks", 17).to_dict()
+
+    assert result["detail"] == "All samples matched for checks"
+    assert result["recorded_at"] == 17
 
 
 def test_padded_ids_match_independently_bound_observations() -> None:
@@ -57,6 +65,18 @@ def test_changed_detail_cannot_reuse_evidence() -> None:
 def test_changed_timestamp_cannot_reuse_evidence() -> None:
     changed = replace(_passing_item("build", 11), recorded_at=12)
     _assert_rejected(changed, "checklist-item-evidence-subject-mismatch:build")
+
+
+def test_mixed_report_preserves_valid_credit_and_all_defects() -> None:
+    changed = replace(_passing_item("build", 11), recorded_at=12)
+    results = (changed, _passing_item("checks", 17), _passing_item("extra", 23))
+    report = verify_checklist(("build", "checks", "review"), results, SUBJECT)
+
+    assert report.satisfied is False
+    assert report.satisfied_item_ids == ("checks",)
+    assert "checklist-item-evidence-subject-mismatch:build" in report.integrity_issues
+    assert "checklist-item-missing:review" in report.gaps
+    assert report.reports == ("checklist-item-outside-definition:extra",)
 
 
 def test_wrong_subject_cannot_earn_credit() -> None:
