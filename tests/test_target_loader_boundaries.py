@@ -1,5 +1,6 @@
 """S-chiron-260-1 — version-2 manifest refusals, diagnostics and parsed data."""
 
+import re
 import tomllib
 
 import pytest
@@ -65,8 +66,9 @@ def test_refuses_code_references_and_invalid_adapter_names(
         load_target_manifest_bytes(VALID.replace(original, replacement))
 
 
-def test_required_signature_rejects_whitespace_only_key_id() -> None:
-    manifest = VALID.replace(b"fixture-key", b"   ")
+@pytest.mark.parametrize("key_id", [b"   ", b" \\t "], ids=["spaces", "escaped-tab"])
+def test_required_signature_rejects_whitespace_only_key_id(key_id: bytes) -> None:
+    manifest = VALID.replace(b"fixture-key", key_id)
     with pytest.raises(TargetManifestError, match="no signing key id"):
         load_target_manifest_bytes(manifest, require_signature=True)
 
@@ -81,8 +83,9 @@ def test_schema_error_identifies_source_and_nested_field() -> None:
     source = "fixture-42.toml"
     with pytest.raises(TargetManifestError, match="schema violation") as error:
         load_target_manifest_bytes(manifest, source_label=source)
-    assert source in str(error.value)
-    assert "build/max_attempts" in str(error.value)
+    message = str(error.value)
+    assert source in message
+    assert re.search(r"(?<![\w/-])build/max_attempts(?![\w/-])", message)
 
 
 def test_raw_preserves_complete_manifest_including_grants() -> None:
