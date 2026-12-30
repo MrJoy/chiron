@@ -51,7 +51,10 @@ the diff was empty. After a path
 error, retry with the complete corrected diff in a fresh collection.
 
 Give members in the same repository the same `repository` identifier.
-Omitting it places them in the shared `"default"` repository. A change
+The constructor also accepts `repo=` as shorthand. It supplies the value
+when `repository` is `"default"`. A conflicting nondefault identifier raises
+`ValueError`. Read the result from `member.repository`. Omitting both
+places members in the shared `"default"` repository. A change
 matches any interface declared in the advancing member's repository,
 even when another member owns the declaration. Identical paths in a
 different repository do not trigger invalidation.
@@ -64,7 +67,17 @@ keep their paths. Unknown owners and owners in another repository raise
 path set invalidates peer reviews even with an empty diff. Subsequent
 updates match the replacement paths.
 
-Each pin change creates a new generation. Capture it before assessment
+For the advancing member alone, `interfaces=["contract.json"]` replaces
+its paths and `interfaces=[]` clears them. In this list form a colon
+separates a repository identifier from the path. A foreign prefix raises
+`ValueError` before diff consumption. Use the mapping form for paths
+containing literal colons.
+
+Each pin change creates a new generation. The change set assigns its
+generation to every member in the snapshot, including unchanged peers.
+Reading `member.generation` on that snapshot gives the same UUID as
+`group.generation`. Earlier snapshots retain their original UUID.
+Capture it before assessment
 and return it with the member name, commit and result. Apply results to
 the latest snapshot. A mismatched generation or commit raises `ValueError`,
 even if only a peer moved. Recording a review preserves the generation so

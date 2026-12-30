@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sized
-from dataclasses import dataclass, field, replace
+from dataclasses import InitVar, dataclass, field, replace
 from graphlib import TopologicalSorter
 from uuid import UUID, uuid4
 
@@ -15,19 +15,32 @@ def _validated_paths(paths: Iterable[str]) -> set[str]:
     snapshot = tuple(paths)
     if not snapshot and (isinstance(paths, Iterator) or not isinstance(paths, Sized)):
         raise ValueError("empty or exhausted iterator; supply the complete diff")
-    result = set()
-    for path in snapshot:
-        if (
-            not isinstance(path, str)
-            or not path.strip()
-            or "\x00" in path
-            or "\\" in path
-            or re.match(r"[A-Za-z]:", path)
-            or any(part in ("", ".", "..") for part in path.split("/"))
-        ):
-            raise ValueError("expected a canonical repository-relative path")
-        result.add(path)
-    return result
+    return {_validated_path(path) for path in snapshot}
+
+
+def _validated_path(path: str) -> str:
+    if (
+        not isinstance(path, str)
+        or not path.strip()
+        or "\x00" in path
+        or "\\" in path
+        or re.match(r"[A-Za-z]:", path)
+        or any(part in ("", ".", "..") for part in path.split("/"))
+    ):
+        raise ValueError("expected a canonical repository-relative path")
+    return path
+
+
+def _require_name(value: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("expected a nonblank identifier")
+
+
+def _require_pin(commit: str) -> None:
+    if not isinstance(commit, str) or not re.fullmatch(
+        r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit
+    ) or not commit.strip("0"):
+        raise ValueError("expected a full nonzero Git object ID")
 
 
 @dataclass(frozen=True)
@@ -40,21 +53,23 @@ class Member:
     stale: bool = False
     repository: str = "default"
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.repository, str) or not self.repository.strip():
-            raise ValueError("missing repository")
-        if not isinstance(self.name, str) or not self.name.strip():
-            raise ValueError("missing member name")
-        if not isinstance(self.commit, str) or not re.fullmatch(
-            r"[0-9a-f]{40}(?:[0-9a-f]{24})?", self.commit
-        ) or not self.commit.strip("0"):
-            raise ValueError("expected a full nonzero Git object ID")
+    repo: InitVar[str | None] = field(default=None, kw_only=True)
+    generation: UUID | None = field(default=None, kw_only=True, compare=False)
+
+    def __post_init__(self, repo: str | None) -> None:
+        if repo is not None:
+            if self.repository != "default" and self.repository != repo:
+                raise ValueError("conflicting repository identifiers")
+            object.__setattr__(self, "repository", repo)
+        _require_name(self.repository)
+        _require_name(self.name)
+        _require_pin(self.commit)
         if type(self.ready) is not bool or type(self.stale) is not bool:
             raise ValueError("review flags must be boolean")
-        if not isinstance(self.depends_on, tuple) or any(
-            not isinstance(item, str) or not item.strip() for item in self.depends_on
-        ):
-            raise ValueError("expected a tuple of nonempty strings")
+        if not isinstance(self.depends_on, tuple):
+            raise ValueError("expected a tuple of dependencies")
+        for dependency in self.depends_on:
+            _require_name(dependency)
         if not isinstance(self.interfaces, tuple):
             raise ValueError("expected a tuple of interface paths")
         _validated_paths(self.interfaces)
@@ -89,7 +104,9 @@ class ChangeSet:
             generation = generation_factory()
         if not isinstance(generation, UUID) or generation in _prior:
             raise ValueError("expected a fresh generation UUID")
-        object.__setattr__(self, "members", ordered)
+        # Bind copies so a new round cannot retag a previous snapshot's members.
+        bound = tuple(replace(member, generation=generation) for member in ordered)
+        object.__setattr__(self, "members", bound)
         object.__setattr__(self, "generation", generation)
         object.__setattr__(self, "generation_factory", generation_factory)
         object.__setattr__(self, "_reviewed", _reviewed)
@@ -111,18 +128,38 @@ class ChangeSet:
                 return member
         raise ValueError(f"unknown member: {name}")
 
+    def _declarations(
+        self, old: Member, interfaces: Mapping[str, tuple[str, ...]] | list[str] | None,
+    ) -> dict[str, tuple[str, ...]]:
+        if interfaces is None:
+            return {}
+        if isinstance(interfaces, list):
+            paths = []
+            for entry in interfaces:
+                if not isinstance(entry, str):
+                    raise ValueError("expected an interface path")
+                repository, separator, path = entry.partition(":")
+                if separator and repository != old.repository:
+                    raise ValueError("cannot update interfaces in another repository")
+                paths.append(path if separator else entry)
+            return {old.name: tuple(paths)}
+        if not isinstance(interfaces, Mapping):
+            raise ValueError("expected an owner mapping or a list of paths")
+        declarations = dict(interfaces)
+        for owner in declarations:
+            if self._lookup(owner).repository != old.repository:
+                raise ValueError("cannot update interfaces in another repository")
+        return declarations
+
     def advance(
         self, name: str, commit: str, changed_files: Iterable[str], *,
-        interfaces: Mapping[str, tuple[str, ...]] | None = None,
+        interfaces: Mapping[str, tuple[str, ...]] | list[str] | None = None,
     ) -> "ChangeSet":
         """Repin one member using the complete diff from its previous commit."""
         old = self._lookup(name)
         if commit == old.commit:
             raise ValueError("expected a new commit")
-        declarations = dict(interfaces) if interfaces is not None else {}
-        for owner in declarations:
-            if self._lookup(owner).repository != old.repository:
-                raise ValueError("cannot update interfaces in another repository")
+        declarations = self._declarations(old, interfaces)
 
         members = []
         for member in self.members:
