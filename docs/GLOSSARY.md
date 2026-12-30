@@ -8,8 +8,14 @@ surface links here; a second definition site anywhere scanned is red
 that residual keeps its true defense (fewer surfaces plus the doctrine guard's
 denylist), and nothing makes it impossible — stated, not hidden.
 
-Entry format (machine-parsed): `- **term** — definition. Referent:
-`module.py::symbol` @ sha256:<digest of the symbol's source segment>`.
+Entry format (machine-parsed):
+
+    - **term** — definition. Referent: `module.py::symbol` @ sha256:<digest of the symbol's source segment>
+
+The bold term may wrap across lines. End each definition with its own
+binding and all 64 lowercase hexadecimal digest digits. Quoted examples
+and inline code in the explanation do not supply that binding.
+
 To renew a stale entry: re-read the symbol, update the definition if the
 behavior moved, re-derive the digest.
 
