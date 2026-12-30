@@ -231,7 +231,8 @@ def check(arguments: argparse.Namespace, command: list[str]) -> dict[str, Any]:
     freeze = frozen_freeze(arguments.root, arguments.slot)
     files = pathlib.Path(str(freeze.get("export", {}).get("files_directory", "")))
     selected = test_modules(files, arguments.pattern)
-    modules = sorted(set(selected) | declared_modules(files, strategy_plan.test_module_globs(lines)))
+    globs = strategy_plan.test_module_globs(lines)
+    modules = sorted(set(selected) | declared_modules(files, globs))
     candidate_tree(arguments.tree, arguments.candidate_sha)
     tests, skipped = collected(arguments.tree, command, arguments.timeout_minutes * 60)
     listed = {test["module"] for test in tests}
