@@ -59,6 +59,10 @@ class GlossaryCases(unittest.TestCase):
         self.entries[1] = self.entries[1].split(" Referent:")[0]
         self.check(1)
 
+    def test_empty_definition_without_trailing_space(self):
+        self.entries[1] = "- **second** —"
+        self.check(1)
+
     def test_prose(self):
         self.entries.insert(1, "See **second** for another example.")
         self.check(0)

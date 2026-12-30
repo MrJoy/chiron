@@ -36,7 +36,7 @@ _ENTRY = re.compile(
     r"Referent: `(?P<module>[\w/\.]+)::(?P<symbol>\w+)` @ (?P<digest>sha256:[0-9a-f]{64})[ \t]*$",
     re.M,
 )
-_DEFINITION = re.compile(r"^- \*\*([^*]+)\*\* — ", re.M)
+_DEFINITION = re.compile(r"^- \*\*([^*]+)\*\* —(?=[ \t]|$)", re.M)
 
 
 def symbol_digest(module_path: Path, symbol: str) -> str | None:
