@@ -28,7 +28,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -270,9 +270,11 @@ def _require_kindex(output: bytes) -> str:
     return ".".join(map(str, version))
 
 
-def _kindex_check(path_env: str, timeout: int, probe: Probe) -> Check:
+def _kindex_check(
+    path_env: str, timeout: int, probe: Probe, env: Mapping[str, str],
+) -> Check:
     fix = "pip install 'kindex[mcp,kinbase]>=0.48.1' (reinstall if kindex-lite is missing)"
-    override = os.environ.get("FACTORY_KINDEX_LITE_BIN")
+    override = env.get("FACTORY_KINDEX_LITE_BIN")
     lite = override or shutil.which("kindex-lite", path=path_env)
     if override:
         fix += " or correct or unset FACTORY_KINDEX_LITE_BIN"
@@ -295,9 +297,11 @@ def _require_tmux(output: bytes) -> None:
         raise ValueError("expected a tmux version from -V")
 
 
-def _tmux_check(path_env: str, timeout: int, probe: Probe) -> Check:
+def _tmux_check(
+    path_env: str, timeout: int, probe: Probe, env: Mapping[str, str],
+) -> Check:
     fix = "install tmux and unset FACTORY_TMUX, or set it to the tmux executable"
-    executable = os.environ.get("FACTORY_TMUX") or "tmux"
+    executable = env.get("FACTORY_TMUX") or "tmux"
     found = shutil.which(executable, path=path_env)
     if found is None:
         return Check("fail", "tmux", f"{executable} not found or not executable. "
@@ -331,21 +335,26 @@ def _probe_timeout(raw: str) -> int:
     return seconds
 
 
-def _lane_checks(path_env: str, probe: Probe) -> list[Check]:
+def _lane_checks(path_env: str, probe: Probe, env: Mapping[str, str]) -> list[Check]:
     try:
-        timeout = _probe_timeout(os.environ.get("FACTORY_DOCTOR_TIMEOUT_SECONDS", "10"))
+        timeout = _probe_timeout(env.get("FACTORY_DOCTOR_TIMEOUT_SECONDS", "10"))
     except ValueError:
         return [Check("fail", "doctor", "invalid probe timeout",
                       "unset FACTORY_DOCTOR_TIMEOUT_SECONDS or set it to an integer "
                       f"from 1 to {_MAX_TIMEOUT_SECONDS}")]
-    return [_kindex_check(path_env, timeout, probe), _tmux_check(path_env, timeout, probe)]
+    return [
+        _kindex_check(path_env, timeout, probe, env),
+        _tmux_check(path_env, timeout, probe, env),
+    ]
 
 
-def doctor(layout: Layout, path_env: str, *, probe: Probe = _probe) -> list[Check]:
+def doctor(
+    layout: Layout, path_env: str, *, probe: Probe = _probe, env: Mapping[str, str] = os.environ,
+) -> list[Check]:
     checks = [_python_check(layout)]
     checks += _launcher_check(layout, path_env)
     checks += _loader_checks(layout)
-    checks += _lane_checks(path_env, probe)
+    checks += _lane_checks(path_env, probe, env)
     checks.append(_timeout_check(path_env))
     if shutil.which("claude", path=path_env) is None:
         checks.append(Check("warn", "claude", "Claude Code CLI not found; the /commands need it "

@@ -8,7 +8,17 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from scripts.install import COMMANDS, Layout, install, render_loader, uninstall
+from scripts.install import (
+    COMMANDS,
+    Layout,
+    _require_kindex,
+    _require_tmux,
+    doctor,
+    install,
+    render_loader,
+    report,
+    uninstall,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -105,6 +115,10 @@ class DoctorTests(InstallerFixture):
         self.assertEqual([row[1] for row in failures], [tool], result.stdout)
         detail = failures[0][2].lower()
         self.assertRegex(detail, r"\b(?:install|reinstall|upgrade|set factory_\w+)\b")
+        fixes = result.stdout.split("doctor: NOT READY", 1)[1].lower()
+        self.assertIn("  - ", fixes)
+        self.assertIn(tool, fixes)
+        self.assertRegex(fixes, r"\b(?:install|reinstall|upgrade|set factory_\w+)\b")
         return detail
 
     def test_missing_kindex_blocks_launch(self):
@@ -229,33 +243,67 @@ class DoctorTests(InstallerFixture):
 
     def test_labeled_newer_version_after_old_dependency(self):
         executable(self.bin / "kin", "echo 'runtime 0.1.0\nkin 0.49.0 (Kindex)'")
-        self.ready()
+        self.blocked("kindex")
 
     def test_invalid_version_bytes_have_a_remedy(self):
         executable(self.bin / "kin", r"printf 'kin 0.49.0\377\n'")
         detail = self.blocked("kindex")
         self.assertRegex(detail, r"utf-?8|decod|invalid|unreadable")
 
+    def test_wrong_tmux_client(self):
+        (self.bin / "tmux").unlink()
+        self.env["FACTORY_TMUX"] = "python3"
+        self.blocked("tmux")
+
+    def test_invalid_probe_timeout(self):
+        for value in ("", "1.5", "0", "-1", "2147484", "9" * 400):
+            with self.subTest(value=value):
+                self.env["FACTORY_DOCTOR_TIMEOUT_SECONDS"] = value
+                result = self.doctor()
+                self.assertEqual(result.returncode, 1, result)
+                self.assertIn("doctor: NOT READY", result.stdout)
+                self.assertIn("unset FACTORY_DOCTOR_TIMEOUT_SECONDS", result.stdout)
+
+    def test_generated_version_banners(self):
+        for minor in range(100):
+            for patch in (0, 1, 99):
+                version = f"0.{minor}.{patch}"
+                banner = f"kin {version} (Kindex)".encode()
+                if minor < 48:
+                    with self.assertRaises(ValueError):
+                        _require_kindex(banner)
+                else:
+                    self.assertEqual(_require_kindex(banner), version)
+                with self.assertRaises(ValueError):
+                    _require_kindex(b"runtime 0.1.0\n" + banner)
+                with self.assertRaises(ValueError):
+                    _require_tmux(banner)
+                _require_tmux(f"tmux {minor}.{patch}a".encode())
+        for byte in range(256):
+            for parse in (_require_kindex, _require_tmux):
+                with self.assertRaises(ValueError):
+                    parse(bytes([byte]) + b"\x00")
+
     def test_probe_deadlines(self):
-        # A missed deadline releases a successful probe instead of leaving an orphan.
+        # Supply the subprocess timeout at the probe boundary without waiting on a clock.
         self.env["FACTORY_DOCTOR_TIMEOUT_SECONDS"] = "1"
         for binary, check in (("kin", "kindex"), ("kindex-lite", "kindex"), ("tmux", "tmux")):
             with self.subTest(binary=binary):
-                path = self.bin / binary
-                original = path.read_text()
-                executable(path, """exec python3 -c '
-import signal
-import sys
-signal.signal(signal.SIGALRM, lambda *_: sys.exit(0))
-print("kin 0.49.0", flush=True)
-signal.alarm(3)
-signal.pause()
-'""")
-                try:
-                    detail = self.blocked(check)
-                    self.assertRegex(detail, r"timed? out|timeout|deadline")
-                finally:
-                    path.write_text(original)
+                def expire(path, option, timeout, target=binary):
+                    if Path(path).name == target:
+                        self.assertEqual(timeout, 1)
+                        raise subprocess.TimeoutExpired([path, option], timeout)
+                    return {"--version": b"kin 0.49.0", "--help": b"", "-V": b"tmux 3.4"}[option]
+
+                before = self.snapshot()
+                checks = doctor(self.layout, self.env["PATH"], probe=expire, env=self.env)
+                self.assertEqual(before, self.snapshot())
+                output, ready = report(checks)
+                self.assertFalse(ready, output)
+                self.assertIn("doctor: NOT READY", output)
+                self.assertEqual([c.name for c in checks if c.status == "fail"], [check])
+                self.assertIn("timed out", output)
+                self.assertIn("install", output.lower())
 
 
 class InstallerRegressionTests(InstallerFixture):
