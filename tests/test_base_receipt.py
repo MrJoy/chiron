@@ -22,6 +22,8 @@ def row_hash(row):
 
 
 class ReceiptCase(unittest.TestCase):
+    object_format = "sha1"
+
     def setUp(self):
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
@@ -33,7 +35,7 @@ class ReceiptCase(unittest.TestCase):
             "GIT_CONFIG_NOSYSTEM": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
-        self.git("init", "-q")
+        self.git("init", "-q", f"--object-format={self.object_format}")
         self.git("config", "user.name", "fixture")
         self.git("config", "user.email", "fixture@example.invalid")
         (self.repo / ".git/info/exclude").write_text("/.factory/\n/evidence/\n")
@@ -51,15 +53,16 @@ class ReceiptCase(unittest.TestCase):
             ["git", *args], cwd=self.repo, env=self.env, text=True
         ).strip()
 
-    def record(self, base, *args, code=0, output="", warning=False):
+    def record(self, base, *args, code=0, output="", warning=False, cwd=None):
         env = dict(self.env)
         if base is not None:
             env["HARNESS_BASE_SHA"] = base
-        folder = self.repo / env.get("HARNESS_DIR", ".factory") / "receipts"
+        cwd = cwd or self.repo
+        folder = cwd / env.get("HARNESS_DIR", ".factory") / "receipts"
         chain = folder / "chain.jsonl"
         before = chain.read_bytes() if chain.exists() else b""
         result = subprocess.run(
-            ["bash", str(WRITER), *args], env=env, cwd=self.repo,
+            ["bash", str(WRITER), *args], env=env, cwd=cwd,
             capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(result.returncode, code, result.stderr)
@@ -88,10 +91,14 @@ class ReceiptCase(unittest.TestCase):
     def known(self, row, base, paths):
         self.assertCountEqual(row["changed_paths"], paths)
         self.assertEqual(row["changed_paths_digest"], digest("\n".join(sorted(paths)).encode()))
+        self.assertIn("head_sha", row)
+        self.assertEqual(row["head_sha"], self.head)
         self.assertIn("base_sha", row)
         self.assertEqual(row["base_sha"], base)
 
     def unknown(self, row):
+        self.assertIn("head_sha", row)
+        self.assertEqual(row["head_sha"], self.head)
         for key in (
             "base_sha", "changed_paths", "changed_paths_digest",
             "disturbed_surface_ids", "surface_map_digest", "unmapped_paths",
@@ -100,7 +107,53 @@ class ReceiptCase(unittest.TestCase):
             self.assertIsNone(row[key], key)
 
 
+class LongIdWriterTests(ReceiptCase):
+    object_format = "sha256"
+
+    def test_full_64_digit_commit_is_accepted_without_truncation(self):
+        self.assertEqual(len(self.base), 64)
+        self.known(self.record(self.base, "true"), self.base, ["added"])
+
+
 class WriterTests(ReceiptCase):
+    def test_replacement_cannot_hide_committed_change(self):
+        """B4 safe reads: a substituted base tree would falsely report clean."""
+        self.git("replace", self.base, self.head)
+        self.assertEqual(self.git("diff", "--name-only", self.base), "")
+        self.known(self.record(self.base, "true"), self.base, ["added"])
+
+    def test_replacement_cannot_make_unavailable_base_valid(self):
+        """B4 verification must reject a commit available only through replacement."""
+        missing = "f" * 40
+        self.git("update-ref", "refs/replace/" + missing, self.head)
+        self.assertEqual(self.git("cat-file", "-t", missing), "commit")
+        self.unknown(self.record(missing, "false", code=1, warning=True))
+
+    def test_nested_command_keeps_cwd_and_reports_whole_worktree(self):
+        """B4: a local listing loses outside files, a relocated command writes elsewhere."""
+        nested = self.repo / "sub" / "deep"
+        nested.mkdir(parents=True)
+        self.env["HARNESS_DIR"] = str(self.repo.parent / "evidence")
+        (self.repo / "outside").write_text("root")
+        (self.repo / "sub/sibling").write_text("other")
+        (self.repo / ".factory").mkdir()
+        (self.repo / ".factory/ignored").touch()
+        row = self.record(self.base, "bash", "-c", "echo here > local", cwd=nested)
+        self.assertEqual((nested / "local").read_text(), "here\n")
+        self.known(row, self.base, ["added", "outside", "sub/sibling", "sub/deep/local"])
+
+    def test_unset_base_still_freezes_head_before_checkout(self):
+        row = self.record(None, "git", "checkout", "-q", "--detach", self.base)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
+        self.unknown(row)
+
+    def test_unborn_head_is_none_even_if_command_creates_commit(self):
+        self.git("checkout", "-q", "--orphan", "empty")
+        self.head = "none"
+        row = self.record(None, "git", "commit", "-qm", "first")
+        self.assertEqual(self.git("rev-list", "--count", "HEAD"), "1")
+        self.unknown(row)
+
     def test_diff_includes_committed_staged_unstaged_and_untracked_after_command(self):
         row = self.record(
             self.base, "bash", "-c",
@@ -152,6 +205,8 @@ class WriterTests(ReceiptCase):
 
     def test_legacy_row_keeps_original_hash_and_absent_base(self):
         old = self.record(None, "true")
+        self.unknown(old)
+        old.pop("head_sha")
         old.pop("base_sha", None)
         old["hash"] = row_hash(old)
         chain = self.repo / ".factory/receipts/chain.jsonl"
