@@ -1,4 +1,4 @@
-"""Only real mechanism identifiers can support an isolated strongest-tier claim."""
+"""U-chiron-1588-1: only string IDs can back an isolated strongest-tier claim."""
 
 from dataclasses import replace
 from random import Random
@@ -42,6 +42,9 @@ def _check(record: IndependenceRecord, expected_ids: tuple[str, ...]) -> None:
     expected_issues = () if expected_ids else ("independence-tier-overclaimed:strongest:stronger",)
     assert report.integrity_issues == expected_issues
     assert record.mechanism_ids == expected_ids
+    restored = IndependenceRecord.from_dict(record.to_dict())
+    assert restored.mechanism_ids == expected_ids
+    assert verify_independence(restored).to_dict() == report.to_dict()
 
 
 def test_null_cannot_back_strongest() -> None:
@@ -73,8 +76,14 @@ def test_shared_label_cannot_transfer_backing_between_catalogs() -> None:
 @pytest.mark.parametrize("seed", range(10))
 def test_edits_and_retries_cannot_reuse_stale_evidence(seed: int) -> None:
     rng = Random(seed)
+    # Filtering after conversion would also discard a genuine "none" identifier.
+    mixed: list[object] = ["none", "pulse"]
+    for value in (None, True, 0, 1.5, {"id": "wave"}, None):
+        mixed.insert(rng.randrange(len(mixed) + 1), value)
     edits: list[tuple[list[object], tuple[str, ...]]] = [
         ([None], ()),
+        ([None, None], ()),
+        (mixed, ("none", "pulse")),
         ([], ()),
         ([False, 7, {}, ["wave"]], ()),
         ([None, " Wave ", 3, "Pulse", None], ("wave", "pulse")),
