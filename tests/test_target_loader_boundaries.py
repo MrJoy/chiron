@@ -88,5 +88,19 @@ def test_schema_error_identifies_source_and_nested_field() -> None:
 def test_raw_preserves_complete_manifest_including_grants() -> None:
     expected = tomllib.loads(VALID.decode("utf-8"))
     manifest = load_target_manifest_bytes(VALID)
-    assert manifest.raw == expected
+    assert_same_toml(manifest.raw, expected)
     assert manifest.raw["grants"] == [{"principal": "fixture-01", "role": "reader"}]
+
+
+def assert_same_toml(actual: object, expected: object) -> None:
+    # Python equality alone treats 2 and 2.0 as the same TOML value.
+    assert type(actual) is type(expected)
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        assert actual.keys() == expected.keys()
+        for key, value in expected.items():
+            assert_same_toml(actual[key], value)
+    elif isinstance(actual, list) and isinstance(expected, list):
+        for item, value in zip(actual, expected, strict=True):
+            assert_same_toml(item, value)
+    else:
+        assert actual == expected
