@@ -17,22 +17,27 @@ export _RDIRTY="$(git status --porcelain 2>/dev/null | python3 -c \
   'import sys,hashlib;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
 # Keep wrapped builtins such as export from changing the writer's evidence.
 ( "$@" ) >"$_RLOG" 2>&1; export _REC=$?
-# Gate M (slice 4): machine-derive changed paths from the diff against the run base. The
-# diff is taken AFTER the command ran (the candidate is the post-command working tree), so
-# it captures everything the build changed. Empty when no base is supplied — the receipt is
-# not a candidate-build receipt and the promotion gate runs advisory for the migration
-# window. Generic: no target knowledge; the surface mapping is a caller-supplied data file.
+# Compare the post-command tree. A partial listing must never look like a clean diff.
+receipt_paths() {
+  local commit
+  [[ $_RBASE =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
+  commit=$(git rev-parse --verify "$_RBASE^{commit}") || return 1
+  # Reject tag IDs and abbreviations that resolve to a different full ID.
+  [[ $commit == "$_RBASE" ]] || return 1
+  { git diff --name-only "$commit" -- &&
+    git ls-files --others --exclude-standard
+  } | sort -u
+}
+
+export _RVERIFIED_BASE="" _RCHANGED=""
 if [ -n "$_RBASE" ]; then
-  # Union tracked changes since the base with untracked new files: a candidate build
-  # creates new files, and `git diff` alone misses untracked ones (they are not yet
-  # tracked, so git does not diff them). --exclude-standard respects .gitignore, so the
-  # harness/receipts dir and transient .factory/runs do not pollute the surface set.
-  export _RCHANGED="$( { git diff --name-only "$_RBASE" 2>/dev/null; \
-     git ls-files --others --exclude-standard 2>/dev/null; } | sort -u )"
-else
-  export _RCHANGED=""
+  if _RCHANGED=$(receipt_paths 2>/dev/null); then
+    export _RVERIFIED_BASE="$_RBASE"
+  else
+    _RCHANGED=""
+    echo "receipt.sh: base comparison failed, base and changed paths are unknown" >&2
+  fi
 fi
-export _RBASE
 python3 - <<'PY'
 import fcntl, hashlib, json, os, re
 chain = os.environ["_RCHAIN"]
@@ -205,7 +210,7 @@ with open(chain, "a+") as f:
     # is agent-supplied. The promotion gate verifies the request binds to these. An unmapped
     # path is reported under unmapped_paths, not silently dropped into the surface set (a
     # path with no surface mapping is a target-config gap for the runtime to resolve).
-    base_sha = os.environ["_RBASE"]
+    base_sha = os.environ["_RVERIFIED_BASE"] or None
     if base_sha:
         changed_paths = [p for p in os.environ.get("_RCHANGED", "").splitlines() if p.strip()]
         changed_paths_digest = hashlib.sha256(
@@ -243,14 +248,9 @@ with open(chain, "a+") as f:
         disturbed_surface_ids = sorted(mapped) if mapped else None
         unmapped_paths = sorted(unmapped) if unmapped else None
 
-    # Record only full object IDs. Never resolve a branch or abbreviation after the run.
-    recorded_base = None
-    if base_sha and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base_sha) and base_sha.strip("0"):
-        recorded_base = base_sha
-
     body = {"id": os.environ["_RID"], "ts": os.environ["_RSTART"],
             "cmd": os.environ["_RCMD"], "exit": int(os.environ["_REC"]),
-            "git_head": os.environ["_RHEAD"], "base_sha": recorded_base,
+            "git_head": os.environ["_RHEAD"], "base_sha": base_sha,
             "dirty_digest": os.environ["_RDIRTY"],
             "log": os.environ["_RLOG"],
             "log_digest": hashlib.sha256(log_bytes).hexdigest(),

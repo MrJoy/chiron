@@ -4,10 +4,21 @@ Set `HARNESS_BASE_SHA` before invoking `harness/receipt.sh`. The writer captures
 the supplied base and Git HEAD before running the command, even for shell
 builtins. It uses that same base for the post-command diff and saves it as
 `base_sha` alongside `git_head` before hashing the receipt.
-It checks the format (40 or 64 lowercase hex digits, excluding all zeros),
-without checking local object availability. A missing or malformed value yields
-JSON `null`. Older entries omit the key. Treat both cases as unknown and
-verify each hash using only the fields originally stored.
+Supply a full local commit ID (40 or 64 lowercase hex digits). Only a
+successful diff and untracked file listing can produce a known path set.
+A clean comparison records `[]` and the digest of the empty string.
+
+With no base, the writer records JSON `null` for `base_sha`, `changed_paths`
+and `changed_paths_digest`. An invalid or unavailable commit or a failed
+comparison produces the same nulls and a warning on stderr. The writer
+discards partial results and leaves surface mapping fields null.
+
+Run `bash harness/receipt.sh COMMAND [ARG ...]`. The writer saves combined
+command output in `<id>.log` and appends a row to `chain.jsonl` under
+`${HARNESS_DIR:-.factory}/receipts/`. It prints `<id> exit=<code>` and
+returns the command's exit code even when the comparison fails.
+Older entries omit `base_sha`. Treat an omitted or null base as unknown
+and verify each hash using only the fields originally stored.
 
 ## Comparing complete observations
 
