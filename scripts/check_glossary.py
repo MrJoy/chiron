@@ -32,9 +32,9 @@ _SURFACE_GLOBS = ("docs/**/*.md", "prompts/**/*.md", "*.md")
 _EXEMPT_PARTS = ("HISTORICAL_MARKDOWN", "ROLE-DOCTRINE.md", "proposals")
 
 _DEFINITION = re.compile(r"^- \*\*([^*\n]+)\*\* —(?=[ \t]|$)", re.M)
-# Prose can quote the label or an example name in backticks. Select the first
-# binding marker so a later valid field cannot hide a broken one.
-_FIELD = re.compile(r"\bReferent:[ \t]*(?=\S*::|\S*[ \t]+@|@|sha256:)")
+# A field follows whitespace. A word boundary also matches inside opening
+# quotes, where a module-qualified example can precede the real binding.
+_FIELD = re.compile(r"(?<=\s)Referent:[ \t]*(?=\S*::|\S*[ \t]+@|@|sha256:)")
 _BINDING = re.compile(r"Referent: `([\w/.]+)::(\w+)` @ (sha256:[0-9a-f]{64})[ \t]*")
 
 
