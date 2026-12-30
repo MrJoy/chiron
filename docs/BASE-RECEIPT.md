@@ -1,7 +1,9 @@
 # Test evidence for a specific base
 
-Set `HARNESS_BASE_SHA` before invoking `harness/receipt.sh`. The writer saves
-the supplied ID as `base_sha` alongside `git_head` before hashing the receipt.
+Set `HARNESS_BASE_SHA` before invoking `harness/receipt.sh`. The writer captures
+the supplied base and Git HEAD before running the command, even for shell
+builtins. It uses that same base for the post-command diff and saves it as
+`base_sha` alongside `git_head` before hashing the receipt.
 It checks the format (40 or 64 lowercase hex digits, excluding all zeros),
 without checking local object availability. A missing or malformed value yields
 JSON `null`. Older entries omit the key. Treat both cases as unknown and

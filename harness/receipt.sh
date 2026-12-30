@@ -12,24 +12,27 @@ export _RID="R-$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
 export _RLOG="$R/$_RID.log" _RCHAIN="$R/chain.jsonl"
 export _RCMD="$*" _RSTART="$(date -u +%FT%TZ)"
 export _RHEAD="$(git rev-parse HEAD 2>/dev/null || echo none)"
+readonly _RBASE="${HARNESS_BASE_SHA:-}"
 export _RDIRTY="$(git status --porcelain 2>/dev/null | python3 -c \
   'import sys,hashlib;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
-"$@" >"$_RLOG" 2>&1; export _REC=$?
+# Keep wrapped builtins such as export from changing the writer's evidence.
+( "$@" ) >"$_RLOG" 2>&1; export _REC=$?
 # Gate M (slice 4): machine-derive changed paths from the diff against the run base. The
 # diff is taken AFTER the command ran (the candidate is the post-command working tree), so
 # it captures everything the build changed. Empty when no base is supplied — the receipt is
 # not a candidate-build receipt and the promotion gate runs advisory for the migration
 # window. Generic: no target knowledge; the surface mapping is a caller-supplied data file.
-if [ -n "${HARNESS_BASE_SHA:-}" ]; then
+if [ -n "$_RBASE" ]; then
   # Union tracked changes since the base with untracked new files: a candidate build
   # creates new files, and `git diff` alone misses untracked ones (they are not yet
   # tracked, so git does not diff them). --exclude-standard respects .gitignore, so the
   # harness/receipts dir and transient .factory/runs do not pollute the surface set.
-  export _RCHANGED="$( { git diff --name-only "$HARNESS_BASE_SHA" 2>/dev/null; \
+  export _RCHANGED="$( { git diff --name-only "$_RBASE" 2>/dev/null; \
      git ls-files --others --exclude-standard 2>/dev/null; } | sort -u )"
 else
   export _RCHANGED=""
 fi
+export _RBASE
 python3 - <<'PY'
 import fcntl, hashlib, json, os, re
 chain = os.environ["_RCHAIN"]
@@ -202,7 +205,7 @@ with open(chain, "a+") as f:
     # is agent-supplied. The promotion gate verifies the request binds to these. An unmapped
     # path is reported under unmapped_paths, not silently dropped into the surface set (a
     # path with no surface mapping is a target-config gap for the runtime to resolve).
-    base_sha = os.environ.get("HARNESS_BASE_SHA")
+    base_sha = os.environ["_RBASE"]
     if base_sha:
         changed_paths = [p for p in os.environ.get("_RCHANGED", "").splitlines() if p.strip()]
         changed_paths_digest = hashlib.sha256(
