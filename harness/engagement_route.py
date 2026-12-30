@@ -21,6 +21,7 @@ action is recorded with its inverse and proceeds at every engagement.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import pathlib
 import shlex
@@ -79,8 +80,14 @@ def _append(root: pathlib.Path, filename: str, row: dict[str, object]) -> pathli
     directory = root / "registers"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / filename
-    with open(path, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
+    with open(path, "a+b") as handle:
+        # An interrupted write can leave a fragment that would swallow the next row.
+        if handle.seek(0, io.SEEK_END):
+            handle.seek(-1, io.SEEK_END)
+            if handle.read(1) != b"\n":
+                raise OSError(f"unterminated register entry in {path}")
+        line = json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n"
+        handle.write(line.encode("utf-8"))
         handle.flush()
     return path
 
