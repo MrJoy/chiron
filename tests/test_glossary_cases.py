@@ -1,4 +1,4 @@
-"""A valid glossary entry must never hide an invalid neighbor."""
+"""F-chiron-205-1 — each definition needs its own binding (docs/GLOSSARY.md)."""
 
 import hashlib
 import os
@@ -21,6 +21,9 @@ DEFINITION = "- **upper bound** — Largest allowed value."
 SECOND = (
     f"{DEFINITION} Referent: `limits.py::ceiling_value` "
     f"@ sha256:{hashlib.sha256(HIGH.encode()).hexdigest()}"
+)
+WITH_EXAMPLE = SECOND.replace(
+    "Largest allowed value.", 'For example, "Referent: `sample.py::limit`" names a function.'
 )
 
 
@@ -45,7 +48,7 @@ class GlossaryCases(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, "-B", str(CHECKER)],
                 cwd=root,
-                env={"PATH": os.defpath, "HOME": directory},
+                env={"PATH": os.defpath},
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -101,6 +104,21 @@ class GlossaryCases(unittest.TestCase):
             with self.subTest(prose=prose):
                 line = SECOND.replace("Largest allowed value.", prose)
                 self.assert_accepted(FIRST, line)
+
+    def test_quoted_module_example_preserves_the_real_binding(self) -> None:
+        self.assert_accepted(FIRST, WITH_EXAMPLE)
+        stale = WITH_EXAMPLE.replace("ceiling_value", "floor_value")
+        self.assert_rejected("upper bound", FIRST, stale, diagnostic=r"\bstale\b")
+
+    def test_quoted_module_example_cannot_hide_a_short_digest(self) -> None:
+        self.assert_rejected("upper bound", FIRST, WITH_EXAMPLE[:-1])
+
+    def test_quoted_module_example_alone_cannot_bind_a_definition(self) -> None:
+        line = DEFINITION + ' Example: "Referent: `limits.py::floor_value`".'
+        self.assert_rejected("upper bound", FIRST, line)
+
+    def test_missing_digest_after_valid_symbol_is_reported(self) -> None:
+        self.assert_rejected("upper bound", FIRST, SECOND.split(" @")[0])
 
     def test_inline_example_cannot_replace_real_binding(self) -> None:
         line = SECOND.replace("Largest allowed value.", "Example Referent: `limit` in prose.")
