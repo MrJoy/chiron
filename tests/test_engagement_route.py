@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -231,6 +233,22 @@ def assert_refused(result: subprocess.CompletedProcess[str]) -> None:
     assert "proceeded" not in result.stderr
 
 
+def assert_repair_required(result: subprocess.CompletedProcess[str], path: Path) -> None:
+    """F-chiron-259-1 / W8: an unnamed error or an unconditional retry risks further damage."""
+    assert_refused(result)
+    assert path.name in result.stderr
+    message = result.stderr.replace(str(path), path.name).casefold()
+    repair = r"\b(?:repair|fix|restor)\w*\b"
+    retry = r"\b(?:retry\w*|try again)\b"
+    assert re.search(
+        rf"{repair}.*?\b(?:before|first|then)\b.*?{retry}|"
+        rf"{retry}.*?\b(?:after|until|once|when)\b.*?{repair}|"
+        rf"\b(?:after|once|when)\b.*?{repair}.*?{retry}",
+        message,
+        re.DOTALL,
+    ), message
+
+
 @pytest.mark.parametrize("prior", [b"", HISTORY], ids=["first-entry", "after-history"])
 def test_retry_cannot_append_to_an_interrupted_announcement(tmp_path: Path, prior: bytes) -> None:
     """F-chiron-259-1 regression: even a fragment with no prior rows blocks retry."""
@@ -243,7 +261,7 @@ def test_retry_cannot_append_to_an_interrupted_announcement(tmp_path: Path, prio
     assert_refused(announce(root, limit=len(prior) + 12))
     assert path.read_bytes() == damaged
 
-    assert_refused(announce(root))
+    assert_repair_required(announce(root), path)
     assert path.read_bytes() == damaged
 
 
@@ -253,7 +271,7 @@ def test_valid_json_without_a_final_newline_still_blocks_announcement(tmp_path: 
     path.parent.mkdir()
     unterminated = HISTORY.rstrip(b"\n")
     path.write_bytes(unterminated)
-    assert_refused(announce(root))
+    assert_repair_required(announce(root), path)
     assert path.read_bytes() == unterminated
 
 
@@ -267,8 +285,18 @@ def test_announcement_requires_exclusive_access(tmp_path: Path, prior: bytes, lo
     path.write_bytes(prior)
     with path.open("r+b") as held:
         fcntl.flock(held, lock)
-        assert_refused(announce(root))
+        result = announce(root)
+        assert_refused(result)
     assert path.read_bytes() == prior
+    # W8: a bare OS error leaves the caller guessing which register and when to retry.
+    assert path.name in result.stderr
+    assert os.strerror(errno.EWOULDBLOCK) in result.stderr
+    message = result.stderr.replace(str(path), path.name).casefold()
+    assert "lock" in message
+    assert re.search(r"\b(retry\w*|try again)\b", message), message
+    assert re.search(r"\b(available|released?|free|clears?|unlocked|lifted)\b", message), message
+    assert re.search(r"\b(when|once|after|until|then)\b", message), message
+    assert_one_announcement(announce(root), path, prior)
 
 
 @pytest.mark.parametrize("prior", [b"", HISTORY], ids=["empty", "complete"])
@@ -279,7 +307,12 @@ def test_empty_and_complete_registers_gain_one_readable_announcement(
     path = root / "registers" / "side-effects.jsonl"
     path.parent.mkdir()
     path.write_bytes(prior)
-    result = announce(root)
+    assert_one_announcement(announce(root), path, prior)
+
+
+def assert_one_announcement(
+    result: subprocess.CompletedProcess[str], path: Path, prior: bytes
+) -> None:
     assert result.returncode == 0, result.stderr
     decision = json.loads(result.stdout)
     assert decision["action"] == "publish demo"
