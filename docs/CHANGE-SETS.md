@@ -42,9 +42,10 @@ Separate components with a single forward slash. Absolute paths, drive
 prefixes, backslashes, NULs, trailing slashes and `.` or `..` components
 raise `ValueError`. Pass a collection of paths even for a single change.
 
-Use an empty list for a known empty diff. A one-shot iterator is consumed
-in full before path validation. Empty or exhausted iterators raise
-`ValueError` because they cannot prove the diff was empty. After a path
+Use an empty list for a known empty diff. The helper reads the supplied
+paths once, in full, before validating them. Empty iterators and empty
+iterables without a length raise `ValueError` because they cannot prove
+the diff was empty. After a path
 error, retry with the complete corrected diff in a fresh collection.
 
 Give members in the same repository the same `repository` identifier.
@@ -70,8 +71,23 @@ Record one terminal result per member per generation. The initial flags
 and results carried over from an earlier generation are starting values.
 The first result for a member in this generation replaces those values.
 An identical retry has no effect. A conflicting retry raises `ValueError`.
-To change a terminal decision, wait for a new generation after a pin
-change. Serialize updates against the latest snapshot.
+Serialize updates against the latest snapshot.
+
+To reassess an unchanged commit, call `reopen_review` before the new
+assessment. This marks the selected member stale and unready immediately.
+All pins and peer review flags stay unchanged. The new generation rejects
+outstanding results from the previous round, including peer results. Restart
+any pending assessments with the new generation.
+
+```python
+group = group.reopen_review("client#2")
+generation = group.generation
+group = group.record_review("client#2", "b" * 40, generation=generation, ready=False)
+```
+
+The refusal clears the stale flag and keeps the group blocked. Reopen again
+before a later approval. Recording `ready=True` then restores joint readiness
+if every peer is ready and current. An unknown name raises `ValueError`.
 
 The caller owns storage and review evidence. This in-memory record grants
 no merge authority and performs no Git or provider operations.

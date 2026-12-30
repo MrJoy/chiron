@@ -1,7 +1,7 @@
 """Track joint readiness across pinned pull requests without granting merge authority."""
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sized
 from dataclasses import dataclass, field, replace
 from graphlib import TopologicalSorter
 from uuid import UUID, uuid4
@@ -12,13 +12,11 @@ def _validated_paths(paths: Iterable[str]) -> set[str]:
         raise ValueError("expected a collection of paths")
     # Consume a one-shot diff before validation so a bad path cannot leave
     # a valid-looking suffix for a retry. Exhaustion is ambiguous with reuse.
-    iterator = iter(paths)
-    if iterator is paths:
-        paths = tuple(iterator)
-        if not paths:
-            raise ValueError("empty or exhausted iterator; supply the complete diff")
+    snapshot = tuple(paths)
+    if not snapshot and (isinstance(paths, Iterator) or not isinstance(paths, Sized)):
+        raise ValueError("empty or exhausted iterator; supply the complete diff")
     result = set()
-    for path in paths:
+    for path in snapshot:
         if (
             not isinstance(path, str)
             or not path.strip()
@@ -125,6 +123,12 @@ class ChangeSet:
             replace(member, stale=True) if shared and member.name != name else member
             for member in members
         ))
+
+    def reopen_review(self, name: str) -> "ChangeSet":
+        """Start a new generation so delayed retries cannot override a reassessment."""
+        old = self._lookup(name)
+        pending = replace(old, ready=False, stale=True)
+        return ChangeSet(tuple(pending if m == old else m for m in self.members))
 
     def record_review(
         self, name: str, commit: str, *, generation: UUID, ready: bool,
