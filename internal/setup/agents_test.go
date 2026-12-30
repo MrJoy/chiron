@@ -173,6 +173,7 @@ func TestAgentLoadersFollowCodeDir(t *testing.T) {
 			for name, customized := range map[string]string{
 				"extra reading": string(data) + "\nRead README.md in full before proceeding.\n",
 				"inline note":   strings.Replace(string(data), home, home+" <!-- local note -->", 1),
+				"leading note":  strings.Replace(string(data), home, "<!-- local note --> "+home, 1),
 			} {
 				t.Run(name, func(t *testing.T) {
 					must(t, os.WriteFile(path, []byte(customized), 0o644))
@@ -184,6 +185,15 @@ func TestAgentLoadersFollowCodeDir(t *testing.T) {
 					}
 				})
 			}
+			conflict := string(data) + "\n<!-- local note --> $FACTORY_HOME on this machine is " + old + ".\n"
+			must(t, os.WriteFile(path, []byte(conflict), 0o644))
+			check(StatusMissing)
+			must(t, step.Apply(ctx, env))
+			check(StatusDone)
+			if FileContains(path, old) {
+				t.Fatal("stale instruction after a comment survived repair")
+			}
+
 			crlf := strings.ReplaceAll(string(data), "\n", "\r\n")
 			must(t, os.WriteFile(path, []byte(crlf), 0o644))
 			before = snapshot(t, env.Opts.Home)

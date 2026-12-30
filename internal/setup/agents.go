@@ -445,38 +445,27 @@ func loaderPresent(path string, p FactoryPrompt, o Options) bool {
 		body = next
 		return true
 	}
-	var read, home, inComment bool
+	var read, home bool
 	for len(body) > 0 {
 		body = strings.TrimLeftFunc(body, unicode.IsSpace)
-		if !inComment {
-			switch {
-			case consume(wantRead):
-				read = true
-				continue
-			case consume(wantHome):
-				home = true
-				continue
-			}
+		switch {
+		case consume(wantRead):
+			read = true
+			continue
+		case consume(wantHome):
+			home = true
+			continue
 		}
 		line, rest, _ := strings.Cut(body, "\n")
-		body = rest
-		line = strings.TrimSpace(line)
-		if !inComment && (strings.HasPrefix(line, homePrefix) ||
-			strings.HasPrefix(line, prefix) && strings.Contains(line, suffix)) {
+		if strings.HasPrefix(line, homePrefix) ||
+			strings.HasPrefix(line, prefix) && strings.Contains(line, suffix) {
 			return false
 		}
-		for len(line) > 0 {
-			marker := "<!--"
-			if inComment {
-				marker = "-->"
-			}
-			_, rest, found := strings.Cut(line, marker)
-			if !found {
-				break
-			}
-			inComment = !inComment
-			line = rest
+		// Resume immediately after the comment, even on the same line.
+		if start := strings.Index(line, "<!--"); start >= 0 {
+			_, rest, _ = strings.Cut(body[start+len("<!--"):], "-->")
 		}
+		body = rest
 	}
 	return read && home
 }
