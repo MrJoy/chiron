@@ -68,6 +68,22 @@ a snapshot. Both review flags require actual booleans because a nonempty
 string such as `"false"` would otherwise count as approval. Invalid values
 raise `ValueError` and leave the previous snapshot unchanged.
 
+### Validation properties
+
+The following rules apply to every snapshot, including the first one.
+
+| Input | Observable result |
+| --- | --- |
+| Commit ID | Only 40 or 64 lowercase hexadecimal digits with at least one nonzero digit qualify. Adding or removing a digit at either length makes a valid pin invalid. |
+| Member and dependency names | Every name must contain a non-whitespace character. One blank dependency invalidates the member regardless of its position in the tuple. |
+| Review flags | Each flag independently requires a boolean. Integers such as `0` and `1` raise `ValueError` even when the other flag is valid. |
+| Repository-relative paths | The same path must be valid as a changed file and as a declaration in an owner's tuple. One invalid entry rejects the entire collection, regardless of order or duplicates. |
+| Complete diff | With declarations fixed, adding a changed path can make peers stale but can never restore a stale approval. |
+
+Pin and declaration errors leave the diff unread. A malformed path in
+the diff itself leaves a one-shot iterator exhausted. This distinction
+prevents a retry from using just the suffix after the malformed path.
+
 ### Repository scope
 
 Give members in the same repository the same `repository` identifier.
