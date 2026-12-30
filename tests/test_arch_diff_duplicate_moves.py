@@ -38,19 +38,23 @@ RULE = {
 }
 A = "plots/wet/a.ts"
 B = "plots/wet/b.ts"
+C = "plots/wet/c.ts"
 X = "plots/dry/a.ts"
 Y = "plots/dry/b.ts"
 Z = "plots/dry/c.ts"
 Row = tuple[str, int, int, str | None]
 
 
-def _history(home: Path, old: list[str], new: dict[str, str]) -> dict[str, Any]:
+def _history(
+    home: Path, old: list[str] | dict[str, str], new: dict[str, str]
+) -> dict[str, Any]:
     repo = home / "garden"
     init_repo(repo, home=home)
     policy, pin = write_policy(home / "policy.json", default_policy_obj(rules=[RULE]))
-    write_files(repo, {ANCHOR: policy.read_bytes(), **dict.fromkeys(old, IMPORT)})
+    sources = dict.fromkeys(old, IMPORT) if isinstance(old, list) else old
+    write_files(repo, {ANCHOR: policy.read_bytes(), **sources})
     base = commit_all(repo, "wet", home=home)
-    delete_paths(repo, old)
+    delete_paths(repo, list(sources))
     write_files(repo, new)
     head = commit_all(repo, "dry", home=home)
     return dict(repo=repo, home=home, base=base, head=head, policy=policy, policy_sha256=pin)
@@ -109,9 +113,26 @@ def test_two_sources_one_exact(minimized: dict[str, Any]) -> None:
 
 def test_three_sources_two_exact(tmp_path: Path) -> None:
     """Even two exact destinations leave a third copy unaccounted for."""
-    old = [A, B, "plots/wet/c.ts"]
+    old = [A, B, C]
     history = _history(tmp_path, old, {X: IMPORT, Y: EDIT, Z: IMPORT})
     _check(history, _ambiguous(old, [X, Y, Z]))
+
+
+def test_independent_exact_move_keeps_its_origin(tmp_path: Path) -> None:
+    """Ambiguity between a and b must not swallow the unique exact c rename."""
+    distinct = IMPORT + "// perennial\n"
+    history = _history(
+        tmp_path, {A: IMPORT, B: IMPORT, C: distinct}, {X: EDIT, Y: IMPORT, Z: distinct}
+    )
+    _check(history, {**_ambiguous([A, B], [X, Y]), Z: ("inherited", 1, 1, C)})
+
+
+def test_surplus_destination_can_be_the_edited_copy(tmp_path: Path) -> None:
+    """Neither identical arrival can be assigned exclusively to c."""
+    history = _history(
+        tmp_path, {A: IMPORT, B: IMPORT, C: EDIT}, {X: EDIT, Y: IMPORT, Z: EDIT}
+    )
+    _check(history, _ambiguous([A, B, C], [X, Y, Z]))
 
 
 @pytest.mark.parametrize("seed", range(10))
