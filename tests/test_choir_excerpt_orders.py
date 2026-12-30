@@ -40,6 +40,14 @@ def test_complete_characters_at_exact_fit(first: str, last: str) -> None:
     assert bounded_excerpt(text, len(expected.encode("utf-8"))) == expected
 
 
+@pytest.mark.parametrize("omitted", [99, 999])
+def test_marker_width_uses_only_omitted_bytes(omitted: int) -> None:
+    """Budgeting a digit for the full input size would squeeze out an end."""
+    text = "A" + "." * omitted + "Z"
+    expected = _minimum_excerpt(text)
+    assert bounded_excerpt(text, len(expected.encode("utf-8"))) == expected
+
+
 def _assert_excerpt(text: str, limit: int) -> None:
     source = text.encode("utf-8")
     result = bounded_excerpt(text, limit).encode("utf-8")
@@ -65,11 +73,11 @@ def _assert_excerpt(text: str, limit: int) -> None:
 _LITERAL = "\n[... 29 bytes omitted ...]\n"
 
 
-def test_literal_markers_are_output_data() -> None:
+@pytest.mark.parametrize("limit", [34, 220, None], ids=["exact-fit", "wide", "uncut"])
+def test_literal_markers_are_output_data(limit: int | None) -> None:
     """Removing or rewriting marker-shaped input breaks prefix or suffix identity."""
     text = "é" + _LITERAL * 3 + "x" * 300 + _LITERAL * 3 + "雪"
-    for limit in (34, 220, len(text.encode("utf-8"))):
-        _assert_excerpt(text, limit)
+    _assert_excerpt(text, len(text.encode("utf-8")) if limit is None else limit)
 
 
 def _actions() -> Iterator[tuple[int, int, str, int]]:
