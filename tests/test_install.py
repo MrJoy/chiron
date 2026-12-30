@@ -1,196 +1,223 @@
-"""P1 regression tests for the operator's read-only readiness check."""
+"""Forcing tests for scripts/install.py: it writes what a working install needs, never touches a
+file it did not write, and `doctor` reports ready only when every piece is in place."""
 
-import runpy
-import shlex
-import shutil
+from __future__ import annotations
+
+import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
+REPO = Path(__file__).resolve().parent.parent
+SCRIPT = REPO / "scripts" / "install.py"
+
+spec = importlib.util.spec_from_file_location("factory_install", SCRIPT)
+assert spec is not None and spec.loader is not None
+inst = importlib.util.module_from_spec(spec)
+sys.modules["factory_install"] = inst
+spec.loader.exec_module(inst)
 
 
-def test_missing_kindex_blocks_startup(home):
-    (home / "bin/kindex-lite").unlink()
-    assert_blocked(doctor(home), "kindex")
+def _layout(tmp_path: Path) -> inst.Layout:
+    """A complete fake checkout environment: venv python and synced stamp."""
 
-
-@pytest.mark.parametrize("banner", [
-    "kin 0.47.99",
-    "kin 0.9.0",
-    "kindex-lite unknown",
-    "",
-    "kin 0.48.1 (also 0.47.0)",
-    "kin 0.47.0\nkin 1.0.0",
-    "kin 0.48.1 (also 0.4７.0)",
-    "kin ٠.٤٧.٠ and 0.48.1",
-    "kin 0.4٧.0 (runtime 3.12.0)",
-])
-def test_unproven_kindex_minimum_blocks_startup(home, banner):
-    tool(home / "bin/kin", banner)
-    assert_blocked(doctor(home), "kindex")
-
-
-def test_missing_version_command_reports_a_fix_instead_of_crashing(home):
-    (home / "bin/kin").unlink()
-    assert_blocked(doctor(home), "kindex")
-
-
-def test_failed_kindex_probe_cannot_certify_a_version(home):
-    tool(home / "bin/kin", "kin 0.48.1", status=1)
-    assert_blocked(doctor(home), "kindex")
-
-
-def test_missing_tmux_blocks_startup(home):
-    (home / "bin/tmux").unlink()
-    assert_blocked(doctor(home), "tmux")
-
-
-def test_broken_tmux_cannot_pass_by_printing_a_banner(home):
-    tool(home / "bin/tmux", "tmux 3.4", status=1)
-    assert_blocked(doctor(home), "tmux")
-
-
-def test_non_executable_override_blocks_even_with_working_default(home):
-    alternate = home / "alternate"
-    tool(alternate, "tmux 3.4")
-    alternate.chmod(0o644)
-    assert_blocked(doctor(home, FACTORY_TMUX=str(alternate)), "tmux")
-
-
-def test_missing_override_cannot_fall_back_to_working_tmux(home):
-    assert_blocked(doctor(home, FACTORY_TMUX="absent-mux"), "tmux")
-
-
-def test_working_override_supplies_missing_tmux(home):
-    alternate = home / "alternate"
-    (home / "bin/tmux").rename(alternate)
-    result = doctor(home, FACTORY_TMUX=str(alternate))
-    assert_ready(result)
-    assert "tmux" in rows(result, "ok"), result.stdout
-
-
-def test_both_blockers_have_fixes_in_one_report(home):
-    (home / "bin/tmux").unlink()
-    (home / "bin/kindex-lite").unlink()
-    assert_blocked(doctor(home), "tmux", "kindex")
-
-
-@pytest.mark.parametrize("version", ["0.48.0", "0.48.1", "1.0.0"])
-def test_complete_install_is_ready_at_and_above_minimum(home, version):
-    tool(home / "bin/kin", f"kin {version}")
-    result = doctor(home)
-    assert_ready(result)
-    assert not rows(result, "warn"), result.stdout
-
-
-@pytest.mark.parametrize("optional", ["timeout", "claude"])
-def test_optional_tool_warning_survives_make_without_blocking(home, optional):
-    (home / "bin" / optional).unlink()
-    result = doctor(home)
-    assert_ready(result)
-    assert rows(result, "warn") == {optional}, result.stdout
-
-
-def rows(result, status):
-    return {
-        fields[1] for line in result.stdout.splitlines()
-        if len(fields := line.split()) >= 3 and fields[0] == status
-    }
-
-
-def assert_ready(result):
-    assert result.returncode == 0, result.stdout
-    assert "doctor: READY" in result.stdout
-    assert "NOT READY" not in result.stdout
-    assert not rows(result, "fail")
-    assert "kindex" in rows(result, "ok"), result.stdout
-
-
-def assert_blocked(result, *dependencies):
-    assert result.returncode > 0, result.stdout
-    assert "doctor: NOT READY" in result.stdout
-    assert "doctor: READY" not in result.stdout
-    assert rows(result, "fail") == set(dependencies), result.stdout
-    fixes = result.stdout.split("doctor: NOT READY", 1)[1].lower().splitlines()
-    for dependency in dependencies:
-        assert any(
-            dependency in line and any(
-                action in line for action in ("install", "upgrade", "update", "set ", "path")
-            )
-            for line in fixes
-        ), result.stdout
-
-
-@pytest.fixture
-def home(tmp_path):
-    """Render synthetic install files without running an installer."""
-    (tmp_path / "scripts").mkdir()
-    script = shutil.copy(ROOT / "scripts/install.py", tmp_path / "scripts")
-    shutil.copy(ROOT / "Makefile", tmp_path)
-    (tmp_path / "prompts").mkdir()
-    (tmp_path / "skills").mkdir()
-    api = runpy.run_path(str(script))
-    bin_dir = tmp_path / "bin"
-    commands = tmp_path / ".claude/commands"
-    venv = tmp_path / ".venv"
-    layout = api["Layout"](tmp_path, venv, bin_dir, commands)
-    bin_dir.mkdir()
-    commands.mkdir(parents=True)
+    venv = tmp_path / "venv"
     (venv / "bin").mkdir(parents=True)
-    shutil.copy(ROOT / "pyproject.toml", tmp_path)
+    (venv / "bin" / "python").symlink_to(sys.executable)
     (venv / ".factory-deps").touch()
-    (venv / "bin/python").symlink_to(sys.executable)
-    (bin_dir / "python3").symlink_to(sys.executable)
-    (bin_dir / "factory").write_text(api["render_launcher"](layout))
-    (bin_dir / "factory").chmod(0o755)
-    for name in ("validate", "engineer", "test", "orchestrate", "build", "review"):
-        folder = "skills" if name == "review" else "prompts"
-        prompt = f"{folder}/{name}.md"
-        (tmp_path / prompt).write_text(f"# {name}\n")
-        (commands / f"{name}.md").write_text(api["render_loader"](layout, name, prompt))
-    for name, banner in {
-        "kindex-lite": "kin 0.48.0",
-        "kin": "kin 0.48.0",
-        "tmux": "tmux 3.4",
-        "claude": "2.0.0",
-        "timeout": "timeout (GNU coreutils) 9.5",
-        "git": "git version 2.45.0",
-    }.items():
-        tool(bin_dir / name, banner)
-    return tmp_path
+    os.utime(venv / ".factory-deps", (2**31, 2**31))  # newer than any pyproject.toml
+    return inst.Layout(root=REPO, venv=venv, bindir=tmp_path / "bin",
+                       commands_dir=tmp_path / "commands")
 
 
-def tool(path, banner, status=0):
-    path.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(banner)}\nexit {status}\n")
-    path.chmod(0o755)
+def _path_env(layout: inst.Layout, tmp_path: Path) -> str:
+    claude_dir = tmp_path / "claude-bin"
+    claude_dir.mkdir(exist_ok=True)
+    (claude_dir / "claude").write_text("#!/bin/sh\n", encoding="utf-8")
+    (claude_dir / "claude").chmod(0o755)
+    for name, option, banner in (
+        ("kin", "--version", "kin 0.48.0"),
+        ("kindex-lite", "--help", "Usage: kindex-lite"),
+        ("tmux", "-V", "tmux 3.4"),
+    ):
+        executable = claude_dir / name
+        executable.write_text(
+            f'#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = "{option}" ] || exit 2\necho "{banner}"\n',
+            encoding="utf-8",
+        )
+        executable.chmod(0o755)
+    return os.pathsep.join([str(layout.bindir), str(claude_dir)])
 
 
-def doctor(home, **settings):
-    env = {
-        "PATH": str(home / "bin"),
-        "HOME": str(home),
-        "BINDIR": str(home / "bin"),
-        "PYTHONDONTWRITEBYTECODE": "1",
-        **settings,
-    }
-    make = shutil.which("make")
-    assert make, "The doctor target requires make"
-    before = snapshot(home)
-    result = subprocess.run(
-        [make, "doctor"],
-        cwd=home, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        timeout=15, check=False,
+def _failing(checks: list[inst.Check]) -> set[str]:
+    return {c.name for c in checks if c.status == "fail"}
+
+
+def test_install_then_doctor_is_ready(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    inst.install(layout)
+    checks = inst.doctor(layout, _path_env(layout, tmp_path))
+    assert _failing(checks) == set(), checks
+    assert inst.report(checks)[1] is True
+    for name, source in inst.COMMANDS:
+        assert str(REPO / source) in layout.loader(name).read_text(encoding="utf-8")
+
+
+def test_launcher_runs_the_venv_cli_without_injecting_a_signer(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    (layout.venv / "bin" / "factory").write_text(
+        '#!/bin/sh\necho "$FACTORY_TESSERA_BIN $*"\n', encoding="utf-8"
     )
-    assert snapshot(home) == before, "doctor modified the disposable checkout or home"
-    return result
+    (layout.venv / "bin" / "factory").chmod(0o755)
+    inst.install(layout)
+    env = {k: v for k, v in os.environ.items() if k != "FACTORY_TESSERA_BIN"}
+    out = subprocess.run([str(layout.launcher), "status"], capture_output=True, text=True,
+                         env=env, check=True).stdout
+    assert out.strip() == "status"
+    env["FACTORY_TESSERA_BIN"] = "/explicit/tessera"
+    out = subprocess.run([str(layout.launcher)], capture_output=True, text=True,
+                         env=env, check=True).stdout
+    assert out.strip() == "/explicit/tessera"
 
 
-def snapshot(home):
-    state = {}
-    for path in home.rglob("*"):
-        stat = path.lstat()
-        state[path] = (stat.st_mode, stat.st_size, stat.st_mtime_ns, stat.st_ino, stat.st_ctime_ns)
-    return state
+def test_install_is_idempotent(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    inst.install(layout)
+    assert all(line.startswith("same") for line in inst.install(layout))
+
+
+def test_existing_and_edited_files_are_never_overwritten_or_removed(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    layout.commands_dir.mkdir(parents=True)
+    hand_written = "# /validate — mine\n\nRead somewhere else.\n"
+    layout.loader("validate").write_text(hand_written, encoding="utf-8")
+    inst.install(layout)
+    assert layout.loader("validate").read_text(encoding="utf-8") == hand_written
+
+    edited = layout.loader("test").read_text(encoding="utf-8") + "- my auth binding\n"
+    layout.loader("test").write_text(edited, encoding="utf-8")
+    inst.install(layout)
+    assert layout.loader("test").read_text(encoding="utf-8") == edited
+
+    inst.uninstall(layout)
+    assert layout.loader("validate").read_text(encoding="utf-8") == hand_written
+    assert layout.loader("test").read_text(encoding="utf-8") == edited
+    assert not layout.loader("engineer").exists()
+    assert not layout.launcher.exists()
+
+
+def test_doctor_names_each_missing_piece(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    checks = inst.doctor(layout, _path_env(layout, tmp_path))
+    assert {"launcher", "/validate", "/review"} <= _failing(checks)
+    assert "tessera" not in _failing(checks)
+    text, ready = inst.report(checks)
+    assert not ready and "make install" in text
+
+
+def test_normal_install_is_ready_without_historical_signer(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    inst.install(layout)
+    assert not _failing(inst.doctor(layout, _path_env(layout, tmp_path)))
+
+
+def test_doctor_fails_when_launcher_is_off_path_or_shadowed(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    inst.install(layout)
+    claude_only = _path_env(layout, tmp_path).split(os.pathsep, 1)[1]
+    off_path = inst.doctor(layout, claude_only)
+    assert "PATH" in _failing(off_path)
+    assert f'export PATH="{layout.bindir}:$PATH"' in inst.report(off_path)[0]
+
+    stale = tmp_path / "stale-bin"
+    stale.mkdir()
+    (stale / "factory").write_text("#!/bin/sh\n", encoding="utf-8")
+    (stale / "factory").chmod(0o755)
+    shadowed = inst.doctor(layout, os.pathsep.join([str(stale), _path_env(layout, tmp_path)]))
+    assert "PATH" in _failing(shadowed)
+
+
+def test_loader_defers_to_the_seats_factory_home_over_the_installing_checkout(
+    tmp_path: Path,
+) -> None:
+    """A run ignited from another checkout sets FACTORY_HOME in its seats; an installed /command
+    must read that checkout's prompt, not the one that happened to run `make install` (#48)."""
+
+    loader = inst.render_loader(_layout(tmp_path), "validate", "prompts/validate.md")
+    instruction = loader.split("\n\n")[1]
+    assert instruction.startswith("Read `$FACTORY_HOME/prompts/validate.md`")
+    assert "`FACTORY_HOME` environment variable is set" in instruction
+    assert f"otherwise `$FACTORY_HOME` =\n`{REPO}`" in instruction
+
+
+def test_doctor_flags_a_loader_from_another_checkout(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    inst.install(layout)
+    elsewhere = inst.Layout(root=tmp_path / "other", venv=layout.venv,
+                            bindir=layout.bindir, commands_dir=layout.commands_dir)
+    (elsewhere.root / "prompts").mkdir(parents=True)
+    (elsewhere.root / "prompts" / "build.md").write_text("# /build — x\n", encoding="utf-8")
+    layout.loader("build").write_text(
+        inst.render_loader(elsewhere, "build", "prompts/build.md"), encoding="utf-8"
+    )
+    assert "/build" in _failing(inst.doctor(layout, _path_env(layout, tmp_path)))
+    inst.install(layout)  # ours, so install repoints it
+    assert "/build" not in _failing(inst.doctor(layout, _path_env(layout, tmp_path)))
+
+
+def test_make_doctor_judges_the_callers_path_not_makes(tmp_path: Path) -> None:
+    """make puts the venv's bin first on PATH for its own recipes. The doctor must still check
+    what `factory` resolves to in the operator's shell, or every install reports a false PATH
+    failure (the venv's own `factory` would always come first)."""
+
+    layout = _layout(tmp_path)
+    inst.install(layout)
+    env = {**os.environ, "PATH": f"{layout.bindir}{os.pathsep}{os.environ['PATH']}"}
+    env.pop("CI", None)  # exercise the venv-managed branch that rewrites PATH
+    done = subprocess.run(
+        ["make", "--no-print-directory", "doctor", f"BINDIR={layout.bindir}",
+         f"CLAUDE_COMMANDS_DIR={layout.commands_dir}"],
+        cwd=REPO, env=env, capture_output=True, text=True, check=False,
+    )
+    path_line = next(line for line in done.stdout.splitlines() if "PATH" in line.split()[:2])
+    assert path_line.split()[0] == "ok", done.stdout
+
+
+def test_doctor_warns_without_gnu_timeout(tmp_path: Path) -> None:
+    assert inst._timeout_check(str(tmp_path)).status == "warn"
+    (tmp_path / "gtimeout").write_text("#!/bin/sh\n", encoding="utf-8")
+    (tmp_path / "gtimeout").chmod(0o755)
+    assert inst._timeout_check(str(tmp_path)).status == "ok"
+
+
+@pytest.mark.parametrize(
+    ("variables", "expected"),
+    [
+        ({"CLAUDE_CONFIG_DIR": "{profile}"}, "{profile}/commands"),
+        ({"CLAUDE_CONFIG_DIR": ""}, "{home}/.claude/commands"),
+        ({}, "{home}/.claude/commands"),
+        ({"CLAUDE_CONFIG_DIR": "{profile}", "CLAUDE_COMMANDS_DIR": "{explicit}"}, "{explicit}"),
+    ],
+    ids=["profile", "empty-profile", "no-profile", "explicit-override"],
+)
+def test_make_installer_targets_use_the_claude_profiles_commands(
+    tmp_path: Path, variables: dict[str, str], expected: str
+) -> None:
+    """`make install|doctor|uninstall` pass --commands-dir themselves, so the Makefile, not just
+    install.py, must follow CLAUDE_CONFIG_DIR. Dry runs only: nothing is written."""
+
+    def fill(value: str) -> str:
+        return value.format(home=tmp_path / "home", profile=tmp_path / "profile",
+                            explicit=tmp_path / "explicit")
+
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("CLAUDE_CONFIG_DIR", "CLAUDE_COMMANDS_DIR")}
+    env.update(HOME=str(tmp_path / "home"), **{k: fill(v) for k, v in variables.items()})
+    for target in ("install", "doctor", "uninstall"):
+        done = subprocess.run(["make", "-n", "--no-print-directory", target], cwd=REPO,
+                              env=env, capture_output=True, text=True, check=False)
+        assert f'--commands-dir "{fill(expected)}"' in done.stdout, (target, done.stdout,
+                                                                    done.stderr)

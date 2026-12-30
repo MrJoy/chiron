@@ -235,7 +235,7 @@ def _kindex_version(output: str) -> tuple[int, ...] | None:
     if len(versions) != 1:
         return None
     number = re.escape(".".join(versions[0]))
-    banner = r"(?:kin|kindex),?[ \t]+(?:version[ \t]+)?v?"
+    banner = r"(?:kin|kindex),?[ \t]+(?:version:?[ \t]+)?v?"
     if not (re.fullmatch("v?" + number, output.strip())
             or re.search(r"^" + banner + number + r"\b", output.strip(), re.I | re.M)):
         return None
