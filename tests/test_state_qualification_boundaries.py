@@ -53,6 +53,7 @@ def test_qualification_rejects_and_identifies_stale_evidence(
     ("scenario", "field", "value", "reason"),
     [
         ("cold", "broker_effects", 1, "broker effect"),
+        ("stale", "broker_effects", 1, "broker effect"),
         ("stale", "downstream_probe_reached", True, "crossed the admission boundary"),
     ],
 )
