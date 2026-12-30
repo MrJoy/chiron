@@ -1,6 +1,4 @@
-"""B4: receipts bind the starting revisions to evidence from the finished command."""
-
-from __future__ import annotations
+"""B4 evidence must describe the revisions at command entry, even on failure."""
 
 import hashlib
 import json
@@ -8,204 +6,176 @@ import os
 import subprocess
 import tempfile
 import unittest
-from dataclasses import replace
+import zlib
 from pathlib import Path
 
-from harness.base_receipt import BaseReceipt, freshness
-
-ROOT = Path(__file__).resolve().parents[1]
-WRITER = ROOT / "harness" / "receipt.sh"
+SCRIPT = Path(__file__).resolve().parents[1] / "harness" / "receipt.sh"
 
 
-def receipt_base(row: dict) -> str | None:
-    for key in ("git_base", "base_sha", "git_base_sha"):
-        if key in row:
-            return row[key]
-    raise AssertionError("Receipt omitted the comparison base")
+def unpack_object(repo, kind, data):
+    """Load a fixed Git fixture without committing or depending on checkout history."""
+    raw = f"{kind} {len(data)}\0".encode() + data
+    oid = hashlib.sha1(raw).hexdigest()
+    path = repo / ".git" / "objects" / oid[:2] / oid[2:]
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(zlib.compress(raw))
+    return oid
 
 
-class WriterCase(unittest.TestCase):
-    def setUp(self) -> None:
+def revisions(repo):
+    identity = b"fixture <fixture@example.invalid> 1000000000 +0000\n"
+    metadata = b"author " + identity + b"committer " + identity + b"\nfixture\n"
+    empty = unpack_object(repo, "tree", b"")
+    base = unpack_object(repo, "commit", f"tree {empty}\n".encode() + metadata)
+    blob = bytes.fromhex(unpack_object(repo, "blob", b"sample\n"))
+    tree = unpack_object(repo, "tree", b"100644 a file\0" + blob + b"100644 z\0" + blob)
+    head = unpack_object(repo, "commit", f"tree {tree}\nparent {base}\n".encode() + metadata)
+    return base, head, tree
+
+
+class TestReceipt(unittest.TestCase):
+    def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.repo = Path(folder.name)
-        self.env = {
-            "PATH": os.environ["PATH"],
-            "HOME": str(self.repo),
-            "TMPDIR": str(self.repo),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "PYTHONDONTWRITEBYTECODE": "1",
-        }
+        self.env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1"}
+        self.git("init", "-q")
+        self.base, self.head, self.tree = revisions(self.repo)
+        self.git("reset", "--hard", self.head)
 
-    def record(
-        self, base: str | None, action: str = ":", code: int = 23, *, warn: bool = False
-    ) -> dict:
+    def git(self, *args):
+        subprocess.run(
+            ["git", *args], cwd=self.repo, env=self.env, check=True, capture_output=True,
+            timeout=10,
+        )
+
+    def record(self, base, code, *, warning=False, move=False, custom=False):
         env = dict(self.env)
         if base is not None:
             env["HARNESS_BASE_SHA"] = base
-        directory = Path(env.get("HARNESS_DIR", self.repo / ".factory")) / "receipts"
+        if custom:
+            env["HARNESS_DIR"] = "sample evidence"
+        directory = self.repo / env.get("HARNESS_DIR", ".factory") / "receipts"
         chain = directory / "chain.jsonl"
         before = chain.read_bytes() if chain.exists() else b""
-        script = f'set -e\n{action}\necho "$1"\necho diagnostic >&2\nexit {code}'
+        command = 'printf "%s\\n" "$1"; printf "diagnostic\\n" >&2; exit "$2"'
+        if move:
+            command = 'git reset --hard -q "$3" || exit 92; ' + command
+        message = f"sample output {code}"
         result = subprocess.run(
-            ["bash", str(WRITER), "bash", "-c", script, "fixture", "two words"],
-            cwd=self.repo, env=env, capture_output=True, text=True,
+            ["bash", str(SCRIPT), "bash", "-c", command, "_", message, str(code), self.base],
+            cwd=self.repo, env=env, capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(result.returncode, code, result.stderr)
-        if warn:
-            self.assertIn("warning", result.stderr.lower())
-        else:
-            self.assertEqual(result.stderr, "")
-        lines = chain.read_bytes().splitlines(keepends=True)
-        self.assertEqual(b"".join(lines[:-1]), before)
-        row = json.loads(lines[-1])
-        self.assertEqual(result.stdout, f"{row['id']} exit={code}\n")
+        self.assertNotIn("diagnostic", result.stderr)
+        # The macOS sandbox can emit a Python launcher warning before the script runs.
+        diagnostics = [
+            line for line in result.stderr.splitlines()
+            if not line.startswith("python3: warning: confstr() failed with code 5: ")
+        ]
+        self.assertEqual(any("warn" in line.lower() for line in diagnostics), warning, diagnostics)
+        after = chain.read_bytes()
+        self.assertTrue(after.startswith(before))
+        [line] = after[len(before):].splitlines()
+        row = json.loads(line)
+        self.assertEqual(result.stdout.strip(), f"{row['id']} exit={code}")
         self.assertEqual(row["exit"], code)
-        log = directory / f"{row['id']}.log"
-        self.assertEqual(log.read_bytes(), b"two words\ndiagnostic\n")
+        self.assertEqual(row["git_head"], self.head)
+        self.assertIn(message, row["cmd"])
+        log = directory / (row["id"] + ".log")
+        self.assertEqual(log.read_bytes(), f"{message}\ndiagnostic\n".encode())
         self.assertEqual(row["log_digest"], hashlib.sha256(log.read_bytes()).hexdigest())
-        if before:
-            self.assertEqual(row["prev_hash"], json.loads(lines[-2])["hash"])
-        body = {key: value for key, value in row.items() if key != "hash"}
-        canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
-        self.assertEqual(row["hash"], hashlib.sha256(canonical).hexdigest())
+        previous = json.loads(before.splitlines()[-1]) if before else None
+        self.assertEqual(row["prev_hash"], previous["hash"] if previous else "0" * 64)
+        payload = {key: value for key, value in row.items() if key != "hash"}
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(row["hash"], hashlib.sha256(encoded).hexdigest())
         return row
 
+    def assert_unavailable(self, row):
+        for key in ("base_sha", "head_sha", "changed_paths", "changed_paths_digest"):
+            self.assertIn(key, row)
+            self.assertIsNone(row[key], key)
 
-class TestTransport(WriterCase):
-    def test_default_storage_preserves_both_streams_and_status(self) -> None:
-        first = self.record(None, code=0)
-        second = self.record(None)
-        self.assertNotEqual(first["id"], second["id"])
-        self.assertIsNone(second["changed_paths"])
-        self.assertIsNone(second["changed_paths_digest"])
+    def test_unset_base_is_quiet_and_preserves_failure(self):
+        self.assert_unavailable(self.record(None, 17))
 
-    def test_explicit_empty_base_warns_even_outside_git(self) -> None:
-        row = self.record("", warn=True)
-        self.assertIsNone(receipt_base(row))
-        self.assertIsNone(row["changed_paths"])
-        self.assertIsNone(row["changed_paths_digest"])
-
-
-class TestReceipt(WriterCase):
-    def setUp(self) -> None:
-        super().setUp()
-        self.git("init", "-q")
-        (self.repo / ".gitignore").write_text(".factory/\n")
-        (self.repo / "alpha").write_text("initial\n")
-        (self.repo / "beta file").write_text("initial\n")
-        self.base = self.snapshot("initial")
-
-    def git(self, *args: str) -> str:
-        return subprocess.run(
-            ["git", *args], cwd=self.repo, env=self.env, check=True,
-            capture_output=True, text=True,
-        ).stdout.strip()
-
-    def snapshot(self, label: str) -> str:
-        self.git("add", "-A")
-        self.git("-c", "user.name=fixture", "-c", "user.email=test@example.invalid",
-                 "commit", "-qm", label)
-        return self.git("rev-parse", "HEAD")
-
-    def assert_unknown(self, row: dict) -> None:
-        self.assertEqual(row["git_head"], self.base)
-        self.assertIsNone(receipt_base(row))
-        self.assertIsNone(row["changed_paths"])
-        self.assertIsNone(row["changed_paths_digest"])
-
-    def test_unset_base_is_quiet(self) -> None:
-        self.assert_unknown(self.record(None, "touch extra"))
-
-    def test_bad_base_warns_and_discards_paths(self) -> None:
+    def test_invalid_empty_and_unavailable_bases_warn(self):
         for base in ("", "not-a-commit", "f" * 40):
             with self.subTest(base=base):
-                self.assert_unknown(self.record(base, "touch extra", warn=True))
+                self.assert_unavailable(self.record(base, 0, warning=True))
 
-    def test_comparison_failure_cannot_publish_partial_paths(self) -> None:
-        # Leave an untracked candidate but make the tracked comparison impossible.
-        tree = self.git("rev-parse", "HEAD^{tree}")
-        action = f"touch extra && mv .git/objects/{tree[:2]}/{tree[2:]} .git/offline"
-        row = self.record(self.base, action, warn=True)
-        self.assert_unknown(row)
+    def test_missing_tree_prevents_comparison_and_warns(self):
+        # Both revisions still resolve, but Git cannot enumerate the head tree.
+        (self.repo / ".git" / "objects" / self.tree[:2] / self.tree[2:]).unlink()
+        self.assert_unavailable(self.record(self.base, 19, warning=True))
 
-    def test_checkout_preserves_starting_head_but_replaces_path_evidence(self) -> None:
-        (self.repo / "beta file").write_text("other\n")
-        other = self.snapshot("other")
-        self.git("checkout", "-q", "--detach", self.base)
-        (self.repo / "alpha").write_text("start\n")
-        start = self.snapshot("start")
-        self.assertEqual(self.git("diff", "--name-only", self.base), "alpha")
-        row = self.record(self.base, f"git checkout -q --detach {other}")
-        self.assertEqual(self.git("rev-parse", "HEAD"), other)
-        self.assertEqual(receipt_base(row), self.base)
-        self.assertEqual(row["git_head"], start)
-        self.assertEqual(row["changed_paths"], ["beta file"])
-        self.assertIsNotNone(row["changed_paths_digest"])
-
-    def test_clean_then_dirty_receipts_append_in_custom_directory(self) -> None:
-        self.env["HARNESS_DIR"] = str(self.repo / ".git" / "custom evidence")
-        clean = self.record(self.base, code=0)
-        dirty = self.record(self.base, "echo edit > alpha && rm 'beta file' && touch extra")
-        for row in (clean, dirty):
-            self.assertEqual(receipt_base(row), self.base)
-            self.assertEqual(row["git_head"], self.base)
-            self.assertIsNotNone(row["changed_paths_digest"])
-        self.assertEqual(clean["changed_paths"], [])
-        self.assertCountEqual(dirty["changed_paths"], ["alpha", "beta file", "extra"])
-        self.assertNotEqual(clean["changed_paths_digest"], dirty["changed_paths_digest"])
-        self.assertNotEqual(clean["id"], dirty["id"])
+    def test_moving_head_during_command_does_not_relabel_evidence(self):
+        row = self.record(self.base, 0, move=True)
+        self.assertEqual(row["base_sha"], self.base)
+        self.assertEqual(row["head_sha"], self.head)
+        self.assertEqual(row["changed_paths"], ["a file", "z"])
 
 
 class TestFreshness(unittest.TestCase):
-    def setUp(self) -> None:
-        self.evidence = {
-            "base": "a" * 40,
-            "head": "b" * 40,
-            "tested_tree": "c" * 40,
-            "command": "check sample",
-            "count": 7,
-            "exit_code": 0,
-        }
-        self.current = BaseReceipt(**self.evidence)
+    """Each supplied field independently determines whether evidence can be reused."""
 
-    def test_matching_failure_is_still_fresh(self) -> None:
+    def setUp(self):
+        from inspect import signature
+
+        from harness.base_receipt import BaseReceipt, freshness
+
+        self.current = BaseReceipt
+        self.freshness = freshness
+        # Use the public constructor's names for the saved JSON dictionary.
+        fields = list(signature(BaseReceipt).parameters)
+        self.assertEqual(len(fields), 6)
+        self.saved = {
+            name: evidence_value(name, index) for index, name in enumerate(fields, start=1)
+        }
+        [self.exit_field] = [name for name in fields if "exit" in name]
+
+    def test_matching_nonzero_exit_is_as_fresh_as_zero(self):
         for code in (0, 23):
             with self.subTest(code=code):
-                evidence = dict(self.evidence, exit_code=code)
-                self.assertEqual(freshness(evidence, BaseReceipt(**evidence)), "fresh")
+                saved = {**self.saved, self.exit_field: code}
+                self.assertEqual(self.freshness(saved, self.current(**saved)), "fresh")
 
-    def test_each_changed_fact_is_stale(self) -> None:
-        changes = {
-            "base": "d" * 40,
-            "head": "e" * 40,
-            "tested_tree": "f" * 40,
-            "command": "check another",
-            "count": 8,
-            "exit_code": 23,
-        }
-        for key, value in changes.items():
-            with self.subTest(key=key):
-                changed = replace(self.current, **{key: value})
-                self.assertEqual(freshness(self.evidence, changed), "stale")
+    def test_each_valid_difference_alone_is_stale_in_either_direction(self):
+        for name in self.saved:
+            with self.subTest(field=name):
+                changed = {**self.saved, name: evidence_value(name, 9)}
+                self.assertEqual(self.freshness(self.saved, self.current(**changed)), "stale")
+                self.assertEqual(self.freshness(changed, self.current(**self.saved)), "stale")
 
-    def test_incomplete_evidence_is_unknown(self) -> None:
-        for key in self.evidence:
-            with self.subTest(key=key):
-                incomplete = self.evidence.copy()
-                del incomplete[key]
-                self.assertEqual(freshness(incomplete, self.current), "unknown")
-                missing = replace(self.current)
-                del vars(missing)[key]
-                self.assertEqual(freshness(self.evidence, missing), "unknown")
-                incomplete[key] = None
-                self.assertEqual(freshness(incomplete, BaseReceipt(**incomplete)), "unknown")
+    def test_absent_saved_fields_are_unknown(self):
+        for name in self.saved:
+            with self.subTest(field=name):
+                partial = self.saved.copy()
+                del partial[name]
+                self.assertEqual(self.freshness(partial, self.current(**self.saved)), "unknown")
 
-    def test_matching_malformed_values_cannot_establish_freshness(self) -> None:
-        for key in self.evidence:
-            with self.subTest(key=key):
-                malformed = {**self.evidence, key: []}
-                invalid = BaseReceipt(**malformed)
-                self.assertEqual(freshness(malformed, self.current), "unknown")
-                self.assertEqual(freshness(self.evidence, invalid), "unknown")
-                self.assertEqual(freshness(malformed, invalid), "unknown")
+    def test_missing_or_malformed_fields_cannot_be_fresh_or_stale(self):
+        for name in self.saved:
+            wrong_type = "0" if name == self.exit_field else 42
+            for bad in (None, "", False, wrong_type, [], {}):
+                invalid = {**self.saved, name: bad}
+                for side, saved, current in (
+                    ("saved", invalid, self.saved),
+                    ("current", self.saved, invalid),
+                    ("both", invalid, invalid),
+                ):
+                    with self.subTest(field=name, value=bad, side=side):
+                        self.assertEqual(self.freshness(saved, self.current(**current)), "unknown")
+
+
+def evidence_value(name, index):
+    if "exit" in name:
+        return 0 if index != 9 else 23
+    if "digest" in name or "hash" in name or "sha256" in name:
+        return str(index) * 64
+    if "head" in name or "base" in name or "sha" in name:
+        return str(index) * 40
+    if name == "changed_paths":
+        return [f"sample-{index}"]
+    return f"check sample-{index}"

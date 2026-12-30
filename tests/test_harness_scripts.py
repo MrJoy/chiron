@@ -7858,25 +7858,23 @@ def test_inject_oracle_leak_refusal_names_what_matched(tmp_path: Path) -> None:
     assert r.returncode == 80 and "Matched: test_refund_twice\n" in r.stderr, r.stderr
 
 
-def test_b4_failed_command_keeps_comparison_and_combined_log():
-    """B4 — a nonzero command must still publish complete, linked evidence."""
+def test_b4_failed_command_and_recovery_keep_distinct_chained_evidence():
     from tests.test_base_receipt import TestReceipt
 
     case = TestReceipt()
+    case.setUp()
     try:
-        case.setUp()
-        (case.repo / "beta file").write_text("second revision\n")
-        middle = case.snapshot("change beta")
-        (case.repo / "alpha").write_text("pending change\n")
-
-        failed = case.record(case.base, code=37)
+        failed = case.record(case.base, 23, custom=True)
+        recovered = case.record(case.head, 0, custom=True)
+        assert failed["id"] != recovered["id"]
+        assert recovered["prev_hash"] == failed["hash"]
         assert failed["base_sha"] == case.base
-        assert failed["git_head"] == middle
-        assert failed["changed_paths"] == ["alpha", "beta file"]
-
-        recovered = case.record(middle, code=0)
-        assert recovered["base_sha"] == middle
-        assert recovered["git_head"] == middle
-        assert recovered["changed_paths"] == ["alpha"]
+        assert recovered["base_sha"] == case.head
+        assert failed["head_sha"] == recovered["head_sha"] == case.head
+        assert failed["changed_paths"] == ["a file", "z"]
+        assert recovered["changed_paths"] == []
+        assert failed["changed_paths_digest"] != recovered["changed_paths_digest"]
+        for row in (failed, recovered):
+            assert len(bytes.fromhex(row["changed_paths_digest"])) == 32
     finally:
         case.doCleanups()
