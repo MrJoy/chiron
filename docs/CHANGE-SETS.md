@@ -42,6 +42,11 @@ Separate components with a single forward slash. Absolute paths, drive
 prefixes, backslashes, NULs, trailing slashes and `.` or `..` components
 raise `ValueError`. Pass a collection of paths even for a single change.
 
+Use an empty list for a known empty diff. A one-shot iterator is consumed
+in full before path validation. Empty or exhausted iterators raise
+`ValueError` because they cannot prove the diff was empty. After a path
+error, retry with the complete corrected diff in a fresh collection.
+
 Give members in the same repository the same `repository` identifier.
 Omitting it places them in the shared `"default"` repository. A change
 matches any interface declared in the advancing member's repository,

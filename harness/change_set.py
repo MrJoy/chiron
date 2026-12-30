@@ -10,6 +10,13 @@ from uuid import UUID, uuid4
 def _validated_paths(paths: Iterable[str]) -> set[str]:
     if isinstance(paths, (str, bytes, bytearray)) or not isinstance(paths, Iterable):
         raise ValueError("expected a collection of paths")
+    # Consume a one-shot diff before validation so a bad path cannot leave
+    # a valid-looking suffix for a retry. Exhaustion is ambiguous with reuse.
+    iterator = iter(paths)
+    if iterator is paths:
+        paths = tuple(iterator)
+        if not paths:
+            raise ValueError("empty or exhausted iterator; supply the complete diff")
     result = set()
     for path in paths:
         if (

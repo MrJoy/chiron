@@ -50,6 +50,17 @@ class ChangeSetTests(unittest.TestCase):
         reviewed = current.record_review("api", B, generation=current.generation, ready=True)
         self.assertFalse(reviewed.ready)
 
+    def test_invalid_diff_retry_cannot_approve_only_the_suffix(self) -> None:
+        files = iter(["schema.json", "", "notes"])
+        with self.assertRaises(ValueError):
+            self.group.advance("api", B, files)
+        with self.assertRaises(ValueError):
+            self.group.advance("api", B, files)
+
+        current = self.group.advance("api", B, iter(["schema.json", "notes"]))
+        reviewed = current.record_review("api", B, generation=current.generation, ready=True)
+        self.assertFalse(reviewed.ready)
+
     def test_private_change_requires_only_new_pin_review(self) -> None:
         current = self.group.advance("api", C, ["other/schema.json"])
         self.assertFalse(current.ready)
