@@ -14,7 +14,7 @@ group = ChangeSet((
 ))
 assert [m.name for m in group.members] == ["api#1", "client#2"]
 group = group.advance(
-    "api#1", "c" * 40, ["schema.json", "contract.json"],
+    "api#1", "c" * 40, changed_files=["schema.json", "contract.json"],
     interfaces={"api#1": ("contract.json",)},
 )
 assert not group.ready
@@ -30,9 +30,11 @@ Members appear in dependency order. Empty sets, duplicate names, unknown
 references and cycles raise `ValueError`. Readiness defaults to false.
 The group is ready only when every member is ready and no review is stale.
 
-Keep the returned snapshot after each update. On every head change, pass
-the complete list of repository-relative changed paths since the previous
-pin, including deletions and both names of renames. Interface paths match
+Keep the returned snapshot after each update. Call
+`advance(name, commit, changed_files, *, interfaces=None)` with a new
+commit. Repeating the current pin raises `ValueError`. The required
+`changed_files` argument lists all repository-relative changes since the
+previous pin, including deletions and both names of renames. Interface paths match
 exactly. A new pin clears that member's readiness. An interface change
 also marks every other review stale, even outside the dependency chain.
 An unrelated change cannot clear a peer's stale flag.
@@ -57,8 +59,10 @@ different repository do not trigger invalidation.
 When paths move, pass `interfaces` to `advance` as shown above. Supply the
 complete replacement tuple for each affected owner, including unchanged
 paths. An empty tuple removes that owner's declarations. Omitted owners
-keep their paths. Unknown owners and owners in another repository are
-rejected. Changing the declared path set also invalidates peer reviews.
+keep their paths. Unknown owners and owners in another repository raise
+`ValueError` before the helper reads `changed_files`. Changing the declared
+path set invalidates peer reviews even with an empty diff. Subsequent
+updates match the replacement paths.
 
 Each pin change creates a new generation. Capture it before assessment
 and return it with the member name, commit and result. Apply results to
