@@ -22,6 +22,8 @@ _HARNESS_ROOT = str(pathlib.Path(__file__).resolve().parent)
 if _HARNESS_ROOT not in sys.path:
     sys.path.insert(0, _HARNESS_ROOT)
 
+import agreement_contract  # noqa: E402
+import semantic_union  # noqa: E402
 from agreement_contract import (  # noqa: E402
     AgreementContractError,
     _atomic_replace,
@@ -617,15 +619,17 @@ def render_sections(plan: GuidancePlan) -> dict[str, str]:
     # at every line boundary recognized by agreement_contract.derive_regions.
     product = ["  ".join(line.splitlines(keepends=True)) for line in product]
     sections = {}
-    for name, lines in (
-        ("product-specification.md", product),
-        ("architecture.md", architecture),
-        ("testing-strategy.md", testing),
+    for name, lines, other_markers in (
+        ("product-specification.md", product, (semantic_union.BEGIN, semantic_union.END)),
+        ("architecture.md", architecture, ()),
+        ("testing-strategy.md", testing, (agreement_contract.BEGIN, agreement_contract.END)),
     ):
-        # Phase generation counts marker substrings even inside indented prose.
-        # Escape literal markers before adding the section's own boundaries.
-        body = re.sub(r"<(?=!-- FACTORY-[A-Z0-9-]+:(?:BEGIN|END) -->)", "&lt;", "\n".join(lines))
+        # Phase generation counts these exact substrings even inside prose.
+        # Leave examples of unrelated markers literal.
         begin, end = MARKERS[name]
+        body = "\n".join(lines)
+        for marker in (begin, end, *other_markers):
+            body = body.replace(marker, "&lt;" + marker[1:])
         sections[name] = f"{begin}\n{body}\n{end}\n"
     return sections
 
