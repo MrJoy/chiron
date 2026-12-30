@@ -3,7 +3,12 @@
 Set `HARNESS_BASE_SHA` before invoking `harness/receipt.sh`. The writer captures
 the supplied base and Git HEAD before running the command, even for shell
 builtins. It uses that same base for the post-command diff and saves it as
-`base_sha` alongside `git_head` before hashing the receipt.
+`base_sha` before hashing the receipt. Every new row includes the starting
+HEAD as both `head_sha` and the existing `git_head`, even when no base is
+supplied. Both fields contain `"none"` if HEAD cannot be resolved.
+The comparison ignores Git replacement refs and reports paths relative to
+the repository root, including non-ignored untracked files anywhere in the
+worktree. The wrapped command still runs in the caller's directory.
 Supply a full local commit ID (40 or 64 lowercase hex digits). Only a
 successful diff and untracked file listing can produce a known path set.
 A clean comparison records `[]` and the digest of the empty string.

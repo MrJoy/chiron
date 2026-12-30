@@ -11,7 +11,7 @@ H="${HARNESS_DIR:-.factory}"; R="$H/receipts"; mkdir -p "$R"
 export _RID="R-$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
 export _RLOG="$R/$_RID.log" _RCHAIN="$R/chain.jsonl"
 export _RCMD="$*" _RSTART="$(date -u +%FT%TZ)"
-export _RHEAD="$(git rev-parse HEAD 2>/dev/null || echo none)"
+export _RHEAD="$(git --no-replace-objects rev-parse --verify HEAD 2>/dev/null || echo none)"
 readonly _RBASE="${HARNESS_BASE_SHA:-}"
 export _RDIRTY="$(git status --porcelain 2>/dev/null | python3 -c \
   'import sys,hashlib;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
@@ -19,13 +19,17 @@ export _RDIRTY="$(git status --porcelain 2>/dev/null | python3 -c \
 ( "$@" ) >"$_RLOG" 2>&1; export _REC=$?
 # Compare the post-command tree. A partial listing must never look like a clean diff.
 receipt_paths() {
-  local commit
+  local commit root
+  # Compare the named object itself, without changing Git for the wrapped command.
+  local -x GIT_NO_REPLACE_OBJECTS=1
   [[ $_RBASE =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
+  root=$(git rev-parse --show-toplevel) || return 1
   commit=$(git rev-parse --verify "$_RBASE^{commit}") || return 1
   # Reject tag IDs and abbreviations that resolve to a different full ID.
   [[ $commit == "$_RBASE" ]] || return 1
-  { git diff --name-only "$commit" -- &&
-    git ls-files --others --exclude-standard
+  # ls-files otherwise limits discovery to the caller's directory.
+  { git -C "$root" diff --name-only "$commit" -- &&
+    git -C "$root" ls-files --others --exclude-standard
   } | sort -u
 }
 
@@ -250,7 +254,8 @@ with open(chain, "a+") as f:
 
     body = {"id": os.environ["_RID"], "ts": os.environ["_RSTART"],
             "cmd": os.environ["_RCMD"], "exit": int(os.environ["_REC"]),
-            "git_head": os.environ["_RHEAD"], "base_sha": base_sha,
+            "git_head": os.environ["_RHEAD"], "head_sha": os.environ["_RHEAD"],
+            "base_sha": base_sha,
             "dirty_digest": os.environ["_RDIRTY"],
             "log": os.environ["_RLOG"],
             "log_digest": hashlib.sha256(log_bytes).hexdigest(),
