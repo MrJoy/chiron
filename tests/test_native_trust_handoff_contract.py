@@ -3,6 +3,8 @@
 import hashlib
 import json
 import os
+import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -12,23 +14,21 @@ import pytest
 from harness import native_trust_handoff, role_inputs, run_record
 
 
-def git(repo, *args):
+def git(repo, env, *args):
     subprocess.run(
-        ["git", *args], cwd=repo, env={"PATH": os.environ["PATH"]}, check=True, timeout=10
+        ["git", *args], cwd=repo, env=env, check=True, timeout=10
     )
 
 
 @pytest.fixture
-def prepared(tmp_path):
+def prepared(tmp_path, fixture_coordinator_env):
+    env = fixture_coordinator_env
     repo = tmp_path / "source"
     repo.mkdir()
-    git(repo, "init", "-q")
+    git(repo, env, "init", "-q")
     (repo / "spec.txt").write_text("sample input")
-    git(repo, "add", "spec.txt")
-    git(
-        repo, "-c", "user.name=fixture", "-c", "user.email=test@example.invalid",
-        "commit", "-qm", "sample",
-    )
+    git(repo, env, "add", "spec.txt")
+    git(repo, env, "commit", "-qm", "sample")
 
     runs = tmp_path / "runs"
     root = run_record.create(runs, "task", repo, b"Report only")
@@ -61,7 +61,7 @@ def test_agent_limit_accepts_64_characters_and_refuses_65(prepared):
         handoff(runs, agent + "a")
 
 
-def module_cli(runs, repeat=None):
+def module_cli(runs, env, repeat=None):
     options = {
         "--runs": str(runs),
         "--role": "tester",
@@ -74,7 +74,7 @@ def module_cli(runs, repeat=None):
     return subprocess.run(
         [sys.executable, "-B", "-m", "harness.native_trust_handoff", "task", *args],
         cwd=Path(__file__).resolve().parents[1],
-        env={"PATH": os.environ["PATH"]},
+        env=env,
         capture_output=True,
         timeout=10,
         check=False,
@@ -82,9 +82,11 @@ def module_cli(runs, repeat=None):
 
 
 @pytest.mark.parametrize("selector", ["--runs", "--role", "--agent", "--transport-observation"])
-def test_module_rejects_even_identical_duplicate_selectors(prepared, selector):
+def test_module_rejects_even_identical_duplicate_selectors(
+    prepared, fixture_coordinator_env, selector
+):
     runs, _ = prepared
-    result = module_cli(runs, selector)
+    result = module_cli(runs, fixture_coordinator_env, selector)
     assert result.returncode == 2
     assert result.stdout == b""
     assert result.stderr.strip() == b'{"error":"native-trust-handoff-unavailable"}'
@@ -111,14 +113,35 @@ def test_both_digests_cover_sorted_compact_json_regardless_of_receipt_order(prep
     assert digests[0] == digests[1]
 
 
-def file_contents(root):
-    return {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+def tree_snapshot(root):
+    entries = {}
+    for path in (root, *root.rglob("*")):
+        mode = path.lstat().st_mode
+        payload = None
+        if stat.S_ISLNK(mode):
+            payload = os.readlink(path)
+        elif stat.S_ISREG(mode):
+            payload = path.read_bytes()
+        entries[path.relative_to(root)] = (mode, payload)
+    return entries
 
 
-def test_module_warns_with_final_newline_without_writes_or_authorization(prepared, tmp_path):
+def assert_safety_warning(message):
+    warning = " ".join(message.casefold().split())
+    prohibition = r"\b(?:do not|don't|never|must not|avoid) "
+    retry = r"retry(?:ing)? (?:a |the |any )?denied sockets?\b"
+    change = r"(?:chang(?:e|ing)|modify(?:ing)?|alter(?:ing)?) (?:the )?trust settings\b"
+    # One prohibition can govern both actions, or each can have its own.
+    assert re.search(prohibition + rf"(?:{change},? (?:or|and) )?" + retry, warning), message
+    assert re.search(prohibition + rf"(?:{retry},? (?:or|and) )?" + change, warning), message
+
+
+def test_module_warns_with_final_newline_without_writes_or_authorization(
+    prepared, tmp_path, fixture_coordinator_env
+):
     runs, _ = prepared
-    before = file_contents(tmp_path)
-    result = module_cli(runs)
+    before = tree_snapshot(tmp_path)
+    result = module_cli(runs, fixture_coordinator_env)
     assert result.returncode == 77, result.stderr
     assert result.stdout.endswith(b"\n")
     report = json.loads(result.stdout)
@@ -126,5 +149,5 @@ def test_module_warns_with_final_newline_without_writes_or_authorization(prepare
     assert report["launchAuthorized"] is False
     assert report["nativeDecisionAuthorized"] is False
     assert report["transport"] == {"reported": "denied", "verified": False}
-    assert "do not retry a denied socket or change trust settings." in report["nextStep"]
-    assert file_contents(tmp_path) == before
+    assert_safety_warning(report["nextStep"])
+    assert tree_snapshot(tmp_path) == before
