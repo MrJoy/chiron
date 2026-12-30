@@ -1,4 +1,4 @@
-"""Keeper holds must identify the evidence behind the latest checks for a commit."""
+"""S-chiron-211-1. Keeper holds must identify the evidence behind the latest checks for a commit."""
 
 import json
 
@@ -37,9 +37,10 @@ def test_pass_cannot_hide_damage_or_appear_among_unreadable_paths(tmp_path):
         ("validation/broken/result.json", "validation/truncated/result.json"))
 
 
-def test_damage_cannot_override_a_known_failure(tmp_path):
+@pytest.mark.parametrize("status", ["tests-failed", "tests-timed-out"])
+def test_damage_cannot_override_a_known_failure(tmp_path, status):
     write_result(tmp_path, "broken", "{")
-    write_result(tmp_path, "failed", json.dumps(check("tests-failed")))
+    write_result(tmp_path, "failed", json.dumps(check(status)))
     assert recorded(tmp_path, COMMIT) == Validation(
         "validation-failed", ("validation/failed/result.json",))
 
@@ -76,10 +77,17 @@ def test_swapping_completion_times_reverses_the_same_commands_outcome(tmp_path):
 
 @pytest.mark.parametrize("rerun", ["unit", "integration"])
 def test_successful_rerun_cannot_clear_another_commands_failure(tmp_path, rerun):
-    # S-chiron-211-1 round three: an integration pass must leave the unit failure in force.
     write_result(tmp_path, "a", json.dumps(check("tests-failed")))
     write_result(tmp_path, "b", json.dumps(check("tests-failed", command="integration")))
     write_result(tmp_path, "c", json.dumps(check("tests-passed", LATE, command=rerun)))
     assert recorded(tmp_path, COMMIT) == Validation(
         "validation-failed", ("validation/a/result.json", "validation/b/result.json",
                               "validation/c/result.json"))
+
+
+def test_successful_rerun_leaves_only_damaged_evidence_unreadable(tmp_path):
+    write_result(tmp_path, "z", json.dumps(check("tests-timed-out", EARLY)))
+    write_result(tmp_path, "broken", "{")
+    write_result(tmp_path, "a", json.dumps(check("tests-passed", LATE)))
+    assert recorded(tmp_path, COMMIT) == Validation(
+        "validation-unreadable", ("validation/broken/result.json",))
