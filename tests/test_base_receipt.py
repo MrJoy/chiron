@@ -1,12 +1,34 @@
 import json
+import os
+import subprocess
+import tempfile
 import unittest
 from dataclasses import asdict, dataclass, replace
+from pathlib import Path
 from threading import Lock
 
 from harness.base_receipt import BaseReceipt, freshness
 
 
 class BaseReceiptTests(unittest.TestCase):
+    def test_writer_records_supplied_base_and_head(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        revisions = subprocess.check_output(
+            ["git", "rev-list", "--max-count=2", "HEAD"], cwd=root, text=True
+        ).splitlines()
+        head, base = revisions[0], revisions[-1]
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(
+                ["bash", "harness/receipt.sh", "printf", "1 passed in 0.01s\\n"],
+                cwd=root,
+                env={**os.environ, "HARNESS_DIR": directory, "HARNESS_BASE_SHA": base},
+                check=True,
+            )
+            receipt = json.loads((Path(directory) / "receipts" / "chain.jsonl").read_text())
+        self.assertEqual(receipt["test_count"], 1)
+        self.assertEqual(receipt["git_head"], head)
+        self.assertEqual(receipt.get("base_sha"), base)
+
     def setUp(self) -> None:
         self.current = BaseReceipt("a" * 40, "b" * 40, "c" * 40, "make test", 12, 0)
         self.saved = json.loads(json.dumps(asdict(self.current)))
