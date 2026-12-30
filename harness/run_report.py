@@ -440,7 +440,7 @@ def scan(folders: list[str]) -> Iterator[Row]:
 
 
 def _fitted(runs: list[Row], room: int) -> list[Row]:
-    """The same runs in no more than this many bytes. The largest are only named, and say so."""
+    """Fit runs in the byte budget, keeping named warnings wherever possible."""
 
     sizes = [len(json.dumps(row)) + 2 for row in runs]
     total = sum(sizes)
@@ -449,8 +449,31 @@ def _fitted(runs: list[Row], room: int) -> list[Row]:
             break
         named: Row = {key: runs[number][key] for key in ("run", "repo") if key in runs[number]}
         runs[number] = {**named, "seats": None, "why": "too large"}
-        total += len(json.dumps(runs[number])) + 2 - sizes[number]
-    return runs
+        size = len(json.dumps(runs[number])) + 2
+        total += size - sizes[number]
+        sizes[number] = size
+    if total <= room:
+        return runs
+
+    # Even the warnings can overflow. Clear the largest repository names first.
+    savings = [(len(json.dumps(row["repo"])) - len("null"), i)
+               for i, row in enumerate(runs) if row.get("repo") is not None]
+    for saved, i in sorted(savings, reverse=True):
+        if saved <= 0:
+            break
+        runs[i]["repo"] = None
+        total -= saved
+        sizes[i] -= saved
+        if total <= room:
+            return runs
+
+    # If even run names alone exceed the budget, keep the warnings that fit.
+    fitted = []
+    for row, size in zip(runs, sizes, strict=True):
+        if size <= room:
+            fitted.append(row)
+            room -= size
+    return fitted
 
 
 def message(folders: list[str], now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> Row:
