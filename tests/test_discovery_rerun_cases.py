@@ -19,10 +19,11 @@ class DiscoveryRerunCases(unittest.TestCase):
     def test_invalid_stderr_with_valid_stdout(self):
         self.check_rerun(self.valid + "; import sys; sys.stderr.buffer.write(b'\\xff')")
 
-    valid = "print(%r)" % json.dumps({
+    inventory = json.dumps({
         "schema_version": discovery_check.INVENTORY_SCHEMA,
         "tests": [{"module": "sample_test.py", "name": "sample"}],
     })
+    valid = f"print({inventory!r})"
 
     def check_rerun(self, invalid):
         with tempfile.TemporaryDirectory() as directory:
