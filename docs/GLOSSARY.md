@@ -16,6 +16,12 @@ The bold term may wrap across lines. End each definition with its own
 binding and all 64 lowercase hexadecimal digest digits. Quoted examples
 and inline code in the explanation do not supply that binding.
 
+Run `python3 scripts/check_glossary.py` without arguments. On success it
+prints `GREEN` and the number of verified entries to stdout and exits 0.
+The count must include every definition, including those with wrapped
+terms. A missing referent or malformed digest produces `RED` and the
+affected term on stderr and exits 1. The checker writes no files.
+
 To renew a stale entry: re-read the symbol, update the definition if the
 behavior moved, re-derive the digest.
 
