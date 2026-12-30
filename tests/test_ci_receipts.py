@@ -8,9 +8,12 @@ between two accounts, are in ``test_ci_receipts_accounts``.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import pwd
+import signal
+import socket
 import subprocess
 import sys
 from dataclasses import replace
@@ -500,6 +503,42 @@ def test_it_asks_github_with_nothing_but_python_and_a_copy_of_factory(tmp_path):
 
 # An http address is on this machine, so the settings say whose port it is.
 LEDGER = {"url": "http://127.0.0.1:1", "token_file": "token", "ledger_account": ME}
+
+
+@pytest.mark.parametrize("flags, interrupt, expected", [
+    pytest.param(["--once"], True, 130, id="once-interrupted"),
+    pytest.param(["--once"], False, 0, id="once-completed"),
+    pytest.param([], True, 0, id="continuous-interrupted"),
+])
+def test_receipts_exit_with_no_test_jobs(tmp_path, flags, interrupt, expected):
+    token = tmp_path / "token"
+    token.write_text("test-token")
+    path = tmp_path / "ci.json"
+    with socket.create_server(("127.0.0.1", 0)) as ledger_server:
+        ledger_server.settimeout(30)
+        path.write_text(json.dumps({
+            "url": f"http://127.0.0.1:{ledger_server.getsockname()[1]}",
+            "token_file": str(token), "ledger_account": ME,
+            "repos": {"shop": {**SETTINGS, "jobs": None}}}))
+        command = [sys.executable, "-m", "factory_runtime.cli", "receipts",
+                   "--synedrion", str(path), *flags]
+        with subprocess.Popen(command, cwd=ROOT) as process:
+            try:
+                connection, _ = ledger_server.accept()
+                with connection, connection.makefile("rb") as request:
+                    connection.settimeout(10)
+                    assert request.readline().split()[:2] == [b"GET", b"/v1/views/stopped"]
+                    http.client.parse_headers(request)
+                    if interrupt:
+                        # Keep the read pending until the CLI handles Ctrl-C.
+                        process.send_signal(signal.SIGINT)
+                    else:
+                        connection.sendall(b'HTTP/1.0 200 OK\r\nContent-Length: 27\r\n\r\n'
+                                           b'{"ok": true, "waiting": []}')
+                    assert process.wait(timeout=10) == expected
+            finally:
+                if process.poll() is None:
+                    process.kill()
 
 
 @pytest.mark.parametrize("change", [

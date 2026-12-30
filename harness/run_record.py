@@ -1150,14 +1150,26 @@ def _select_dispatch(root: Path, only: str, *, synthetic: bool = False) -> Contr
     return controller
 
 
-def _require_restart_window(tmux: list[str], run: str, only: str, env: dict[str, str]) -> None:
+def operator_command(action: str, run: str, runs: Path, *extra: str) -> str:
+    """The command that reaches this run with the Factory that holds it.
+
+    Only a run started by `factory` can name `factory`: the one on PATH may be another
+    installation, which cannot read a run this checkout made."""
+    if os.environ.get("FACTORY_ATTACH_VIA_CLI") == "1":
+        return shlex.join(["factory", action, run, "--runs", str(runs), *extra])
+    return shlex.join([sys.executable, str(Path(__file__).resolve()), action,
+                       "--runs", str(runs), "--run", run, *extra])
+
+
+def _require_restart_window(tmux: list[str], run: str, only: str, env: dict[str, str],
+                            runs: Path) -> None:
     """Observe the exact retained server and window, without creating either."""
     import subprocess
 
     state = _session_state(tmux, run, env)
     if state == "absent":
         raise ValueError(f"run {run}'s session is gone; restart the whole run with "
-                         f"`factory resume {run}`")
+                         f"`{operator_command('resume', run, runs)}`")
     if state != "live":
         raise ValueError(f"run {run}'s session could not be read; nothing was started")
     try:
@@ -1691,7 +1703,7 @@ def start(runs: Path, run: str, only: str = "", *,
 
         if only:
             # Keep the existing zero-connection refusal for invalid restart windows.
-            _require_restart_window(tmux, run, only, env)
+            _require_restart_window(tmux, run, only, env, root.parent)
 
         def budget() -> float:
             wall = min(controller.operation["identity_expires_at"],
@@ -1712,7 +1724,7 @@ def start(runs: Path, run: str, only: str = "", *,
                 if tmux_command(controller.doc) != tmux:
                     raise ValueError("configured tmux changed; nothing was started")
                 if only:
-                    _require_restart_window(tmux, run, only, env)
+                    _require_restart_window(tmux, run, only, env, root.parent)
                 else:
                     _require_new_session(tmux, run, env)
                 if readiness is None:
@@ -1794,7 +1806,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                         "--runs", str(root.parent), "--run", run,
                         *(["--seat", only] if only else [])])
     if only:
-        _require_restart_window(tmux, run, only, tmux_env)
+        _require_restart_window(tmux, run, only, tmux_env, root.parent)
     elif dispatch is not None:
         _require_new_session(tmux, run, tmux_env)
     elif subprocess.run([*tmux, "has-session", "-t", f"={run}"],
@@ -2006,6 +2018,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             "GH_CONFIG_DIR", *GITHUB_ENV, *CA_ENV, *OTEL_ENV,
             # A kickoff Validator's human is told through the desktop session.
             "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
+            "FACTORY_ATTACH_VIA_CLI",  # which command its notices name (operator_command)
         ) if key in os.environ}
         lifecycle_env.update(FACTORY_TMUX=tmux[0], PYTHONPATH=str(home))
         fd = os.open(root / "lifecycle.log", os.O_CREAT | os.O_APPEND | os.O_WRONLY
