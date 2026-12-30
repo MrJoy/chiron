@@ -80,6 +80,13 @@ class BaseReceiptTests(unittest.TestCase):
                 del partial[key]
                 self.assertEqual(freshness(partial, self.current), "unknown")
 
+    def test_each_missing_current_field(self) -> None:
+        for key in self.saved:
+            with self.subTest(key=key):
+                current = replace(self.current)
+                del vars(current)[key]
+                self.assertEqual(freshness(self.saved, current), "unknown")
+
     def test_invalid_evidence(self) -> None:
         for change in ({"base": "main"}, {"head": "0" * 40}, {"tested_tree": None},
                        {"command": " "}, {"count": -1}, {"count": 12.0},

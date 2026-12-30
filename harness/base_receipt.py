@@ -39,7 +39,8 @@ def freshness(saved: object, current: BaseReceipt) -> Literal["fresh", "stale", 
         return "unknown"
     if any(type(key) is not str for key in saved):
         return "unknown"
-    if saved.keys() != {field.name for field in fields(BaseReceipt)}:
+    expected = {field.name for field in fields(BaseReceipt)}
+    if saved.keys() != expected or vars(current).keys() != expected:
         return "unknown"
     recorded = BaseReceipt(**saved)
     if not _complete(recorded) or not _complete(current):
