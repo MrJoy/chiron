@@ -335,7 +335,13 @@ def _ledger(directory, seat, *, write=False):
 
 
 def _append(stream, row):
-    stream.write((json.dumps(row) + "\n").encode())
+    """Keep a readable final record separate even if its newline is missing."""
+    separator = b""
+    if stream.seek(0, os.SEEK_END):
+        stream.seek(-1, os.SEEK_END)
+        if stream.read(1) != b"\n":
+            separator = b"\n"
+    stream.write(separator + (json.dumps(row) + "\n").encode())
     return row
 
 
