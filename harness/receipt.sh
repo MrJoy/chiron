@@ -30,12 +30,12 @@ receipt_paths() {
 }
 
 export _RVERIFIED_BASE="" _RCHANGED=""
-if [ -n "$_RBASE" ]; then
+if [ "${HARNESS_BASE_SHA+x}" = x ]; then
   if _RCHANGED=$(receipt_paths 2>/dev/null); then
     export _RVERIFIED_BASE="$_RBASE"
   else
     _RCHANGED=""
-    echo "receipt.sh: base comparison failed, base and changed paths are unknown" >&2
+    echo "receipt.sh: warning: base comparison failed, base and changed paths are unknown" >&2
   fi
 fi
 python3 - <<'PY'

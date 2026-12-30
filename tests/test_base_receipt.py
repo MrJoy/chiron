@@ -12,7 +12,10 @@ import os
 import subprocess
 import tempfile
 import unittest
+from dataclasses import asdict, replace
 from pathlib import Path
+
+from harness.base_receipt import BaseReceipt, freshness
 
 WRITER = Path(__file__).resolve().parents[1] / "harness" / "receipt.sh"
 
@@ -116,10 +119,12 @@ class TestBaseReceipt(ReceiptCase):
         self.evidence(self.record(self.head), self.head, [])
 
     def test_starting_pair_survives_command_changing_head_and_base(self):
+        self.assertEqual(self.git("diff", "--name-only", self.middle), "alpha")
         action = f"export HARNESS_BASE_SHA={self.head}\ngit checkout -q {self.first}"
         row = self.record(self.middle, action=action)
         self.assertEqual(self.git("rev-parse", "HEAD"), self.first)
-        self.evidence(row, self.middle, ["alpha"])
+        # Checkout restores alpha and removes the file added in the middle commit.
+        self.evidence(row, self.middle, ["beta file"])
 
     def test_equal_path_digests_do_not_make_distinct_bases_interchangeable(self):
         original = self.head
@@ -133,7 +138,7 @@ class TestBaseReceipt(ReceiptCase):
         self.evidence(self.record(None, default=True), None, None)
 
     def test_invalid_or_unavailable_commit_cannot_attest_paths(self):
-        for base in ("bad-input", "d" * 40, self.git("rev-parse", "HEAD:alpha"),
+        for base in ("", "bad-input", "d" * 40, self.git("rev-parse", "HEAD:alpha"),
                      self.git("rev-parse", "HEAD^{tree}")):
             with self.subTest(base=base):
                 self.evidence(self.record(base, warning=True), None, None)
@@ -174,3 +179,70 @@ class TestBaseReceipt(ReceiptCase):
         legacy["hash"] = address(legacy)
         (folder / "chain.jsonl").write_text(json.dumps(legacy) + "\n")
         self.evidence(self.record(self.middle), self.middle, ["alpha"])
+
+
+class TestFreshness(unittest.TestCase):
+    """B4, docs/BASE-RECEIPT.md — Comparing complete observations."""
+
+    run_data = BaseReceipt("a" * 40, "b" * 40, "c" * 40, "probe", 0, 23)
+
+    def test_equal_evidence_is_fresh_even_for_zero_tests_or_failure(self):
+        for width in (40, 64):
+            for count in (0, 1, 500):
+                for code in (-1, 0, 23):
+                    run = BaseReceipt("a" * width, "b" * width, "c" * width, "probe", count, code)
+                    saved = json.loads(json.dumps(asdict(run)))
+                    self.assertEqual(freshness(saved, run), "fresh", saved)
+
+    def test_no_single_field_change_can_reuse_evidence(self):
+        alternatives = dict(base="d" * 40, head="e" * 40, tested_tree="f" * 40,
+                            command="probe ", count=1, exit_code=0)
+        for key, value in alternatives.items():
+            with self.subTest(field=key):
+                changed = replace(self.run_data, **{key: value})
+                self.assertEqual(freshness(asdict(self.run_data), changed), "stale")
+                self.assertEqual(freshness(asdict(changed), self.run_data), "stale")
+
+    def test_invalid_fields_are_unknown_on_either_side_even_when_equal(self):
+        class Text(str):
+            pass
+
+        ids = [None, "0" * 40, "A" * 40, "g" * 40, Text("a" * 40)]
+        ids.extend("a" * width for width in (0, 39, 41, 63, 64, 65))
+        invalid = {
+            "base": ids, "head": ids, "tested_tree": ids,
+            "command": [None, "", " \t", 1, Text("probe")],
+            "count": [None, -1, False, 0.0, "0"],
+            "exit_code": [None, True, 23.0, "23"],
+        }
+        saved = asdict(self.run_data)
+        for key, values in invalid.items():
+            for value in values:
+                with self.subTest(field=key, value=value):
+                    bad = {**saved, key: value}
+                    current = BaseReceipt(**bad)
+                    self.assertEqual(freshness(bad, self.run_data), "unknown")
+                    self.assertEqual(freshness(saved, current), "unknown")
+                    self.assertEqual(freshness(bad, current), "unknown")
+
+    def test_incomplete_or_unexpected_objects_are_unknown(self):
+        class Derived(BaseReceipt):
+            pass
+
+        class Key(str):
+            pass
+
+        class Mapping(dict):
+            pass
+
+        saved = asdict(self.run_data)
+        for key in saved:
+            partial = saved.copy()
+            value = partial.pop(key)
+            self.assertEqual(freshness(partial, self.run_data), "unknown")
+            partial[Key(key)] = value
+            self.assertEqual(freshness(partial, self.run_data), "unknown")
+        for bad in (None, [], self.run_data, Mapping(saved), dict(saved, extra=1)):
+            self.assertEqual(freshness(bad, self.run_data), "unknown")
+        for current in (None, saved, Derived(**saved)):
+            self.assertEqual(freshness(saved, current), "unknown")

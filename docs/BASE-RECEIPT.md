@@ -8,8 +8,9 @@ Supply a full local commit ID (40 or 64 lowercase hex digits). Only a
 successful diff and untracked file listing can produce a known path set.
 A clean comparison records `[]` and the digest of the empty string.
 
-With no base, the writer records JSON `null` for `base_sha`, `changed_paths`
-and `changed_paths_digest`. An invalid or unavailable commit or a failed
+With `HARNESS_BASE_SHA` unset, the writer quietly records JSON `null` for
+`base_sha`, `changed_paths` and `changed_paths_digest`. An explicitly empty
+value, an invalid or unavailable commit, or a failed
 comparison produces the same nulls and a warning on stderr. The writer
 discards partial results and leaves surface mapping fields null.
 
@@ -52,7 +53,7 @@ sides must be plain `str` values. Subclasses return **unknown** because
 custom equality could hide a changed value. The comparison reads current
 fields directly without copying them.
 
-Use full lowercase Git IDs of the same length (40 or 64 hex digits), a nonblank command,
+Use full nonzero lowercase Git IDs of the same length (40 or 64 hex digits), a nonblank command,
 a nonnegative integer count and an integer exit code.
 
 A failed run or a run with zero tests can still be fresh. This helper only
