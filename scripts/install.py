@@ -231,20 +231,15 @@ def _loader_checks(layout: Layout) -> list[Check]:
 
 def _kindex_version(output: str) -> tuple[int, ...] | None:
     """Require an identifiable version that agrees with lane_kindex._version."""
-    version = r"([0-9]+)\.([0-9]+)\.([0-9]+)\b"
-    labeled = re.findall(r"^(?:kin|kindex)[ \t]+(?:version[ \t]+)?v?" + version,
-                         output.strip(), re.IGNORECASE | re.MULTILINE)
-    if not labeled:
-        bare = re.fullmatch("v?" + version, output.strip())
-        if bare is None:
-            return None
-        return tuple(map(int, bare.groups()))
-    if len(labeled) != 1:
+    versions = re.findall(r"([0-9]+)\.([0-9]+)\.([0-9]+)", output)
+    if len(versions) != 1:
         return None
-    first = re.search(r"(\d+)\.(\d+)\.(\d+)", output)
-    if first is None or first.groups() != labeled[0]:
+    number = re.escape(".".join(versions[0]))
+    banner = r"(?:kin|kindex),?[ \t]+(?:version[ \t]+)?v?"
+    if not (re.fullmatch("v?" + number, output.strip())
+            or re.search(r"^" + banner + number + r"\b", output.strip(), re.I | re.M)):
         return None
-    return tuple(map(int, first.groups()))
+    return tuple(map(int, versions[0]))
 
 
 Probe = Callable[[str, str, int], bytes]
@@ -265,9 +260,12 @@ def _server_path(lite: str) -> Path:
 
 def _require_kindex(output: bytes) -> str:
     version = _kindex_version(output.decode("utf-8"))
-    if version is None or version < (0, 48, 0):
-        raise ValueError("Kindex version is older than 0.48.0, ambiguous or unreadable")
-    return ".".join(map(str, version))
+    if version is None:
+        raise ValueError("Kindex version is ambiguous or unreadable")
+    number = ".".join(map(str, version))
+    if version < (0, 48, 0):
+        raise ValueError(f"Kindex {number} is older than 0.48.0")
+    return number
 
 
 def _kindex_check(
