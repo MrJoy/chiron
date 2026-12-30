@@ -38,12 +38,9 @@ class Discovery:
         (self.files / "tests").mkdir(parents=True)
         (self.files / A).write_text("def test_R1(): pass\n")
         (self.files / B).write_text("def test_extra(): pass\n")
-        freeze = {
-            "schema_version": "factory-tmux-lane-freeze/1",
-            "export": {"files_directory": str(self.files)},
-        }
-        (root / "tmux-lanes").mkdir()
-        (root / "tmux-lanes/tester-launch.jsonl").write_text(json.dumps(freeze) + "\n")
+        self.launch = root / "tmux-lanes/tester-launch.jsonl"
+        self.launch.parent.mkdir()
+        self.record_export({"files_directory": str(self.files)})
         strategy = root / "artifacts/testing-strategy.md"
         strategy.parent.mkdir()
         strategy.write_text(
@@ -52,6 +49,10 @@ class Discovery:
         self.common = ("--root", str(root), "--candidate-sha", sha, "--strategy", str(strategy))
         self.tree = tree
         self.receipt = root / "discovery" / f"tester-{sha}.json"
+
+    def record_export(self, export: dict[str, object]) -> None:
+        freeze = {"schema_version": "factory-tmux-lane-freeze/1", "export": export}
+        self.launch.write_text(json.dumps(freeze) + "\n")
 
     def check(
         self, *modules: str, pattern: str = A, skipped: tuple[str, ...] = (),
@@ -100,7 +101,9 @@ def test_partial_retry_revokes_success(discovery: Discovery, skipped: tuple[str,
     assert result.returncode == 70, result.stdout
     assert B in result.stderr
     assert not discovery.receipt.exists()
-    assert discovery.require().returncode == 70
+    rejected = discovery.require()
+    assert rejected.returncode == 70, rejected.stdout
+    assert rejected.stderr.strip()
 
 
 def test_require_rejects_partial_receipt(discovery: Discovery) -> None:
@@ -147,4 +150,98 @@ def test_partial_inventory_cannot_create_receipt(
     assert result.returncode == 70, result.stdout
     assert B in result.stderr
     assert not discovery.receipt.exists()
-    assert discovery.require().returncode == 70
+    rejected = discovery.require()
+    assert rejected.returncode == 70, rejected.stdout
+    assert rejected.stderr.strip()
+
+
+@pytest.fixture
+def recorded(tmp_path: Path, candidate: tuple[Path, str]) -> Discovery:
+    """Establish a valid receipt against a real two-file export before damaging it."""
+    discovery = Discovery(tmp_path, *candidate, BROAD)
+    run("git", "init", "--quiet", str(discovery.files)).check_returncode()
+    frozen = run(
+        sys.executable, "-B", str(CLI.with_name("lane_repository.py")), "freeze",
+        "--source", str(discovery.files), "--store", str(tmp_path / "snapshots"),
+        "--durable-through", str(tmp_path),
+    )
+    assert frozen.returncode == 0, frozen.stderr
+    export = json.loads(frozen.stdout)
+    assert export["source_file_count"] == 2
+    discovery.files = Path(export["files_directory"])
+    discovery.record_export(export)
+    result = discovery.check(A, B, pattern="tests/*.py")
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads(discovery.receipt.read_text())
+    assert receipt == json.loads(result.stdout)
+    assert sorted(receipt["modules"]) == [A, B]
+    required = discovery.require()
+    assert required.returncode == 0, required.stderr
+    assert json.loads(required.stdout)["slots"] == ["tester"]
+    return discovery
+
+
+def remove_b(discovery: Discovery) -> None:
+    module = discovery.files / B
+    mode = module.parent.stat().st_mode
+    module.parent.chmod(0o755)
+    try:
+        module.unlink()
+    finally:
+        module.parent.chmod(mode)
+
+
+def test_discovery_revokes_receipt_after_partial_export(recorded: Discovery) -> None:
+    remove_b(recorded)
+    result = recorded.check(A)
+    assert result.returncode == 70, result.stdout
+    assert result.stderr.strip()
+    assert not recorded.receipt.exists()
+
+
+def test_require_rejects_partial_receipt_matching_surviving_files(recorded: Discovery) -> None:
+    # The receipt and the remaining wildcard matches agree, but the freeze bound both files.
+    remove_b(recorded)
+    receipt = json.loads(recorded.receipt.read_text())
+    receipt["modules"] = [A]
+    recorded.receipt.write_text(json.dumps(receipt))
+    rejected = recorded.require()
+    assert rejected.returncode == 70, rejected.stdout
+    assert rejected.stderr.strip()
+
+
+@pytest.mark.parametrize("field", ["tree_digest", "source_file_count", "files_directory"])
+@pytest.mark.parametrize("operation", ["require", "discover"])
+def test_snapshot_binding_mismatch(
+    recorded: Discovery, tmp_path: Path, field: str, operation: str,
+) -> None:
+    # The original source still has identical modules, but is outside the snapshot.
+    replacements = {
+        "tree_digest": "sha256:" + "0" * 64,
+        "source_file_count": 1,
+        "files_directory": str(tmp_path / "files"),
+    }
+    export = json.loads(recorded.launch.read_text())["export"]
+    export[field] = replacements[field]
+    recorded.record_export(export)
+    result = recorded.require() if operation == "require" else recorded.check(A, B)
+    assert result.returncode == 70, result.stdout
+    assert result.stderr.strip()
+    if operation == "discover":
+        assert not recorded.receipt.exists()
+
+
+@pytest.mark.parametrize("operation", ["discover", "require"])
+def test_changed_bytes_with_same_module_count(recorded: Discovery, operation: str) -> None:
+    module = recorded.files / B
+    mode = module.stat().st_mode
+    module.chmod(0o644)
+    try:
+        module.write_text("def test_extra(): fail\n")
+    finally:
+        module.chmod(mode)
+    result = recorded.require() if operation == "require" else recorded.check(A, B)
+    assert result.returncode == 70, result.stdout
+    assert result.stderr.strip()
+    if operation == "discover":
+        assert not recorded.receipt.exists()
