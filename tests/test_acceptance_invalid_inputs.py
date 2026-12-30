@@ -19,8 +19,15 @@ class TestAcceptanceInputs(unittest.TestCase):
     def setUp(self) -> None:
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
-        self.repo = Path(scratch.name)
-        self.env = {"PATH": os.environ["PATH"]}
+        home = Path(scratch.name)
+        self.repo = home / "repo"
+        self.repo.mkdir()
+        # Keep Git's signing, hooks and checkout settings independent of the host.
+        self.env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
         harness = self.repo / "harness"
         harness.mkdir()
         for filename, kind in (
