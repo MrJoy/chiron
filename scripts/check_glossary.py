@@ -31,11 +31,12 @@ _SURFACE_GLOBS = ("docs/**/*.md", "prompts/**/*.md", "*.md")
 _EXEMPT_PARTS = ("HISTORICAL_MARKDOWN", "ROLE-DOCTRINE.md", "proposals")
 
 _ENTRY = re.compile(
-    # Stop at the first binding so a later one cannot mask a stale digest.
-    r"^- \*\*(?P<term>[^*]+)\*\* — (?:(?!Referent: `).)*"
-    r"Referent: `(?P<module>[\w/\.]+)::(?P<symbol>\w+)` @ (?P<digest>sha256:[0-9a-f]{64})[ \t]*$",
+    # Capture the first binding's entire suffix so a later one cannot hide it.
+    r"^- \*\*(?P<term>[^*]+)\*\* — .*?"
+    r"Referent: `(?P<module>[\w/.]+)::(?P<symbol>\w+)` @ (?P<digest>.*?)[ \t]*$",
     re.M,
 )
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _DEFINITION = re.compile(r"^- \*\*([^*]+)\*\* —(?=[ \t]|$)", re.M)
 
 
@@ -66,7 +67,7 @@ def main() -> int:
     problems: list[str] = []
     for definition in _DEFINITION.finditer(text):
         entry = _ENTRY.match(text, definition.start())
-        if entry is None:
+        if entry is None or not _DIGEST.fullmatch(entry.group("digest")):
             problems.append(
                 f"term {definition.group(1)!r}: missing or malformed referent or digest"
             )

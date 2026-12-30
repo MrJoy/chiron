@@ -1,4 +1,4 @@
-"""Run with python3 -B checks/glossary_cases.py."""
+"""Run with python3 -B tests/test_glossary_cases.py."""
 
 import hashlib
 import shutil
@@ -39,6 +39,12 @@ class GlossaryCases(unittest.TestCase):
             self.assertIn("malformed", result.stderr)
 
     def test_two_entries(self):
+        self.check(0)
+
+    def test_referent_label_in_definition_prose(self):
+        self.entries[1] = self.entries[1].replace(
+            "Example.", "The label Referent: `name` identifies the target."
+        )
         self.check(0)
 
     def test_short_digest(self):
