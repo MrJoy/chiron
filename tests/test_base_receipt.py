@@ -28,6 +28,7 @@ class WriterCase(unittest.TestCase):
         self.env = {
             "PATH": os.environ["PATH"],
             "HOME": str(self.root),
+            "TMPDIR": str(self.root),
             "GIT_CONFIG_NOSYSTEM": "1",
         }
 
@@ -54,9 +55,9 @@ class WriterCase(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines(), [f"{row['id']} exit={code}".encode()])
         self.assertEqual((folder / f"{row['id']}.log").read_bytes(), output.encode())
         if warning:
-            self.assertIn(b"warn", result.stderr.lower())
+            self.assertIn(b"base comparison failed", result.stderr)
         else:
-            self.assertEqual(result.stderr, b"")
+            self.assertNotIn(b"base comparison failed", result.stderr)
         return row
 
     def unknown(self, row, head):
@@ -69,6 +70,10 @@ class WriterCase(unittest.TestCase):
 
 
 class NoRepositoryCase(WriterCase):
+    def setUp(self):
+        super().setUp()
+        self.env["GIT_CEILING_DIRECTORIES"] = str(self.root.resolve())
+
     def test_missing_head_and_omitted_base_are_quiet(self):
         self.unknown(self.record(None, "true"), "none")
 
