@@ -144,12 +144,12 @@ def collected(tree: pathlib.Path, command: list[str],
     # the suite).
     try:
         process = subprocess.Popen(command, cwd=tree, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    start_new_session=True)
     except OSError as error:
         raise DiscoveryError(f"the inventory command did not complete: {error}") from None
     try:
-        stdout, stderr = process.communicate(timeout=timeout_s)
+        raw_stdout, raw_stderr = process.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired as error:
         try:
             os.killpg(process.pid, signal.SIGKILL)
@@ -158,6 +158,11 @@ def collected(tree: pathlib.Path, command: list[str],
         process.kill()
         process.wait()
         raise DiscoveryError(f"the inventory command did not complete: {error}") from None
+    try:
+        stdout = raw_stdout.decode("utf-8")
+        stderr = raw_stderr.decode("utf-8")
+    except UnicodeDecodeError:
+        raise DiscoveryError("the inventory command output is not UTF-8") from None
     if process.returncode != 0:
         raise DiscoveryError(f"the inventory command exited {process.returncode}: "
                              f"{(stderr or stdout).strip()[-400:]}")
