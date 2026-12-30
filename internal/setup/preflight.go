@@ -3,6 +3,7 @@ package setup
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -82,13 +83,28 @@ func installGaps(env *Env, gaps []toolGap, goos string) (NextStep, string) {
 }
 
 func hasBrew(env *Env) bool {
-	path, ok := env.Have("brew")
-	if !ok {
-		return false
+	if _, err := env.lookPath("brew"); err == nil {
+		return true
 	}
-	// Have's fallback search also matches directories with execute bits.
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular()
+	// Keep the fallback order in sync with Env.Have, but continue past
+	// directories named brew so they cannot hide a later executable.
+	dirs := env.searchDirs
+	if dirs == nil {
+		dirs = append([]string{
+			"/nix/var/nix/profiles/default/bin",
+			filepath.Join(env.Opts.Home, ".nix-profile", "bin"),
+			"/opt/homebrew/bin",
+			"/usr/local/bin",
+			filepath.Join(env.Opts.Home, ".local", "bin"),
+		}, rustDirs(env.Opts.Home)...)
+	}
+	for _, dir := range dirs {
+		info, err := os.Stat(filepath.Join(dir, "brew"))
+		if err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *preflightStep) gaps(ctx context.Context, env *Env, goos string) []toolGap {

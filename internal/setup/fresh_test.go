@@ -144,6 +144,24 @@ func TestPreflightIgnoresBrewDirectory(t *testing.T) {
 	}
 }
 
+func TestPreflightFindsBrewAfterDirectory(t *testing.T) {
+	env := testEnv(t, kindexOptions())
+	fakeMachine{"git": nil, "curl": nil, "bash": nil, "xcode-select": nil}.install(t, env)
+	root := t.TempDir()
+	nix := filepath.Join(root, ".nix-profile", "bin")
+	bin := filepath.Join(root, "opt", "homebrew", "bin")
+	must(t, os.MkdirAll(filepath.Join(nix, "brew"), 0o755))
+	must(t, os.MkdirAll(bin, 0o755))
+	must(t, os.WriteFile(filepath.Join(bin, "brew"), []byte("#!/bin/sh\n"), 0o755))
+	env.searchDirs = []string{nix, bin}
+
+	gaps := (&preflightStep{}).gaps(context.Background(), env, "darwin")
+	next, detail := installGaps(env, gaps, "darwin")
+	if next.Text != "Missing: Python 3.12 or newer." || detail != "missing Python 3.12 or newer (brew install python@3.13)" {
+		t.Fatalf("expected only Python guidance, got %q and %q", next.Text, detail)
+	}
+}
+
 func TestPreflightHomebrewPrerequisite(t *testing.T) {
 	const missingPython = "Missing: Python 3.12 or newer."
 	for _, tc := range []struct {
