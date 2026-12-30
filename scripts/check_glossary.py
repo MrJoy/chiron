@@ -32,17 +32,11 @@ _SURFACE_GLOBS = ("docs/**/*.md", "prompts/**/*.md", "*.md")
 _EXEMPT_PARTS = ("HISTORICAL_MARKDOWN", "ROLE-DOCTRINE.md", "proposals")
 
 _DEFINITION = re.compile(r"^- \*\*([^*\n]+)\*\* —(?=[ \t]|$)", re.M)
-# Skip examples delimited by matching backtick runs or paired quotes.
-# A trailing possessive apostrophe (users’ example) can be internal only
-# when another quote closes the example before the next opening quote.
-_QUOTE_OR_FIELD = re.compile(
-    r"(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)"
-    r'|"[^"]*"|“[^”]*”'
-    r"|(?<!\w)'(?:[^']|(?<=\w)'(?=\w)|(?<=[sS])'(?=\s))*'(?!\w)"
-    r"|‘(?:[^‘’]|’(?=\w)|(?<=[sS])’(?=\s))*’(?!\w)"
-    r"|(?P<field>(?<=\s)Referent:[ \t]*(?=\S*::|\S*[ \t]+@|@|sha256:))"
+_BINDING = re.compile(
+    r"(?<=\s)Referent: `([\w/.]+)::(\w+)` @ (sha256:[0-9a-f]{64})[ \t]*$"
 )
-_BINDING = re.compile(r"Referent: `([\w/.]+)::(\w+)` @ (sha256:[0-9a-f]{64})[ \t]*")
+# A second field immediately after a broken binding must not mask it.
+_PRECEDING_FIELD = re.compile(r"(?<=\s)Referent: `[^\s`]+:[^\s`]+`(?: @ [\w:]+)?[ \t]+$")
 
 
 class Entry(NamedTuple):
@@ -62,9 +56,12 @@ def parse_entries(text: str) -> tuple[list[Entry], list[str]]:
             continue
         term = definition.group(1)
         body = line[definition.end() :]
-        field = next((m for m in _QUOTE_OR_FIELD.finditer(body) if m["field"]), None)
-        binding = _BINDING.fullmatch(body, field.start()) if field else None
-        if not body.startswith(" ") or binding is None:
+        binding = _BINDING.search(body)
+        if (
+            not body.startswith(" ")
+            or binding is None
+            or _PRECEDING_FIELD.search(body, 0, binding.start())
+        ):
             problems.append(f"term {term!r}: missing or malformed referent or digest")
         else:
             entries.append(Entry(term, binding[1], binding[2], binding[3]))
