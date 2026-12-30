@@ -90,6 +90,7 @@ while not marker.is_file():
     if time.monotonic() >= deadline:
         sys.exit("writer did not start within 5 seconds")
     time.sleep(0.01)
+marker.rename(marker.with_name("writer-observed"))
 """
     entered = threading.Event()
     release = threading.Event()
@@ -100,30 +101,24 @@ while not marker.is_file():
         entered.set()
         try:
             marker.touch()
-            # Only cleanup can release publication, even if the child is slow.
-            release.wait()
+            if not release.wait(15):
+                raise TimeoutError("writer release absent")
             return real(*args, **kwargs)
         finally:
             finished.set()
-
-    def lane_timeout(signum, frame):
-        raise AssertionError("lane did not return within 15 seconds with publication stalled")
 
     monkeypatch.setattr(lane_agent.machine_invocation.Invocation, "running", delayed)
     try:
         command = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", sys.executable,
                    "-I", "-c", wait_for_writer, str(marker)]
-        # Bound a lane that waits for publication without unblocking its writer.
-        previous = signal.signal(signal.SIGALRM, lane_timeout)
-        try:
-            signal.alarm(15)
-            rc = lane_agent.run_lane(command,
-                slot="coder", log=root/"lane.log", exits=root/"exits.jsonl", run_root=root)
-        finally:
-            signal.alarm(0)
-            signal.signal(signal.SIGALRM, previous)
+        deadline = time.monotonic() + 15
+        rc = lane_agent.run_lane(command,
+            slot="coder", log=root/"lane.log", exits=root/"exits.jsonl", run_root=root)
+        assert time.monotonic() < deadline, "lane did not return within 15 seconds with publication stalled"
         assert entered.is_set(), "writer did not start within 5 seconds"
         assert rc == 0, (root / "lane.log").read_text()
+        # Only the child can acknowledge entry, so a late writer cannot pass.
+        assert (root / "writer-observed").is_file(), "child exited before observing writer entry"
         exit_row = json.loads((root / "exits.jsonl").read_bytes())
         assert exit_row["slot"] == "coder" and exit_row["rc"] == 0
         assert b"machine-invocation-unavailable" in (root/"lane.log").read_bytes()
