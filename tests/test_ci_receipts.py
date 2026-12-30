@@ -514,17 +514,17 @@ def test_receipts_exit_with_no_test_jobs(tmp_path, flags, interrupt, expected):
     token = tmp_path / "token"
     token.write_text("test-token")
     path = tmp_path / "ci.json"
-    with socket.create_server(("127.0.0.1", 0)) as ledger:
-        ledger.settimeout(30)
+    with socket.create_server(("127.0.0.1", 0)) as ledger_server:
+        ledger_server.settimeout(30)
         path.write_text(json.dumps({
-            "url": f"http://127.0.0.1:{ledger.getsockname()[1]}",
+            "url": f"http://127.0.0.1:{ledger_server.getsockname()[1]}",
             "token_file": str(token), "ledger_account": ME,
             "repos": {"shop": {**SETTINGS, "jobs": None}}}))
         command = [sys.executable, "-m", "factory_runtime.cli", "receipts",
                    "--synedrion", str(path), *flags]
         with subprocess.Popen(command, cwd=ROOT) as process:
             try:
-                connection, _ = ledger.accept()
+                connection, _ = ledger_server.accept()
                 with connection, connection.makefile("rb") as request:
                     connection.settimeout(10)
                     assert request.readline().split()[:2] == [b"GET", b"/v1/views/stopped"]
