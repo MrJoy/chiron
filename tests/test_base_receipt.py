@@ -91,7 +91,9 @@ class ReceiptCase(unittest.TestCase):
 
     def known(self, row, base, paths):
         self.assertCountEqual(row["changed_paths"], paths)
-        self.assertEqual(row["changed_paths_digest"], digest("\n".join(sorted(paths)).encode()))
+        # BASE-RECEIPT.md specifies Git -z records, including the final terminator.
+        expected = "".join(f"{name}\0" for name in sorted(paths)).encode()
+        self.assertEqual(row["changed_paths_digest"], digest(expected))
         self.assertIn("head_sha", row)
         self.assertEqual(row["head_sha"], self.head)
         self.assertIn("base_sha", row)
@@ -284,7 +286,9 @@ class FreshnessTests(unittest.TestCase):
             for states in product(range(3), repeat=6):
                 # Each field independently matches (0), differs (1), or is invalid (2).
                 expected = ("fresh", "stale", "unknown")[max(states)]
-                fields = {key: choices[key][state] for key, state in zip(choices, states)}
+                fields = {
+                    key: choices[key][state] for key, state in zip(choices, states, strict=True)
+                }
                 current = replace(original, **fields)
                 self.assertEqual(self.compare(saved, current), expected, fields)
                 self.assertEqual(self.compare(fields, original), expected, fields)

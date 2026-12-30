@@ -225,8 +225,11 @@ with open(chain, "a+") as f:
     # path is reported under unmapped_paths, not silently dropped into the surface set (a
     # path with no surface mapping is a target-config gap for the runtime to resolve).
     if changed_paths is not None:
-        changed_paths_digest = hashlib.sha256(
-            "\n".join(changed_paths).encode()).hexdigest()
+        # Git permits newlines in names, but never NUL. Keep its -z framing.
+        path_hash = hashlib.sha256()
+        for path in changed_paths:
+            path_hash.update(path.encode("utf-8") + b"\0")
+        changed_paths_digest = path_hash.hexdigest()
     else:
         changed_paths_digest = None
     disturbed_surface_ids = None

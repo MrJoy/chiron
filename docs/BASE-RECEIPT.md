@@ -11,7 +11,13 @@ the repository root, including non-ignored untracked files anywhere in the
 worktree. The wrapped command still runs in the caller's directory.
 Supply a full local commit ID (40 or 64 lowercase hex digits). Only a
 successful diff and untracked file listing can produce a known path set.
-A clean comparison records `[]` and the digest of the empty string.
+For `changed_paths_digest`, take each distinct path in sorted order, encode it
+as UTF-8 and append a NUL byte, as in Git's `-z` output. Hash the resulting
+bytes with SHA-256. For example, a single filename containing a newline
+gives `a\nb\0`, while two files give `a\0b\0`. A clean comparison records
+`[]` and the digest of the empty string. Earlier nonempty digests used
+newline separators. Compare the recorded path lists across formats and
+leave historical rows unchanged.
 
 With `HARNESS_BASE_SHA` unset, the writer quietly records JSON `null` for
 `base_sha`, `changed_paths` and `changed_paths_digest`. An explicitly empty
