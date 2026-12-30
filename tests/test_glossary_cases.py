@@ -71,10 +71,13 @@ class GlossaryCases(unittest.TestCase):
             self.assertEqual(snapshot(root), before)
             return result
 
-    def assert_accepted(self, *lines: str) -> None:
+    def assert_accepted(self, *lines: str, count: int = 2) -> None:
         result = self.run_checker(*lines)
         self.assertEqual(result.returncode, 0, result)
         self.assertRegex(result.stdout, r"\bGREEN\b")
+        self.assertRegex(
+            result.stdout, rf"\b{count}\s+(?:(?:digest-bound|verified)\s+)*entr(?:y|ies)\b"
+        )
         self.assertNotRegex(result.stdout + "\n" + result.stderr, r"\bRED\b")
 
     def assert_rejected(
@@ -107,6 +110,45 @@ class GlossaryCases(unittest.TestCase):
 
     def test_two_correct_source_digests_pass(self) -> None:
         self.assert_accepted(FIRST, SECOND)
+
+    def test_count_tracks_the_number_of_definitions(self) -> None:
+        self.assert_accepted(FIRST, count=1)
+
+    def test_wrapped_headings_are_counted_and_checked(self) -> None:
+        for heading in ("upper\n  bound** — ", "upper bound**\n  — ", "upper bound** —\n  "):
+            line = SECOND.replace("upper bound** — ", heading)
+            with self.subTest(heading=heading, binding="valid"):
+                self.assert_accepted(FIRST, line)
+            with self.subTest(heading=heading, binding="short"):
+                self.assert_rejected("upper bound", FIRST, line[:-1])
+            with self.subTest(heading=heading, binding="missing symbol"):
+                missing = line.replace("ceiling_value", "absent_limit")
+                self.assert_rejected(
+                    "upper bound", FIRST, missing, diagnostic=r"referent|symbol|absent_limit"
+                )
+
+    def test_unreadable_heading_reports_its_opening_line(self) -> None:
+        opening = "- **unfinished limit"
+        result = self.run_checker(FIRST, opening, "  without closing markup.", SECOND)
+        self.assert_red(result)
+        self.assertIn(opening, result.stderr)
+
+    def test_possessives_and_quotes_in_code_leave_final_binding_in_force(self) -> None:
+        for prose in (
+            "The intervals' shared endpoint.",
+            "The intervals’ shared endpoint.",
+            'The delimiter is `"`.',
+            "The delimiter is `'`.",
+        ):
+            line = SECOND.replace("Largest allowed value.", prose)
+            with self.subTest(prose=prose, binding="valid"):
+                self.assert_accepted(FIRST, line)
+            with self.subTest(prose=prose, binding="short"):
+                self.assert_rejected("upper bound", FIRST, line[:-1])
+
+    def test_uppercase_digest_is_malformed(self) -> None:
+        prefix, digest = SECOND.rsplit(":", 1)
+        self.assert_rejected("upper bound", FIRST, prefix + ":" + digest.upper())
 
     def test_explanatory_prose_is_not_a_definition(self) -> None:
         self.assert_accepted(
