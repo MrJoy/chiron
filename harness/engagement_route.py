@@ -89,21 +89,31 @@ def _append(root: pathlib.Path, filename: str, row: dict[str, object]) -> pathli
     return path
 
 
-def _append_announcement(root: pathlib.Path, row: dict[str, object]) -> None:
-    path = root / "registers" / SIDE_EFFECTS
+def _append_announcement(path: pathlib.Path, row: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a+b") as handle:
         # Closing the file releases the lock after the buffered write, even on error.
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-        # An interrupted write can leave a fragment that would swallow the next row.
-        if handle.seek(0, io.SEEK_END):
-            handle.seek(-1, io.SEEK_END)
-            if handle.read(1) != b"\n":
-                raise OSError(f"unterminated register entry in {path}")
-        line = json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n"
-        handle.write(line.encode("utf-8"))
+        _require_record_boundary(_register_tail(handle), path)
+        handle.write(_announcement_line(row))
         handle.flush()
+
+
+def _register_tail(handle: io.BufferedRandom) -> bytes:
+    size = handle.seek(0, io.SEEK_END)
+    handle.seek(max(0, size - 1))
+    return handle.read(1)
+
+
+def _require_record_boundary(tail: bytes, path: pathlib.Path) -> None:
+    # An interrupted write can leave a fragment that would swallow the next row.
+    if tail not in (b"", b"\n"):
+        raise OSError(f"unterminated register entry in {path}")
+
+
+def _announcement_line(row: dict[str, object]) -> bytes:
+    return (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
 
 def _channel(root: pathlib.Path) -> str | None:
@@ -271,7 +281,7 @@ def _announce(arguments: argparse.Namespace) -> int:
         "inverse": arguments.inverse or None,
         "disposition": "proceeded",
     }
-    _append_announcement(root, record)
+    _append_announcement(root / "registers" / SIDE_EFFECTS, record)
     print(json.dumps(record, sort_keys=True, separators=(",", ":")))
     return 0
 
