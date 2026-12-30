@@ -201,6 +201,17 @@ func TestAgentLoadersFollowCodeDir(t *testing.T) {
 			if snapshot(t, env.Opts.Home) != before {
 				t.Fatal("checking a literal comment delimiter in the path changed files")
 			}
+
+			for _, dir := range []string{"work\nfirst", "work\nsecond", "work"} {
+				env.Opts.CodeDir = filepath.Join(env.Opts.Home, dir)
+				check(StatusMissing)
+				must(t, step.Apply(ctx, env))
+				before = snapshot(t, env.Opts.Home)
+				check(StatusDone)
+				if snapshot(t, env.Opts.Home) != before {
+					t.Fatalf("checking checkout %q changed files", dir)
+				}
+			}
 		})
 	}
 }

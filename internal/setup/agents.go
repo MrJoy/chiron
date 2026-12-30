@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 )
@@ -412,27 +413,51 @@ func loaderPresent(path string, p FactoryPrompt, o Options) bool {
 	if err != nil {
 		return false
 	}
-	body := strings.ReplaceAll(string(data), "\r\n", "\n")
+	normalize := func(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
+	body := normalize(string(data))
 	const homePrefix = "$FACTORY_HOME on this machine is "
-	wantRead, _, _ := strings.Cut(promptLoader(p, o, "", ""), "\n")
-	wantHome := homePrefix + o.FactoryDir() + "."
+	// A path can contain newlines. Find the instruction boundary after the
+	// path and consume each complete instruction before scanning comments.
+	generated := promptLoader(p, o, "", "")
+	rolePath := p.resolve(o)
+	prefix, tail, found := strings.Cut(generated, rolePath)
+	if !found {
+		return false
+	}
+	suffix, _, _ := strings.Cut(tail, "\n")
+	wantRead := normalize(prefix + rolePath + suffix)
+	wantHome := normalize(homePrefix + o.FactoryDir() + ".")
+	consume := func(want string) bool {
+		rest, ok := strings.CutPrefix(body, want)
+		if !ok {
+			return false
+		}
+		end, next, _ := strings.Cut(rest, "\n")
+		if strings.TrimSpace(end) != "" {
+			return false
+		}
+		body = next
+		return true
+	}
 	var read, home, inComment bool
-	for line := range strings.SplitSeq(body, "\n") {
-		line = strings.TrimSpace(line)
-		// Match whole instructions before interpreting comment delimiters.
-		// A checkout path can itself contain "<!--".
+	for len(body) > 0 {
+		body = strings.TrimLeftFunc(body, unicode.IsSpace)
 		if !inComment {
 			switch {
-			case line == wantRead:
+			case consume(wantRead):
 				read = true
 				continue
-			case line == wantHome:
+			case consume(wantHome):
 				home = true
 				continue
-			case strings.HasPrefix(line, homePrefix),
-				strings.HasPrefix(line, "Read ") && strings.Contains(line, " in full"):
-				return false
 			}
+		}
+		line, rest, _ := strings.Cut(body, "\n")
+		body = rest
+		line = strings.TrimSpace(line)
+		if !inComment && (strings.HasPrefix(line, homePrefix) ||
+			strings.HasPrefix(line, "Read ") && strings.Contains(line, " in full")) {
+			return false
 		}
 		for len(line) > 0 {
 			marker := "<!--"
