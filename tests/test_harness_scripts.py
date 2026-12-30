@@ -7859,22 +7859,22 @@ def test_inject_oracle_leak_refusal_names_what_matched(tmp_path: Path) -> None:
 
 
 def test_b4_failed_command_and_recovery_keep_distinct_chained_evidence():
-    from tests.test_base_receipt import TestReceipt
+    """B4 BASE-RECEIPT.md requires both logs and the original failed row after retry."""
+    from tests.test_base_receipt import ReceiptCase
 
-    case = TestReceipt()
-    case.setUp()
+    case = ReceiptCase()
     try:
-        failed = case.record(case.base, 23, custom=True)
-        recovered = case.record(case.head, 0, custom=True)
-        assert failed["id"] != recovered["id"]
-        assert recovered["prev_hash"] == failed["hash"]
-        assert failed["base_sha"] == case.base
-        assert recovered["base_sha"] == case.head
-        assert failed["git_head"] == recovered["git_head"] == case.head
-        assert failed["changed_paths"] == ["a file", "z"]
-        assert recovered["changed_paths"] == []
-        assert failed["changed_paths_digest"] != recovered["changed_paths_digest"]
-        for row in (failed, recovered):
-            assert len(bytes.fromhex(row["changed_paths_digest"])) == 32
+        case.setUp()
+        case.env["HARNESS_DIR"] = "evidence"
+        failed = case.record(
+            case.base, "bash", "-c", 'echo "$1"; echo error >&2; touch leftover; exit 17',
+            "fixture", "two words", code=17, output="two words\nerror\n",
+        )
+        recovered = case.record(case.head, "rm", "leftover")
+        case.assertNotEqual(failed["id"], recovered["id"])
+        first_log = case.repo / "evidence/receipts" / f"{failed['id']}.log"
+        case.assertEqual(first_log.read_bytes(), b"two words\nerror\n")
+        case.known(failed, case.base, ["added", "leftover"])
+        case.known(recovered, case.head, [])
     finally:
         case.doCleanups()
