@@ -448,32 +448,45 @@ def _fitted(runs: list[Row], room: int) -> list[Row]:
         if total <= room:
             break
         named: Row = {key: runs[number][key] for key in ("run", "repo") if key in runs[number]}
-        runs[number] = {**named, "seats": None, "why": "too large"}
-        size = len(json.dumps(runs[number])) + 2
+        warning = {**named, "seats": None, "why": "too large"}
+        size = len(json.dumps(warning)) + 2
+        # A directory error can be shorter than a warning with a seats field.
+        if size >= sizes[number] and "why" in runs[number]:
+            continue
+        runs[number] = warning
         total += size - sizes[number]
         sizes[number] = size
     if total <= room:
         return runs
 
-    # Even the warnings can overflow. Clear the largest repository names first.
-    savings = [(len(json.dumps(row["repo"])) - len("null"), i)
-               for i, row in enumerate(runs) if row.get("repo") is not None]
-    for saved, i in sorted(savings, reverse=True):
-        if saved <= 0:
-            break
-        runs[i]["repo"] = None
+    for saved, i, warning in _repository_savings(runs, sizes):
+        runs[i] = warning
         total -= saved
         sizes[i] -= saved
         if total <= room:
             return runs
 
-    # If even run names alone exceed the budget, keep the warnings that fit.
+    # If the remaining rows still exceed the budget, keep those that fit.
     fitted = []
     for row, size in zip(runs, sizes, strict=True):
         if size <= room:
             fitted.append(row)
             room -= size
     return fitted
+
+
+def _repository_savings(runs: list[Row], sizes: list[int]) -> list[tuple[int, int, Row]]:
+    """Rank repository removals by bytes saved, including any change to the original error."""
+
+    savings = []
+    for i, row in enumerate(runs):
+        if row.get("repo") is None:
+            continue
+        warning = {"run": row["run"], "repo": None, "seats": None, "why": "too large"}
+        saved = sizes[i] - (len(json.dumps(warning)) + 2)
+        if saved > 0:
+            savings.append((saved, i, warning))
+    return sorted(savings, reverse=True)
 
 
 def message(folders: list[str], now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> Row:
@@ -485,7 +498,11 @@ def message(folders: list[str], now: Callable[[], datetime] = lambda: datetime.n
     # outside [] including the fixed-width hex ID and the trailing newline.
     envelope = json.dumps({"id": "0" * 64, **body})
     overhead = len(envelope) - len("[]") + len("\n")
-    body["runs"] = _fitted(list(scan(folders)), LARGEST - overhead)
+    runs = list(scan(folders))
+    body["runs"] = _fitted(runs, LARGEST - overhead)
+    omitted = len(runs) - len(body["runs"])
+    if omitted:
+        print(f"factory report: omitted {omitted} rows to fit the byte limit", file=sys.stderr)
     return {"id": hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest(), **body}
 
 
