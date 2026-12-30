@@ -11,7 +11,7 @@ H="${HARNESS_DIR:-.factory}"; R="$H/receipts"; mkdir -p "$R"
 export _RID="R-$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
 export _RLOG="$R/$_RID.log" _RCHAIN="$R/chain.jsonl"
 export _RCMD="$*" _RSTART="$(date -u +%FT%TZ)"
-export _RHEAD="$(git --no-replace-objects rev-parse --verify HEAD 2>/dev/null || echo none)"
+export _RHEAD="$(git --no-replace-objects rev-parse --verify 'HEAD^{commit}' 2>/dev/null || echo none)"
 export _RDIRTY="$(git status --porcelain 2>/dev/null | python3 -c \
   'import sys,hashlib;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
 # Keep wrapped builtins such as export from changing the writer's evidence.
