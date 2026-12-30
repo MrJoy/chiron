@@ -224,11 +224,21 @@ def _effective_handovers(
 ) -> list[Handover]:
     """Resolve supersession by handover_id: the highest ledger position wins.
 
+    Replays of the same signed body are harmless. Different bodies tied at the
+    highest position block completion because neither supersedes the other.
     A winning retraction removes the claim entirely; the report names the forcing
     event so the operator can see why a previously complete lane no longer counts.
+
+    T18 complexity rationale: keep the candidate and its conflict flag together
+    so both describe the highest verified position after every input. Only a
+    higher verified record can clear a conflict. Invalid evidence must still
+    block completion even if a later record supersedes its position. Deferring
+    reports until the scan ends prevents an obsolete tie or retraction from
+    affecting the result when records arrive out of order.
     """
 
     by_id: dict[str, Handover] = {}
+    conflicts: set[str] = set()
     for handover in handovers:
         if handover.evidence is None or not handover.evidence.present:
             hard_reasons.append(
@@ -244,9 +254,18 @@ def _effective_handovers(
         current = by_id.get(key)
         if current is None or handover.ledger_position > current.ledger_position:
             by_id[key] = handover
+            conflicts.discard(key)
+        elif (
+            handover.ledger_position == current.ledger_position
+            and handover.authority_body() != current.authority_body()
+        ):
+            conflicts.add(key)
     effective: list[Handover] = []
     for key in sorted(by_id):
         handover = by_id[key]
+        if key in conflicts:
+            hard_reasons.append(f"handover-position-conflict:{key}:{handover.ledger_position}")
+            continue
         if handover.retracts:
             reports.append(
                 f"handover-retracted:{key}:{handover.forcing_event_digest}"
