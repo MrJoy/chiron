@@ -3,11 +3,13 @@
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 
 def run_unsupported_client():
     return subprocess.run(
         [sys.executable, "-m", "scripts.dash_qualification", "--client", "fixture-unknown"],
+        cwd=Path(__file__).resolve().parents[1],
         capture_output=True,
         text=True,
         check=False,
