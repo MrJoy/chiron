@@ -413,19 +413,41 @@ func loaderPresent(path string, p FactoryPrompt, o Options) bool {
 		return false
 	}
 	body := strings.ReplaceAll(string(data), "\r\n", "\n")
-	// A commented copy of the current instructions cannot validate a stale loader.
-	var active strings.Builder
-	for {
-		before, comment, found := strings.Cut(body, "<!--")
-		active.WriteString(before)
-		if !found {
-			break
+	const homePrefix = "$FACTORY_HOME on this machine is "
+	wantRead, _, _ := strings.Cut(promptLoader(p, o, "", ""), "\n")
+	wantHome := homePrefix + o.FactoryDir() + "."
+	var read, home, inComment bool
+	for line := range strings.SplitSeq(body, "\n") {
+		line = strings.TrimSpace(line)
+		// Match whole instructions before interpreting comment delimiters.
+		// A checkout path can itself contain "<!--".
+		if !inComment {
+			switch {
+			case line == wantRead:
+				read = true
+				continue
+			case line == wantHome:
+				home = true
+				continue
+			case strings.HasPrefix(line, homePrefix),
+				strings.HasPrefix(line, "Read ") && strings.Contains(line, " in full"):
+				return false
+			}
 		}
-		_, body, _ = strings.Cut(comment, "-->")
+		for len(line) > 0 {
+			marker := "<!--"
+			if inComment {
+				marker = "-->"
+			}
+			_, rest, found := strings.Cut(line, marker)
+			if !found {
+				break
+			}
+			inComment = !inComment
+			line = rest
+		}
 	}
-	body = active.String()
-	return strings.Contains(body, "Read "+p.resolve(o)+" in full") &&
-		strings.Contains(body, "$FACTORY_HOME on this machine is "+o.FactoryDir()+".\n")
+	return read && home
 }
 
 func promptsPresent(dir string, o Options) bool {

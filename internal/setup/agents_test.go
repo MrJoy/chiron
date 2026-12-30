@@ -182,6 +182,8 @@ func TestAgentLoadersFollowCodeDir(t *testing.T) {
 			check(StatusMissing)
 
 			stale = strings.ReplaceAll(crlf, env.Opts.FactoryDir(), old)
+			must(t, os.WriteFile(path, []byte(stale+"\r\n"+crlf), 0o644))
+			check(StatusMissing)
 			commented := stale + "\r\n<!--\r\n" + crlf + "-->\r\n"
 			must(t, os.WriteFile(path, []byte(commented), 0o644))
 			check(StatusMissing)
@@ -189,6 +191,15 @@ func TestAgentLoadersFollowCodeDir(t *testing.T) {
 			check(StatusDone)
 			if FileContains(path, old) {
 				t.Fatal("stale instructions survived repair")
+			}
+
+			env.Opts.CodeDir = filepath.Join(env.Opts.Home, "work<!--archive")
+			check(StatusMissing)
+			must(t, step.Apply(ctx, env))
+			before = snapshot(t, env.Opts.Home)
+			check(StatusDone)
+			if snapshot(t, env.Opts.Home) != before {
+				t.Fatal("checking a literal comment delimiter in the path changed files")
 			}
 		})
 	}
