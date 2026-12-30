@@ -1431,9 +1431,6 @@ def _coordinator_seat_env(root: Path, doc: dict, resources: Path,
                     "FACTORY_OPERATOR_PATH")
         if key in os.environ
     }
-    # Seats change directories before preparing lanes. Keep the operator's selected server.
-    if lite := os.environ.get("FACTORY_KINDEX_LITE_BIN"):
-        env["FACTORY_KINDEX_LITE_BIN"] = str(Path(lite).resolve())
     # Certificate-trust paths (e.g. a TLS-inspecting network's CA bundle), opt-in only.
     if os.environ.get("FACTORY_SEAT_TRUST") == "1":
         env["FACTORY_SEAT_TRUST"] = "1"

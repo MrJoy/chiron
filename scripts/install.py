@@ -228,7 +228,22 @@ def _loader_checks(layout: Layout) -> list[Check]:
     return checks
 
 
-def _kindex_check(path_env: str) -> Check:
+def _kindex_version(output: str) -> tuple[int, ...] | None:
+    """Ignore unrelated banners and reject conflicting or ambiguous version reports."""
+    version = r"([0-9]+)\.([0-9]+)\.([0-9]+)\b"
+    labeled = re.findall(r"^(?:kin|kindex)[ \t]+(?:version[ \t]+)?v?" + version,
+                         output.strip(), re.IGNORECASE | re.MULTILINE)
+    if not labeled:
+        bare = re.fullmatch("v?" + version, output.strip())
+        if bare is None:
+            return None
+        return tuple(map(int, bare.groups()))
+    if len(labeled) != 1:
+        return None
+    return tuple(map(int, labeled[0]))
+
+
+def _kindex_check(path_env: str, timeout: int) -> Check:
     """Coder and Tester lanes refuse to launch without kindex-lite >= 0.48.0 (lane_kindex.py)."""
 
     fix = "pip install 'kindex[mcp,kinbase]>=0.48.1' (reinstall if kindex-lite is missing)"
@@ -250,29 +265,35 @@ def _kindex_check(path_env: str) -> Check:
     kin = server.parent / "kin"
     try:
         done = subprocess.run([str(kin), "--version"], stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, check=False, timeout=10)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return Check("fail", "kindex", f"cannot run {kin}: {exc}", fix)
-    match = re.search(r"(\d+)\.(\d+)\.(\d+)", done.stdout)
-    if done.returncode != 0 or match is None or tuple(map(int, match.groups())) < (0, 48, 0):
+                              capture_output=True, check=True, timeout=timeout)
+        version = _kindex_version(done.stdout.decode("utf-8"))
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return Check("fail", "kindex", f"cannot read version from {kin}: {exc}", fix)
+    if version is None or version < (0, 48, 0):
         return Check("fail", "kindex", f"Kindex beside {lite} is older than 0.48.0 or unreadable",
                      fix)
     # A working sibling CLI does not guarantee the server's interpreter exists.
     try:
         subprocess.run([str(server), "--help"], stdin=subprocess.DEVNULL,
-                       capture_output=True,
-                       check=True, timeout=10)
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       check=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
         return Check("fail", "kindex", f"cannot run {server}: {exc}", fix)
-    return Check("ok", "kindex", f"kindex-lite {match.group(0)} at {lite}")
+    number = ".".join(map(str, version))
+    return Check("ok", "kindex", f"kindex-lite {number} at {lite}")
 
 
-def _tmux_check(path_env: str) -> Check:
+def _tmux_check(path_env: str, timeout: int) -> Check:
+    fix = "install tmux and unset FACTORY_TMUX, or set it to the tmux executable"
     executable = os.environ.get("FACTORY_TMUX") or "tmux"
     found = shutil.which(executable, path=path_env)
     if found is None:
-        return Check("fail", "tmux", f"{executable} not found or not executable",
-                     "install tmux and unset FACTORY_TMUX, or set it to the tmux executable")
+        return Check("fail", "tmux", f"{executable} not found or not executable", fix)
+    try:
+        subprocess.run([found, "-V"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return Check("fail", "tmux", f"cannot run {found}: {exc}", fix)
     return Check("ok", "tmux", found)
 
 
@@ -290,8 +311,16 @@ def doctor(layout: Layout, path_env: str) -> list[Check]:
     checks = [_python_check(layout)]
     checks += _launcher_check(layout, path_env)
     checks += _loader_checks(layout)
-    checks.append(_kindex_check(path_env))
-    checks.append(_tmux_check(path_env))
+    try:
+        timeout = int(os.environ.get("FACTORY_DOCTOR_TIMEOUT_SECONDS", "10"))
+        if timeout <= 0:
+            raise ValueError
+    except ValueError:
+        checks.append(Check("fail", "doctor", "invalid probe timeout",
+                            "unset FACTORY_DOCTOR_TIMEOUT_SECONDS or set it to a positive integer"))
+    else:
+        checks.append(_kindex_check(path_env, timeout))
+        checks.append(_tmux_check(path_env, timeout))
     checks.append(_timeout_check(path_env))
     if shutil.which("claude", path=path_env) is None:
         checks.append(Check("warn", "claude", "Claude Code CLI not found; the /commands need it "
