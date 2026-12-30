@@ -18,6 +18,8 @@ func TestOnlineFactoryInstallation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	o := DefaultOptions()
+	// The Codex fixture keeps this run from installing the Cursor CLI.
+	o.Seats.Tester = Seat{Agent: "codex", Model: "gpt-fixture"}
 	root := t.TempDir()
 	o.Home = filepath.Join(root, "profile")
 	o.CodeDir = filepath.Join(root, "Code")

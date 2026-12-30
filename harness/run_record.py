@@ -55,7 +55,7 @@ def _dash_required(root: Path, doc: dict) -> bool:
             or _dash_requested())
 
 
-def agent_entrypoints(directory: str) -> dict[str, str]:
+def agent_entrypoints(directory: str, *, legacy_recorded_agent: bool = False) -> dict[str, str]:
     path = Path(directory)
     if not path.is_absolute() or os.pathsep in directory:
         raise ValueError(f"FACTORY_AGENT_BIN must name one absolute directory: {directory}")
@@ -70,6 +70,10 @@ def agent_entrypoints(directory: str) -> dict[str, str]:
     agents = (importlib.import_module("harness.agents") if __package__
               else importlib.import_module("agents"))
     names = {agent.executable for agent in agents.HARNESSES.values()} | {"ollama"}
+    if legacy_recorded_agent:
+        # Integrity only: an old immutable binding may name bare agent.
+        # New bindings and native launch selection never admit that alias.
+        names.add("agent")
     entries = {}
     for entry in path.iterdir():
         if entry.name not in names:
@@ -82,6 +86,23 @@ def agent_entrypoints(directory: str) -> dict[str, str]:
     return entries
 
 
+def fresh_agent_bin(directory: str) -> tuple[str, dict[str, str]]:
+    """Read and validate a new entrypoint directory; no run/target state is created."""
+    if not directory:
+        return "", {}
+    if not Path(directory).is_absolute():
+        raise ValueError(f"FACTORY_AGENT_BIN must name one absolute directory: {directory}")
+    # Not strict: a missing directory is reported by name below, not as a bare OSError.
+    try:
+        canonical = str(Path(directory).resolve())
+    except (OSError, RuntimeError):
+        raise ValueError("FACTORY_AGENT_BIN cannot be resolved") from None
+    entries = agent_entrypoints(canonical)
+    if not entries:
+        raise ValueError(f"FACTORY_AGENT_BIN contains no agent entrypoints: {canonical}")
+    return canonical, entries
+
+
 def retained_agent_bin(doc: dict) -> tuple[str, bool]:
     binding = doc.get("agent_bin")
     if binding is None:
@@ -90,7 +111,7 @@ def retained_agent_bin(doc: dict) -> tuple[str, bool]:
             or not isinstance(binding.get("entries"), dict)):
         raise ValueError("invalid retained agent entrypoints")
     directory, recorded = binding["directory"], binding["entries"]
-    entries = agent_entrypoints(directory)
+    entries = agent_entrypoints(directory, legacy_recorded_agent="agent" in recorded)
     if entries != recorded:
         # Name each difference: the operator restores entries, not a directory.
         changes = [f"added {name}" for name in sorted(entries.keys() - recorded.keys())]
@@ -112,6 +133,27 @@ def read_json(path: Path) -> dict:
     if not isinstance(value, dict):
         raise ValueError(f"not an object: {path}")
     return value
+
+
+def read_bounded_json(path: Path) -> dict:
+    """Strict nonblocking input for the report-only handoff; never restore state."""
+    from factory_runtime.state_admission import read_stable_regular_bytes
+
+    def unique(items: list[tuple[str, object]]) -> dict[str, object]:
+        value = dict(items)
+        if len(value) != len(items):
+            raise ValueError("duplicate retained record member")
+        return value
+
+    def reject_constant(_value: str) -> object:
+        raise ValueError("invalid retained record constant")
+
+    doc = json.loads(read_stable_regular_bytes(
+        path, label="retained record", max_bytes=4 * 1024 * 1024
+    ).decode("utf-8"), object_pairs_hook=unique, parse_constant=reject_constant)
+    if not isinstance(doc, dict):
+        raise ValueError("invalid retained record")
+    return doc
 
 
 def write_new(path: Path, value: bytes) -> None:
@@ -153,6 +195,7 @@ def create(
     *,
     budget: float | None = None,
     log: str = os.devnull,
+    prepared: dict[str, Any] | None = None,
 ) -> Path:
     from factory_runtime.host_git import run_host_git
 
@@ -162,13 +205,7 @@ def create(
     agent_bin = os.environ.get("FACTORY_AGENT_BIN", "")
     agent_binding = None
     if agent_bin:
-        if not Path(agent_bin).is_absolute():
-            raise ValueError(f"FACTORY_AGENT_BIN must name one absolute directory: {agent_bin}")
-        # Not strict: a missing directory is reported by name below, not as a bare OSError.
-        directory = str(Path(agent_bin).resolve())
-        entries = agent_entrypoints(directory)
-        if not entries:
-            raise ValueError(f"FACTORY_AGENT_BIN contains no agent entrypoints: {directory}")
+        directory, entries = fresh_agent_bin(agent_bin)
         for candidate in (directory, *entries.values()):
             path = Path(candidate)
             if path.is_relative_to(repository) or path.is_relative_to(root.parent):
@@ -189,6 +226,13 @@ def create(
     top = Path(run_host_git(repository, ["rev-parse", "--show-toplevel"]).decode().strip())
     if top.resolve() != repository:
         raise ValueError("--repo must name the repository root")
+    if prepared is not None:
+        # Compare the very commit and tree retained below, not a second HEAD
+        # lookup that could observe another checkout revision.
+        if (prepared.get("run_id") != run or prepared.get("commit") != commit
+                or prepared.get("tree") != tree or prepared.get("task_sha256")
+                != hashlib.sha256(task).hexdigest()):
+            raise ValueError("prepared work does not match this run, task or checked-out target")
     import importlib
 
     from factory_runtime.version import build_identity
@@ -218,6 +262,8 @@ def create(
     )
     if agent_binding is not None:
         record["agent_bin"] = agent_binding
+    if prepared is not None:
+        record["prepared_work"] = prepared
     owner = None
     if _dash_requested():
         owner = importlib.import_module("harness.dash_policy").policy(root, record)
@@ -233,9 +279,14 @@ def create(
     return root
 
 
-def load(runs: Path, run: str) -> tuple[Path, dict]:
+def load(runs: Path, run: str, *, bounded: bool = False) -> tuple[Path, dict]:
     root = run_root(runs, run)
-    doc = read_json(root / "harness.json")
+    if bounded:
+        from factory_runtime.state_admission import read_stable_regular_bytes
+
+        doc = read_bounded_json(root / "harness.json")
+    else:
+        doc = read_json(root / "harness.json")
     if doc.get("schema_version") != SCHEMA or doc.get("run_id") != run:
         raise ValueError(
             "this command requires a local task record; "
@@ -253,7 +304,10 @@ def load(runs: Path, run: str) -> tuple[Path, dict]:
     task = root / "TASK.md"
     if (
         task.is_symlink()
-        or "sha256:" + hashlib.sha256(task.read_bytes()).hexdigest() != doc["task_digest"]
+        or "sha256:" + hashlib.sha256(
+            read_stable_regular_bytes(task, label="retained task", max_bytes=4 * 1024 * 1024)
+            if bounded else task.read_bytes()
+        ).hexdigest() != doc["task_digest"]
     ):
         raise ValueError("retained task changed")
     if not Path(doc["repository"]).is_absolute() or not Path(doc["repository"]).is_dir():
@@ -350,15 +404,15 @@ def github_command(argv: list[str], *, timeout: int = 60) -> CompletedProcess[st
     import subprocess
     import tempfile
 
-    from factory_runtime.kindex_workspace import mark_no_index
-
     env = {key: os.environ[key] for key in (
         "HOME", "USER", "PATH", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME", "GH_CONFIG_DIR",
         "GH_TOKEN", "GITHUB_TOKEN",
     ) if key in os.environ}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GH_HOST="github.com")
     with tempfile.TemporaryDirectory(prefix="factory-github-") as temporary:
-        mark_no_index(Path(temporary))
+        # Kindex skips a folder with this file. `factory receipts` runs without the packages that
+        # `factory_runtime` imports, so it isn't written with the function there.
+        (Path(temporary) / ".kindex-no-index").touch(mode=0o600)
         return subprocess.run(["gh", *argv], cwd=temporary, env=env, capture_output=True,
                               text=True, timeout=timeout)
 
@@ -474,6 +528,11 @@ def publish_pr(runs: Path, run: str, repository: Path, commit: str, operation: s
         argv += [f"--title={title}"]
     argv += [f"--body-file={body_file.resolve(strict=True)}"]
     outcome = dict(operation=operation, mutation="uncertain", verification="unavailable", pr=pr)
+    if operation == "create":
+        # GitHub can open it and this process die before the answer is written down.
+        lifecycle.store(root / lifecycle.ASKED, dict(
+            github_repo=github_repo, head=head, commit=actual,
+            repository=str(repository.resolve()), expected_checks=sorted(set(shutdown_checks))))
     try:
         completed = github_command(argv)
         if completed.returncode:
@@ -485,9 +544,11 @@ def publish_pr(runs: Path, run: str, repository: Path, commit: str, operation: s
             snapshot = fetch_pr(url or "")
             report = check_builder(root, doc, repository, commit, pr=snapshot)
             evidence = retain_provenance(root, report)
-            if url and snapshot["headRefOid"] == actual and not draft:
+            if url and snapshot["headRefOid"] == actual:
+                # A draft too: green checks still count only once it is no longer one.
                 lifecycle.track(root, url, actual, shutdown_checks,
                                 preserve_checks=operation == "edit")
+                (root / lifecycle.ASKED).unlink(missing_ok=True)
             return dict(outcome, verification=report["status"], evidence=str(evidence))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         outcome["reason"] = (
@@ -514,7 +575,10 @@ def context(runs: Path, run: str, *, with_agent_bin: bool = False) -> None:
     ]
     if with_agent_bin:
         agent_bin, custom_claude = retained_agent_bin(doc)
-        fields.extend((agent_bin, "claude" if custom_claude else ""))
+        entries = (doc.get("agent_bin") or {}).get("entries", {})
+        legacy_cursor = "agent" in entries and "cursor-agent" not in entries
+        fields.extend((agent_bin, "claude" if custom_claude else "",
+                       "1" if legacy_cursor else ""))
     for value in fields:
         if not isinstance(value, str) or "\0" in value:
             raise ValueError("invalid context field")
@@ -794,6 +858,8 @@ def agy_seat_support(executable: str | None, root: Path) -> str:
 def resident_command(agent: str, model: str, effort: str, prompt: str, root: Path,
                      settings: str = "") -> list[str]:
     """CLI adapters describe syntax, never an approved-model list."""
+    settings_module = importlib.import_module("harness.model_settings")
+    settings_module.resident_program(agent, model)
     sandbox = os.environ.get("FACTORY_LANE_SANDBOX", "on")
     if sandbox not in {"on", "off"}:
         raise ValueError("FACTORY_LANE_SANDBOX must be on or off")
@@ -830,7 +896,7 @@ def resident_command(agent: str, model: str, effort: str, prompt: str, root: Pat
         return ["muse", *(["--yolo"] if unrestricted else []), *model_args,
                 *(["--reasoning-effort", effort] if effort else []), prompt]
     if agent == "cursor-agent":
-        return ["agent", *(["--yolo", "--sandbox", "disabled", "--trust"]
+        return ["cursor-agent", *(["--yolo", "--sandbox", "disabled", "--trust"]
                            if unrestricted else []), *model_args, prompt]
     if agent == "prime-agent":
         return [
@@ -841,10 +907,6 @@ def resident_command(agent: str, model: str, effort: str, prompt: str, root: Pat
             prompt,
         ]
     if agent == "ollama":
-        if not model:
-            raise ValueError("ollama requires an explicit installed model")
-        if not re.fullmatch(r"[A-Za-z0-9._:/-]+", model):
-            raise ValueError("invalid Ollama model name")
         return [
             "ollama",
             "launch",
@@ -1088,14 +1150,26 @@ def _select_dispatch(root: Path, only: str, *, synthetic: bool = False) -> Contr
     return controller
 
 
-def _require_restart_window(tmux: list[str], run: str, only: str, env: dict[str, str]) -> None:
+def operator_command(action: str, run: str, runs: Path, *extra: str) -> str:
+    """The command that reaches this run with the Factory that holds it.
+
+    Only a run started by `factory` can name `factory`: the one on PATH may be another
+    installation, which cannot read a run this checkout made."""
+    if os.environ.get("FACTORY_ATTACH_VIA_CLI") == "1":
+        return shlex.join(["factory", action, run, "--runs", str(runs), *extra])
+    return shlex.join([sys.executable, str(Path(__file__).resolve()), action,
+                       "--runs", str(runs), "--run", run, *extra])
+
+
+def _require_restart_window(tmux: list[str], run: str, only: str, env: dict[str, str],
+                            runs: Path) -> None:
     """Observe the exact retained server and window, without creating either."""
     import subprocess
 
     state = _session_state(tmux, run, env)
     if state == "absent":
         raise ValueError(f"run {run}'s session is gone; restart the whole run with "
-                         f"`factory resume {run}`")
+                         f"`{operator_command('resume', run, runs)}`")
     if state != "live":
         raise ValueError(f"run {run}'s session could not be read; nothing was started")
     try:
@@ -1138,7 +1212,9 @@ def _coordinator_prompt(root: Path, doc: dict, resources: Path, role: str, agent
             "polling. Use the dispatcher's inbox_stopped result to tell when to exit. "
         )
     waiting = ""
-    if role == "validator" and agent != "claude":
+    agents = (importlib.import_module("harness.agents") if __package__
+              else importlib.import_module("agents"))
+    if role == "validator" and not agents.coordinator_wake_resume(agent):
         # Only a Validator seat Factory runs in Claude Code is woken (inbox_wake). Any other,
         # the kickoff conversation included, sees a lane's question only if it waits for it.
         wait = shlex.join([sys.executable, str(tools / "dispatcher.py"), "--run", run,
@@ -1317,18 +1393,31 @@ def _coordinator_choices() -> dict[str, dict[str, str]]:
     return {role: settings.resolve(role) for role in settings.ROLES}
 
 
-def _coordinator_executable(role: str, program: str, agent_bin: str, doc: dict) -> str:
-    import shutil
+def coordinator_executable_on_path(
+    program: str, agent_bin: str, entries: dict[str, str], path: str,
+) -> str | None:
+    """The coordinator uses a retained binding, then ordinary PATH (never lane runtime dirs)."""
+    if agent_bin and program == "cursor-agent" and "agent" in entries and program not in entries:
+        raise ValueError(
+            "retained Cursor binding uses ambiguous agent; select a new run with dedicated "
+            "cursor-agent; nothing was started"
+        )
+    if agent_bin and program in entries:
+        return str(Path(agent_bin) / program)
+    settings = (importlib.import_module("harness.model_settings") if __package__
+                else importlib.import_module("model_settings"))
+    return settings.executable_on_path(program, path)
 
-    executable: str | None
-    if agent_bin and program in doc["agent_bin"]["entries"]:
-        executable = str(Path(agent_bin) / program)
-    else:
-        executable = shutil.which(program)
+
+def _coordinator_executable(role: str, program: str, agent_bin: str, doc: dict) -> str:
+    executable = coordinator_executable_on_path(
+        program, agent_bin, doc["agent_bin"]["entries"] if agent_bin else {},
+        os.environ.get("PATH", os.defpath),
+    )
     if executable is None:
         raise ValueError(f"{role} executable is unavailable: {program}")
     # A bare name could fall through PATH after ENOENT from a missing interpreter.
-    return str(Path(executable).absolute())
+    return executable
 
 
 def _coordinator_seat_env(root: Path, doc: dict, resources: Path,
@@ -1463,7 +1552,7 @@ def _coordinator_readiness(
         if role == "validator" and agent == "kickoff":
             # A human-held Validator has no local program to probe or launch.
             continue
-        if agent == "claude":
+        if agents.coordinator_wake_resume(agent):
             prompt_path = directory / "initial-prompt.txt"
             if os.path.lexists(prompt_path):
                 fd = os.open(prompt_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -1507,7 +1596,8 @@ def _coordinator_readiness(
         argv = (
             agents.harness(agent).persistent_turn(
                 model=model, effort=effort, cwd=Path(doc["repository"]),
-            ).argv if agent == "claude" else resident_command(agent, model, effort, "", root)
+            ).argv if agents.coordinator_wake_resume(agent) else resident_command(
+                agent, model, effort, "", root)
         )
         program = argv[0]
         if agent == "claude":
@@ -1525,7 +1615,22 @@ def _coordinator_readiness(
             )
         else:
             path = _coordinator_executable(role, program, agent_bin, doc)
-        executables[role] = (program, path, str(Path(path).resolve()))
+        resolved = str(Path(path).resolve())
+        if model and agent in {"agy", "cursor-agent"}:
+            key = ("native-model", role, path, resolved, model)
+            if key not in probe_cache:
+                lane_agent = importlib.import_module("harness.lane_agent")
+                budget = min(20.0, remaining())
+                if budget <= 0:
+                    raise ValueError("native model availability deadline elapsed")
+                lane_agent.verify_native_catalog(
+                    agent, model, path, cwd=Path(doc["repository"]), timeout=budget,
+                    environ=_coordinator_seat_env(
+                        root, doc, resources, choices, agent, agent_bin, custom_claude,
+                    ),
+                )
+                probe_cache[key] = model
+        executables[role] = (program, path, resolved)
     return _CoordinatorReadiness(
         choices, agent_bin, custom_claude, resources, declaration, required, executables, sessions,
         deliveries, launchers, probe_cache, prompts, remaining,
@@ -1598,7 +1703,7 @@ def start(runs: Path, run: str, only: str = "", *,
 
         if only:
             # Keep the existing zero-connection refusal for invalid restart windows.
-            _require_restart_window(tmux, run, only, env)
+            _require_restart_window(tmux, run, only, env, root.parent)
 
         def budget() -> float:
             wall = min(controller.operation["identity_expires_at"],
@@ -1619,7 +1724,7 @@ def start(runs: Path, run: str, only: str = "", *,
                 if tmux_command(controller.doc) != tmux:
                     raise ValueError("configured tmux changed; nothing was started")
                 if only:
-                    _require_restart_window(tmux, run, only, env)
+                    _require_restart_window(tmux, run, only, env, root.parent)
                 else:
                     _require_new_session(tmux, run, env)
                 if readiness is None:
@@ -1701,7 +1806,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                         "--runs", str(root.parent), "--run", run,
                         *(["--seat", only] if only else [])])
     if only:
-        _require_restart_window(tmux, run, only, tmux_env)
+        _require_restart_window(tmux, run, only, tmux_env, root.parent)
     elif dispatch is not None:
         _require_new_session(tmux, run, tmux_env)
     elif subprocess.run([*tmux, "has-session", "-t", f"={run}"],
@@ -1772,7 +1877,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
         # Only Claude Code is hosted for a seat by the lane wrapper. An Antigravity seat is
         # its own interactive session in its window. Nothing is typed into it: it reads its
         # inbox through its own dispatcher loop, which its per-session settings allow.
-        native_stream = agent == "claude"
+        native_stream = agents.coordinator_wake_resume(agent)
         seat_settings = ""
         if agent == "agy":
             selected_bin = agent_bin and "agy" in doc["agent_bin"]["entries"]
@@ -1830,6 +1935,11 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                 raise ValueError(available.stderr.strip() or "Ollama model is unavailable")
         env = _coordinator_seat_env(root, doc, resources, choices, agent, agent_bin,
                                     custom_claude, seat_settings=seat_settings)
+        if readiness is None and model and agent in {"agy", "cursor-agent"}:
+            lane_agent = importlib.import_module("harness.lane_agent")
+            lane_agent.verify_native_catalog(
+                agent, model, argv[0], environ=env, cwd=Path(doc["repository"]),
+            )
         # Only the Validator receives the existing, explicit GitHub environment.
         if role == "validator":
             env.update({key: os.environ[key] for key in GITHUB_ENV if key in os.environ})
@@ -1843,7 +1953,8 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             "run",
             "--slot",
             role,
-            *(["--persistent", "--run-root", str(root), "--session-agent", agent,
+            "--run-root", str(root),
+            *(["--persistent", "--session-agent", agent,
                "--session-file", str(root / f"{role}-session-id"),
                "--prompt-arg", str(prompt_file), "--plan-only"]
               if native_stream else ["--terminal"]),
@@ -1898,7 +2009,34 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             dispatch.terminal = None
             print(f"Factory {run}: resuming a run its Validator left incomplete", file=sys.stderr)
     launched: list[str] = []
+
+    def watcher(words: list[str] | None = None, **options: Any) -> subprocess.Popen:
+        # The host watcher stays outside tmux so it can verify teardown after the session
+        # disappears. It inherits GitHub access and Factory telemetry settings.
+        lifecycle_env = {key: os.environ[key] for key in (
+            "HOME", "USER", "PATH", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME",
+            "GH_CONFIG_DIR", *GITHUB_ENV, *CA_ENV, *OTEL_ENV,
+            # A kickoff Validator's human is told through the desktop session.
+            "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
+            "FACTORY_ATTACH_VIA_CLI",  # which command its notices name (operator_command)
+        ) if key in os.environ}
+        lifecycle_env.update(FACTORY_TMUX=tmux[0], PYTHONPATH=str(home))
+        fd = os.open(root / "lifecycle.log", os.O_CREAT | os.O_APPEND | os.O_WRONLY
+                     | os.O_NOFOLLOW, 0o600)
+        try:
+            return subprocess.Popen(
+                [sys.executable, "-m", "harness.run_lifecycle", *(words or []), str(root)],
+                cwd=home, env=lifecycle_env, stdin=subprocess.DEVNULL, stdout=fd,
+                stderr=fd, start_new_session=True, **options,
+            )
+        finally:
+            os.close(fd)
+
+    startup = None
     try:
+        # A keeper that dies during this start must not leave seats that nobody would stop.
+        if not only and lifecycle.claimed(root):
+            startup = lifecycle.StartupGuard(root, watcher)
         if not only and not kickoff:
             if kept := importlib.import_module("harness.inbox_wake").reopen(root):
                 print(f"Factory {run}: inbox polling resumes; the earlier stop is kept as "
@@ -1944,6 +2082,11 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             # Manifest and script creation must not stretch the authenticated deadline.
             if readiness is not None and readiness.remaining() <= 0:
                 raise ValueError("expired prelaunch proof")
+            # The checks above can take minutes. A keeper's claim must still be good here.
+            if lifecycle.claim_ending(root):
+                raise ValueError("the keeper's claim on this run is ending; nothing was started")
+            if startup:
+                startup.check()
             creating = not created
             subprocess.run(
                 [*tmux, *args, "-n", role, "-c", doc["repository"], *otel_args, shell_command,
@@ -1979,7 +2122,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             )
         if dispatch is not None:
             dispatch.registered([role for role, _, _, _ in commands], prior_workers)
-        if any(agent == "claude" for agent in selected.values()):
+        if any(agents.coordinator_wake_resume(agent) for agent in selected.values()):
             wake = shlex.join([*(socket_env or ["env"]), f"FACTORY_TMUX={tmux[0]}",
                                sys.executable, str(tools / "inbox_wake.py"),
                                "run", "--root", str(root)])
@@ -1994,26 +2137,13 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             # The host watcher is still running.
             print(f"Factory {run}: the {only} seat started again in the run's session")
             return
-        # The host watcher stays outside tmux so it can verify teardown after the session
-        # disappears. It inherits GitHub access and Factory telemetry settings.
+        if startup:
+            startup.check()
         if (root / "orchestrator-process.json").is_file():
-            lifecycle_env = {key: os.environ[key] for key in (
-                "HOME", "USER", "PATH", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME",
-                "GH_CONFIG_DIR", *GITHUB_ENV, *CA_ENV, *OTEL_ENV,
-                # A kickoff Validator's human is told through the desktop session.
-                "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
-            ) if key in os.environ}
-            lifecycle_env.update(FACTORY_TMUX=tmux[0], PYTHONPATH=str(home))
-            fd = os.open(root / "lifecycle.log", os.O_CREAT | os.O_APPEND | os.O_WRONLY
-                         | os.O_NOFOLLOW, 0o600)
-            try:
-                subprocess.Popen(
-                    [sys.executable, "-m", "harness.run_lifecycle", str(root)],
-                    cwd=home, env=lifecycle_env, stdin=subprocess.DEVNULL, stdout=fd,
-                    stderr=fd, start_new_session=True,
-                )
-            finally:
-                os.close(fd)
+            if startup:
+                startup.hand_over()
+            else:
+                watcher()
         # This marker only selects the printed hint; startup still uses the recorded tmux.
         if os.environ.get("FACTORY_ATTACH_VIA_CLI") == "1":
             hint = ["env", f"FACTORY_TMUX={tmux[0]}", "factory", "attach", run,
@@ -2087,6 +2217,9 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             message(root, "validator", "host", notice, log=doc["log"])
             raise ValueError(notice) from None
         raise
+    finally:
+        if startup:
+            startup.close()
 
 
 def _session_state(tmux: list[str], run: str, env: dict[str, str]) -> str:
@@ -2106,16 +2239,20 @@ def _session_state(tmux: list[str], run: str, env: dict[str, str]) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["create", "start", "attach", "context", "status",
-                                           "message", "notify", "capture", "provenance", "pr",
-                                           "validator-context", "dash-check"])
+    parser.add_argument("action", choices=["create", "start", "resume", "attach", "context",
+                                           "status", "message", "notify", "capture", "provenance",
+                                           "pr", "validator-context", "dash-check"])
     parser.add_argument("--runs", type=Path, required=True)
     parser.add_argument("--run", required=True)
     parser.add_argument("--agent-entrypoints", action="store_true")
     parser.add_argument("--summary", action="store_true",
                         help="status: print a short readable summary instead of the full record")
     parser.add_argument("--repo", type=Path)
-    parser.add_argument("--task-file", type=Path)
+    task_input = parser.add_mutually_exclusive_group()
+    task_input.add_argument("--task-file", type=Path)
+    task_input.add_argument("--prepared-request", type=Path,
+                            help="create: one revisioned prepared request JSON file")
+    parser.add_argument("--repository-id", help="create: selected opaque prepared repository ID")
     parser.add_argument("--commit", help="exact candidate or revision to check")
     parser.add_argument("--expect-digest",
                         help="validator-context: refuse if the retained context has changed")
@@ -2145,19 +2282,36 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.action == "create":
-            if args.repo is None or args.task_file is None:
-                parser.error("create requires --repo and --task-file")
-            print(
-                create(
-                    args.runs,
-                    args.run,
-                    args.repo,
-                    args.task_file.read_bytes(),
-                    budget=args.budget,
-                    log=args.log,
+            if args.repo is None or (args.task_file is None and args.prepared_request is None):
+                parser.error("create requires --repo and --task-file or --prepared-request")
+            prepared = None
+            if args.prepared_request is not None:
+                from factory_runtime.prepared_request import prepare_queue_handoff, read_fixture
+
+                if not args.repository_id:
+                    parser.error("create with --prepared-request requires --repository-id")
+                handoff = prepare_queue_handoff(
+                    read_fixture(args.prepared_request), repository=args.repo,
+                    repository_id=args.repository_id,
                 )
-            )
-        elif args.action == "start":
+                if handoff["disposition"] != "prepared":
+                    raise ValueError("prepared request is held; no run created")
+                prepared = handoff["queue_receipt"]
+                task = handoff["task_markdown"].encode("utf-8")
+            else:
+                if args.repository_id is not None:
+                    parser.error("--repository-id requires --prepared-request")
+                task = args.task_file.read_bytes()
+            print(create(
+                args.runs, args.run, args.repo, task, budget=args.budget,
+                log=args.log, prepared=prepared,
+            ))
+        elif args.action in {"start", "resume"}:
+            if args.action == "resume":
+                root = run_root(args.runs, args.run)
+                if importlib.import_module("harness.inbox_wake").stopped(root):
+                    print("this run is retiring or stopped; create a new run", file=sys.stderr)
+                    return 70
             try:
                 decision = start(args.runs, args.run, args.seat or "")
                 if decision is not None:

@@ -3,10 +3,18 @@
 Factory coordinates an ordinary repository task with a Validator, a resident strategic Orchestrator, and independent Coder and Tester conversations. Start with `factory run NAME TASK --repo /path/to/repository`. No catalog, approved-model list, signatures or human ratification are required.
 
 The current workflow is [docs/SOFTWARE-FACTORY.md](docs/SOFTWARE-FACTORY.md).
+For a new operator, see the [first-draft setup and qualification guide](docs/FIRST-DRAFT.md).
 
 ## Install
 
-For Wander machines, the local provisioning installer now ships in this repository:
+**On a Wander machine, use tooling-devshell.** Run `wander-tooling sync`; the devshell
+ships Factory and keeps it updated. Your next devshell load moves an existing install
+(including one from the installer link below) over to it, backing up every file it
+replaces as `<name>.factory-backup-<hash>`. To keep working from your own checkout
+(for example while developing Factory), create `~/.factory/keep-standalone` before
+that load. Details: [tooling-devshell factory/README.md](https://github.com/wandercom/tooling-devshell/blob/dev/factory/README.md).
+
+Without tooling-devshell, the local provisioning installer ships in this repository:
 
 ```bash
 gh api -H "Accept: application/vnd.github.raw" repos/wandercom/chiron/contents/install.sh | bash
@@ -18,7 +26,9 @@ requires Go. It provisions the pinned Factory checkout from `wandercom/chiron` a
 writes machine-specific agent commands. Run `factory-setup --dry-run` to inspect its
 plan, or build locally with `go build ./cmd/factory-setup`. The Go installer lives in
 `cmd/factory-setup` and `internal/setup`; the Python runtime and its `make install`
-workflow remain available below.
+workflow remain available below. Choose organization-specific Kinbase
+settings using [the explicit company settings file](docs/COMPANY-SETTINGS.md);
+without it no company connection is attempted.
 
 For an existing checkout from the old repository, update its origin before
 running the provisioning installer:
@@ -88,7 +98,7 @@ HTTP request headers.
 
 ### Choosing models
 
-User choices win: lane `--agent/--model/--effort`, then `FACTORY_<ROLE>_AGENT/MODEL/EFFORT`, then role defaults in `~/.config/factory/config.toml` (or `FACTORY_CONFIG`), then shipped defaults. Shipped adapters are Codex for Validator/Coder/Tester and Agy for Orchestrator; no model name is mandated. An empty model uses the selected CLI's configured model, then that CLI's built-in default. A malformed or explicitly missing configuration reports an error instead of silently falling back.
+User choices win: lane `--agent/--model/--effort`, then `FACTORY_<ROLE>_AGENT/MODEL/EFFORT`, then role defaults in `~/.config/factory/config.toml` (or `FACTORY_CONFIG`), then shipped defaults. Shipped adapters are Codex for Validator/Coder/Tester and Agy for Orchestrator; no model name is mandated. An empty model uses the selected CLI's configured model, then that CLI's built-in default. A malformed or explicitly missing configuration reports an error instead of silently falling back. Recognized hosted model families must use their own native harness; a model unavailable on that harness is not routed to another provider. Cursor uses the dedicated `cursor-agent` executable, never the ambiguous `agent` alias. Grok runs on `cursor-agent`, which is also setup's default Tester; the Grok CLI has no Factory adapter and is refused.
 
 For example, local defaults may contain:
 
@@ -146,7 +156,7 @@ ask before doing it.
 
 Set `FACTORY_AGENT_BIN` before `factory run` to an absolute, trusted directory
 whose executable entries are provider wrappers or links to them. Use the CLI's
-command name for each entry: `codex`, `claude`, `agent` (Cursor), `agy`, `muse`,
+command name for each entry: `codex`, `claude`, `cursor-agent` (Cursor), `agy`, `muse`,
 `prime-agent`, or `ollama`. Each wrapper can prepare its own environment and
 then forward its arguments directly to the provider, for example
 `exec /absolute/path/to/real/codex "$@"`. Use the real executable's absolute
@@ -159,7 +169,10 @@ Factory records the directory and the resolved wrapper paths for the run. Those
 entries take precedence over PATH for coordinator startup and the author lane's
 checks, start, message delivery and resume. A `claude` entry also takes precedence
 over `FACTORY_CLAUDE_LAUNCHER` for that run. Unlisted commands use the usual
-lookup. Use a separate directory for a different set of wrappers. Adding,
+lookup. A historical recorded bare `agent` binding can be checked for unchanged integrity
+only; new bindings reject it, and a Cursor start or restart cannot substitute an
+ambient dedicated executable for that old alias. Use a separate directory and new
+run with dedicated `cursor-agent` instead. Adding,
 removing, or retargeting an executable entry makes dependent operations fail,
 and the refusal names each changed entry. A link is recorded by the file it
 resolves to, so link to a stable path: a link into a versioned install directory
@@ -239,7 +252,8 @@ python -B -m factory_runtime.cli advisory-scan --repo /path/to/repo \
 
 `advisory-scan` compares the unique merge base with the pinned head. It reads
 Git objects only. It never runs the target or applies a patch. The separate
-`arch-scan` command still checks pinned forbidden TypeScript dependencies.
+[`arch-scan`](docs/ARCH-SCAN.md) command still checks pinned forbidden TypeScript
+dependencies, with optional declared functional-core/effect coverage.
 
 * `clone_leads` matches undecorated top-level Python functions with the same
   signature and body AST apart from name and positions. Ordinary functions
@@ -361,6 +375,20 @@ checkout, a package can carry a full lowercase Git object name in
 `factory_runtime/BUILD_REVISION`. The package reports that revision as clean without
 running Git. Without a checkout or a stamp the revision is unknown.
 
+An installed Factory harness checkout can also report its fresh native route selection with
+`factory route-status --json`. Add `--role coder` and optional `--agent`, `--model`, or
+`--effort` to inspect one invocation. Each field identifies its startup layer (including a
+native-family reset); the receipt reports the selected executable spelling and refusal without
+launching it. As in an author lane, empty explicit Coder/Tester flags are omitted; use an
+empty role environment/config field to clear an inherited model or effort. A selected empty
+model/effort remains delegated to the native CLI, not a guessed value. Hosted Claude may
+use its configured launcher; the local Claude/Ollama author route instead uses direct Claude.
+By default no catalog is queried. Explicit `--check-catalog` may run only the selected native
+Agy/Cursor catalog listing for a named model, with a bounded read-only probe; it does not prove
+sign-in, entitlement, billing, or actual launch, and the provider may maintain its own caches.
+A missing executable or refused route produces a nonzero receipt. This fresh diagnostic does
+not inspect, change or certify running/retained lanes, installation or authority.
+
 New ordinary runs retain this identity as `factory_version` in `harness.json`,
 separately from the target repository revision. Older records are
 unknown, not evidence that a user ran the latest Factory. Use
@@ -412,8 +440,11 @@ To keep a validation result but reclaim its disposable workspace, pass
 directory, not the candidate, is where durable evidence belongs. Then preview
 `factory cleanup --runs ROOT --run RUN --compact --completed`. Add `--apply` to
 remove the listed local scratch. Compact refuses live runs and does not follow
-external candidates or adopt earlier runs' untyped checkouts. It leaves protected
-Git, Factory and Kindex state intact. Apparent bytes are not filesystem free space.
+external candidates or adopt earlier runs' untyped checkouts. A `.kin/` or `.factory/`
+file that matches the validated commit is removed with the rest. A copy is retained, and
+the path named, when a check added or changed anything under those folders, file modes,
+extended attributes and ACLs included, when Git can no longer reproduce them, or when it
+holds `.git`, `.kindex` or `preserved-kindex`. Apparent bytes are not filesystem free space.
 
 Without `--apply`, cleanup/restore only report their plan. Archival currently supports
 ordinary `factory-harness/3` directories, not arbitrary folders or historical signed
@@ -521,18 +552,18 @@ The Go installer and the Nix setup both use the publishing procedure in
 [docs/FACTORY-PUBLISHING.md](docs/FACTORY-PUBLISHING.md). The Nix setup selects its
 retained launcher when executing the same harness steps.
 
-For a new installer binary release, first merge the tested source, then create
-and push the intended `v*` tag and publish its GitHub release with the Factory
-wheel/sdist assets through the existing release process. To embed the revision in those
-assets, resolve the release tag to a full commit ID and export that exact commit with
-`git archive` into a fresh staging directory. Write the ID followed by a newline to
-`factory_runtime/BUILD_REVISION` in that directory, then run
-`python -m build --sdist --wheel` there. Both artifacts carry the stamp.
-
-The Factory setup workflow runs on the published release and attaches its four installer binaries
-and `checksums.txt` to that existing release. It never creates a competing release.
-Check that workflow succeeds before announcing the installer. Runtime-only
-releases without installer assets are ignored by installer update notices.
+For a new stable installer release, merge the tested source and follow the
+[immutable release procedure](docs/FACTORY-PUBLISHING.md#publish-an-immutable-factory-release).
+Build both runtime distributions and all four installer binaries with their
+checksums from the exact intended tag before publishing. Create a draft,
+attach every asset and verify a fresh download against the local inputs.
+Publish only after that verification succeeds. The published-release workflow
+then independently reads and verifies the immutable asset set; it cannot
+upload, replace or repair assets. Runtime-only releases without installer
+assets are ignored by installer update notices.
 `FACTORY_SETUP_FORCE_SOURCE=1` forces the startup script to build the selected
 `FACTORY_SETUP_REF` from source; online PR CI uses this so an older released
 binary cannot mask a broken source fallback.
+
+For a local queue of approved tasks, use [`factory keeper run --tasks FILE`](docs/HARNESS.md#keeping-local-runs-active).
+Use `factory resume NAME` to restart a standalone run after an early Validator exit.
