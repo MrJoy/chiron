@@ -33,7 +33,8 @@ def test_pass_cannot_hide_damage_or_appear_among_unreadable_paths(tmp_path):
     write_result(tmp_path, "good", json.dumps(check("tests-passed")))
     write_result(tmp_path, "truncated", '{"candidate":')
     assert recorded(tmp_path, COMMIT) == Validation(
-        "validation-unreadable", ("validation/broken/result.json", "validation/truncated/result.json"))
+        "validation-unreadable",
+        ("validation/broken/result.json", "validation/truncated/result.json"))
 
 
 def test_damage_cannot_override_a_known_failure(tmp_path):
@@ -73,10 +74,12 @@ def test_swapping_completion_times_reverses_the_same_commands_outcome(tmp_path):
             reason, ("validation/a/result.json", "validation/z/result.json"))
 
 
-def test_successful_rerun_cannot_clear_another_commands_failure(tmp_path):
+@pytest.mark.parametrize("rerun", ["unit", "integration"])
+def test_successful_rerun_cannot_clear_another_commands_failure(tmp_path, rerun):
+    # S-chiron-211-1 round three: an integration pass must leave the unit failure in force.
     write_result(tmp_path, "a", json.dumps(check("tests-failed")))
     write_result(tmp_path, "b", json.dumps(check("tests-failed", command="integration")))
-    write_result(tmp_path, "c", json.dumps(check("tests-passed", LATE)))
+    write_result(tmp_path, "c", json.dumps(check("tests-passed", LATE, command=rerun)))
     assert recorded(tmp_path, COMMIT) == Validation(
         "validation-failed", ("validation/a/result.json", "validation/b/result.json",
                               "validation/c/result.json"))
