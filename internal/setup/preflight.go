@@ -2,6 +2,7 @@ package setup
 
 import (
 	"context"
+	"os"
 	"runtime"
 	"slices"
 	"strings"
@@ -67,12 +68,10 @@ func installGaps(env *Env, gaps []toolGap, goos string) (NextStep, string) {
 	detail := "missing " + strings.Join(gapNames(gaps), ", ")
 	if goos == "darwin" {
 		next.Cmds = cmds
-		if needsBrew {
-			if _, ok := env.Have("brew"); !ok {
-				const hint = " Homebrew comes first: https://brew.sh."
-				next.Text += hint
-				detail += "." + hint
-			}
+		if needsBrew && !hasBrew(env) {
+			const hint = " Homebrew comes first: https://brew.sh."
+			next.Text += hint
+			detail += "." + hint
 		}
 	} else if cmd := linuxInstall(env, apt, dnf); cmd != "" {
 		next.Cmds = []string{cmd}
@@ -80,6 +79,16 @@ func installGaps(env *Env, gaps []toolGap, goos string) (NextStep, string) {
 		next.Text += " Install them with your package manager."
 	}
 	return next, detail + " (" + strings.Join(next.Cmds, "; ") + ")"
+}
+
+func hasBrew(env *Env) bool {
+	path, ok := env.Have("brew")
+	if !ok {
+		return false
+	}
+	// Have's fallback search also matches directories with execute bits.
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
 }
 
 func (s *preflightStep) gaps(ctx context.Context, env *Env, goos string) []toolGap {

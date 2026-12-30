@@ -129,6 +129,21 @@ func TestPreflightBlockedDetailNamesHomebrewFirst(t *testing.T) {
 	}
 }
 
+func TestPreflightIgnoresBrewDirectory(t *testing.T) {
+	env := testEnv(t, kindexOptions())
+	fakeMachine{"git": nil, "curl": nil, "bash": nil, "xcode-select": nil}.install(t, env)
+	bin := filepath.Join(t.TempDir(), ".local", "bin")
+	must(t, os.MkdirAll(filepath.Join(bin, "brew"), 0o755))
+	env.searchDirs = []string{bin}
+
+	gaps := (&preflightStep{}).gaps(context.Background(), env, "darwin")
+	next, detail := installGaps(env, gaps, "darwin")
+	const hint = "Homebrew comes first: https://brew.sh."
+	if !strings.Contains(next.Text, hint) || !strings.Contains(detail, hint+" (brew install python@3.13)") {
+		t.Fatalf("expected Homebrew before installing Python, got %q and %q", next.Text, detail)
+	}
+}
+
 func TestPreflightHomebrewPrerequisite(t *testing.T) {
 	const missingPython = "Missing: Python 3.12 or newer."
 	for _, tc := range []struct {
