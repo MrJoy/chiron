@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 # Safe-path unittest discovery adds tests/, but may omit the checkout.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 try:
-    from factory_core.change_set import ChangeSet, Member
+    from harness.change_set import ChangeSet, Member
 finally:
     sys.path.pop(0)
 
@@ -85,7 +85,7 @@ def advance(state, paths, head=NEXT, name="service"):
     return state.advance(**arguments(
         state.advance, name=name, head=head, sha=head, head_sha=head, commit=head,
         new_head=head, new_sha=head, new_head_sha=head, new_commit=head,
-        changed_paths=paths, paths=paths,
+        changed_files=paths, changed_paths=paths, paths=paths,
     ))
 
 
@@ -180,6 +180,32 @@ class ChangeSetTests(unittest.TestCase):
                 self.assertFalse(named(restored, "client").stale)
                 self.assertTrue(before.ready)
                 self.assertFalse(named(before, "client").stale)
+
+    def test_replacement_changes_which_paths_invalidate_reviews(self):
+        moved = approved().advance("service", NEXT, [], interfaces={"service": (INTERNAL,)})
+        self.assertTrue(named(moved, "client").stale)
+        current = review(review(moved, "service", NEXT, True), "client", CLIENT, True)
+        self.assertTrue(current.ready)
+        old_path = advance(current, [INTERFACE], BASE)
+        self.assertFalse(named(old_path, "client").stale)
+        new_path = advance(current, [INTERNAL], BASE)
+        self.assertTrue(named(new_path, "client").stale)
+
+    def test_foreign_declaration_is_rejected_before_reading_diff(self):
+        current = approved()
+        paths = iter([INTERFACE])
+        with self.assertRaises(ValueError):
+            current.advance("service", NEXT, paths, interfaces={"client": (INTERNAL,)})
+        self.assertEqual(list(paths), [INTERFACE])
+        self.assertTrue(current.ready)
+
+    def test_reused_diff_cannot_be_treated_as_a_known_empty_diff(self):
+        current = approved()
+        paths = iter([INTERFACE])
+        self.assertTrue(named(advance(current, paths), "client").stale)
+        with self.assertRaises(ValueError):
+            advance(current, paths)
+        self.assertFalse(named(advance(current, []), "client").stale)
 
     def test_internal_change_requires_only_the_moved_pin_to_be_reviewed(self):
         moved = advance(approved(), iter((INTERNAL,)))
