@@ -20,6 +20,7 @@ import ast
 import hashlib
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
 
@@ -31,7 +32,12 @@ _SURFACE_GLOBS = ("docs/**/*.md", "prompts/**/*.md", "*.md")
 #: Generated and historical surfaces are exempt from the uniqueness scan.
 _EXEMPT_PARTS = ("HISTORICAL_MARKDOWN", "ROLE-DOCTRINE.md", "proposals")
 
-_DEFINITION = re.compile(r"^- \*\*([^*\n]+)\*\* —(?=[ \t]|$)", re.M)
+# A heading may wrap, but its binding cannot come from the next list item.
+_DEFINITION = re.compile(
+    r"^- \*\*(?P<term>[^*\n]+(?:\n(?!- )[^*\n]+)*)\*\*"
+    r"(?: |\n[ \t]*)—(?=[ \t]|$)(?P<body>.*)$",
+    re.M,
+)
 _BINDING = re.compile(
     r"(?<=\s)Referent: `([\w/.]+)::(\w+)` @ (sha256:[0-9a-f]{64})[ \t]*$"
 )
@@ -46,16 +52,18 @@ class Entry(NamedTuple):
     digest: str
 
 
+def definitions(text: str) -> Iterator[tuple[str, str]]:
+    """Use the same term for binding and duplicate checks across soft wraps."""
+    for match in _DEFINITION.finditer(text):
+        term = re.sub(r"[ \t]*\n[ \t]*", " ", match["term"])
+        yield term, match["body"]
+
+
 def parse_entries(text: str) -> tuple[list[Entry], list[str]]:
-    """Account for each definition on its own line, even when unbound."""
+    """Account for every definition, even when unbound."""
     entries: list[Entry] = []
     problems: list[str] = []
-    for line in text.split("\n"):
-        definition = _DEFINITION.match(line)
-        if definition is None:
-            continue
-        term = definition.group(1)
-        body = line[definition.end() :]
+    for term, body in definitions(text):
         binding = _BINDING.search(body)
         if (
             not body.startswith(" ")
@@ -117,8 +125,8 @@ def definition_sites() -> dict[str, list[str]]:
             if any(part in str(path) for part in _EXEMPT_PARTS):
                 continue
             body = path.read_text(encoding="utf-8", errors="ignore")
-            for definition in _DEFINITION.finditer(body):
-                term = definition.group(1).strip().lower()
+            for heading, _ in definitions(body):
+                term = heading.strip().lower()
                 counts.setdefault(term, []).append(str(path.relative_to(REPO)))
     return counts
 
