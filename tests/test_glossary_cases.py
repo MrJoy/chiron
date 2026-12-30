@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -58,6 +59,7 @@ class GlossaryCases(unittest.TestCase):
         result = self.run_checker(*lines)
         self.assertEqual(result.returncode, 1, result)
         self.assertRegex(result.stderr, r"\bRED\b")
+        self.assertNotIn("Traceback (most recent call last)", result.stderr)
         self.assertIn(term, result.stderr.lower())
         self.assertRegex(result.stderr.lower(), r"referent|digest|sha256|stale")
         self.assertNotRegex(result.stdout + "\n" + result.stderr, r"\bGREEN\b")
@@ -72,6 +74,41 @@ class GlossaryCases(unittest.TestCase):
 
     def test_short_second_digest_cannot_disappear(self) -> None:
         self.assert_rejected("upper bound", FIRST, SECOND[:-1])
+
+    def test_label_mentions_are_prose(self) -> None:
+        self.assert_accepted(
+            "The Referent: label introduces a source location.",
+            FIRST,
+            SECOND.replace("Largest allowed value.", "The Referent: label marks the limit."),
+        )
+
+    def test_tab_before_label_preserves_binding(self) -> None:
+        line = SECOND.replace(" Referent:", "\tReferent:")
+        self.assert_accepted(FIRST, line)
+        self.assert_rejected("upper bound", FIRST, line[:-1])
+
+    def test_later_valid_binding_cannot_hide_bad_first_field(self) -> None:
+        valid = SECOND[len(DEFINITION) :]
+        for bad in (
+            valid[:-1],
+            valid.split(" @")[0],
+            valid.replace("::", ":"),
+            valid.replace("sha256:", "sha25:"),
+        ):
+            with self.subTest(first=bad):
+                self.assert_rejected("upper bound", FIRST, DEFINITION + bad + valid)
+
+    def test_generated_digest_corruptions_are_reported(self) -> None:
+        rng = random.Random(205)
+        prefix, digest = SECOND.rsplit(":", 1)
+        seeds = ("", "\0", "NaN", "Infinity", "-0", "e\u0301", "[" * 256 + "]" * 256, "a" * 4096)
+        for index, seed in enumerate(seeds):
+            position = rng.randrange(len(digest))
+            malformed = digest[:position] + seed + digest[position + 1 :]
+            term = f"limit {rng.randrange(10000)}"
+            line = prefix.replace("upper bound", term) + ":" + malformed
+            with self.subTest(seed=index, position=position, term=term):
+                self.assert_rejected(term, FIRST, line)
 
     def test_missing_referent_cannot_disappear(self) -> None:
         self.assert_rejected("upper bound", FIRST, DEFINITION)
