@@ -245,19 +245,27 @@ def _declaration(tokens: list[_Token], i: int) -> _Token | None:
     # In `import type from` and `import type, …`, type is the default binding.
     if tokens[i].raw == b"type" and tokens[i + 1].raw not in (b"from", b","):
         i += 1
+    combined = False
     if importing and _WORD.fullmatch(tokens[i].raw):
         i += 1
         if tokens[i].raw == b",":
+            combined = True
             i += 1
     if tokens[i].raw == b"{":
         i += 1
         while tokens[i].raw not in (b"}", b"", b";", b"{"):
             i += 1
+        if combined and tokens[i].raw != b"}":
+            return None
         i += 1
     elif tokens[i].raw == b"*":
         i += 1
+        if combined and (tokens[i].raw != b"as" or not _WORD.fullmatch(tokens[i + 1].raw)):
+            return None
         if tokens[i].raw == b"as":
             i += 2
+    elif combined:
+        return None
     if tokens[i].raw == b"from" and _string(tokens[i + 1].raw):
         return tokens[i + 1]
     return None
