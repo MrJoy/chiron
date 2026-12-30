@@ -61,7 +61,8 @@ def test_unrecorded_failure_relation_requires_review_and_cannot_count_as_negativ
     (item,) = [c for c in report.classifications if c.test_id == forcing.test_id]
     assert item.disposition == CONTROL_ROUTE_HUMAN
     assert item.reason == "red-now-failure-relation-unrecorded"
-    assert "negative-control-unsatisfied" in report.failures
+    assert report.failures == ("negative-control-unsatisfied",)
+    assert report.gaps == report.integrity_issues == ()
     assert report.gate_reasons == (
         "control-classification-ambiguous:reject-empty:red-now-failure-relation-unrecorded",
     )
@@ -79,6 +80,7 @@ def test_passing_red_now_requires_recognition_check_and_leaves_negative_unsatisf
     (item,) = [c for c in report.classifications if c.test_id == forcing.test_id]
     assert item.disposition == CONTROL_RECOGNITION_CHECK
     assert report.failures == ("negative-control-unsatisfied",)
+    assert report.gaps == report.integrity_issues == ()
     assert report.gate_reasons == ("recognition-check:reject-empty",)
     assert report.satisfied is False
 
@@ -90,6 +92,9 @@ def test_ambiguous_observation_alone_blocks_otherwise_satisfied_controls() -> No
 
     report = verify_correction(replace(record, controls=(*record.controls, extra)))
 
+    (item,) = [c for c in report.classifications if c.test_id == extra.test_id]
+    assert item.disposition == CONTROL_ROUTE_HUMAN
+    assert item.reason == "control-role-undeclared"
     assert report.gate_reasons == (
         "control-classification-ambiguous:check-spaces:control-role-undeclared",
     )
