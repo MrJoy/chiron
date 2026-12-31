@@ -254,8 +254,10 @@ def progress_review_due(
         assessment = row.get("assessment")
         if not isinstance(assessment, dict):
             continue
-        cursor = int(assessment.get("through_cursor") or 0)
-        if cursor >= through:
+        cursor = assessment.get("through_cursor")
+        if not isinstance(cursor, int) or isinstance(cursor, bool):
+            continue
+        if cursor < 1 or cursor > len(activity_rows) or cursor >= through:
             continue
         previous = max(previous, cursor)
         if assessment.get("progress_review") is not None:
