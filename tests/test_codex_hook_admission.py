@@ -82,11 +82,9 @@ def test_disabled_and_ambiguous_overrides_cannot_evade_admission():
 def fake_codex(tmp_path, monkeypatch, *, trust="untrusted", behavior="normal"):
     tools = tmp_path / "fake tools:local"
     tools.mkdir()
-    python = tools / "python"
-    python.symlink_to(sys.executable)
     inspector = tools / "inspector.py"
     executable = tools / "codex"
-    launcher = shlex.join([str(python), str(inspector)])
+    launcher = shlex.join([sys.executable, "-I", "-S", str(inspector)])
     executable.write_text(f'#!/bin/sh\nexec {launcher} "$@"\n')
     inspector.write_text('''
 import json, os, pathlib, sys, time
@@ -98,7 +96,8 @@ if "app-server" not in sys.argv:
     print(json.dumps({"type":"thread.started", "thread_id":"12345678-1234-4234-8234-123456789abc"}))
     raise SystemExit(0)
 if "ENV_REPORT" in os.environ:
-    observed = {k: v for k, v in os.environ.items() if k.startswith(("FACTORY_", "OTHER_"))}
+    observed = {k: v for k, v in os.environ.items()
+                if k == "PATH" or k.startswith(("FACTORY_", "OTHER_"))}
     pathlib.Path(os.environ["ENV_REPORT"]).write_text(json.dumps(observed))
 for line in sys.stdin:
     value=json.loads(line)

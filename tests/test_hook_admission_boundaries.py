@@ -43,7 +43,8 @@ def test_inspection_drops_only_factory_otel_prefix(tmp_path, monkeypatch):
     monkeypatch.setenv("ENV_REPORT", str(report))
     for name in ("FACTORY_OTEL", "FACTORY_OTEL_ENDPOINT", "FACTORY_OTELCUSTOM"):
         monkeypatch.setenv(name, "drop")
-    keep = {"FACTORY_OTHER": "local", "OTHER_FACTORY_OTEL": "preserved"}
+    keep = {"PATH": "/fixture/bin:/usr/bin:/bin",
+            "FACTORY_OTHER": "local", "OTHER_FACTORY_OTEL": "preserved"}
     for name, value in keep.items():
         monkeypatch.setenv(name, value)
 
