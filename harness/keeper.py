@@ -164,6 +164,8 @@ class Keeper:
             # What the last source said is not this one's word, nor are the runs it planned.
             self.data.pop("copied_at", None)
             self.data.pop("silent", None)
+            # Task IDs belong to the old source. Keep only episodes with no task in _once's key.
+            self.data["episodes"] = [key for key in self.data["episodes"] if key[1] is None]
             for run in self.runs.values():
                 run.setdefault("planned_by", known)
         self.data["source"] = name
