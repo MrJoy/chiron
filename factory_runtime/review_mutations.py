@@ -224,7 +224,7 @@ def _possible_moves(base: _Scan, head: _Scan) -> set[str]:
 
 
 def _comparison_identity(scan: _Scan, occurrence: Row) -> str | None:
-    """Ignore trivia for move detection only; evidence remains an exact byte witness."""
+    """Ignore formatting only for move detection, preserving exact byte witnesses."""
     proof = occurrence["call"]
     span = proof["span"]
     start, end = span["start_byte"], span["end_byte"]
@@ -233,14 +233,17 @@ def _comparison_identity(scan: _Scan, occurrence: Row) -> str | None:
         return scan.comparison_ids[anchor]
     data = scan.snapshot.contents[proof["blob"]][start:end]
     try:
-        tokens = []
+        tokens: list[bytes] = []
         for raw, _ in code_tokens(data, tsx=proof["path"].endswith(".tsx")):
             if raw in (b"`", b"jsx-element"):
                 return proof["span_sha256"]  # This lexer omits inert template and JSX text.
-            tokens.append(raw.hex())
+            # A trailing comma adds no argument or object field in the flat grammar.
+            if not scan.nested and raw in (b")", b"}") and tokens[-1:] == [b","]:
+                tokens.pop()
+            tokens.append(raw)
     except (ValueError, RecursionError):
         return proof["span_sha256"]
-    return digest_obj(tokens)
+    return digest_obj([token.hex() for token in tokens])
 
 
 def _identity_delta(
