@@ -33,8 +33,9 @@ print(json.dumps({{"schema": "signet-judge/1", "rules": {{"version": 7, "sha256"
                   "decision": "allow", **answers.get(call["tool_name"], {{}})}}
                 for call in calls]}}))
 """
-NO_FAST = "-c features.fast_mode=false -c service_tier=default"
-FAST = "-c features.fast_mode=true -c service_tier=fast"
+NO_ULTRAFAST = " -c features.ultrafast_mode=false"
+NO_FAST = "-c features.fast_mode=false -c service_tier=default" + NO_ULTRAFAST
+FAST = "-c features.fast_mode=true -c service_tier=fast" + NO_ULTRAFAST
 FAST_RULE = {run_policy.FAST: {"rule": "launch_week", "reason": "launch week"}}
 REFUSE = {run_policy.START: {"decision": "deny", "rule": "no_big_models",
                              "reason": "Big models are off this week"}}
@@ -250,6 +251,27 @@ def test_a_managed_run_that_lost_its_records_launches_no_lane(tmp_path, rules, l
     # With no harness.json at all, the launcher stops before there is anything to ask about.
     assert refused.returncode == (run_policy.REFUSED if lose is lose_both else 70), refused.stderr
     assert "-n coder" not in tmux_log.read_text()
+
+
+@pytest.mark.parametrize("ruled", [True, False])
+def test_a_new_run_s_rules_record_is_not_unaccounted_work(tmp_path, rules, monkeypatch, ruled):
+    """Capacity is claimed only for a run that holds nothing its creation does not explain."""
+    env = rules()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("FACTORY_CONFIG", env["FACTORY_CONFIG"] if ruled else str(tmp_path / "no"))
+    if not ruled:
+        (tmp_path / "no").write_text("")
+    repo = tmp_path / "source"
+    for args in (["init", "-q", str(repo)],
+                 ["-C", str(repo), "-c", "user.name=Fixture", "-c",
+                  "user.email=fixture@example.invalid", "commit", "-qm", "x", "--allow-empty"]):
+        subprocess.run(["git", *args], check=True)
+    root = run_record.create(tmp_path / "runs", "task", repo, b"Implement it")
+    assert (run_policy.held_to(root) is not None) is ruled
+    assert run_record._capacity_binding(root).repository == repo.resolve()
+    (root / "notes.md").write_text("somebody's work")
+    with pytest.raises(ValueError):
+        run_record._capacity_binding(root)
 
 
 def test_a_packager_s_rules_outrank_the_operator_s_file(tmp_path, rules):

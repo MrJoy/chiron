@@ -117,7 +117,7 @@ factory_seat_env() {
 # them to a coordinator. Without run rules the operator's own setting stands.
 factory_policy_codex_args() {
   case "$1" in
-    off) printf '%s' '-c features.fast_mode=false -c service_tier=default' ;;
-    on) printf '%s' '-c features.fast_mode=true -c service_tier=fast' ;;
+    off) printf '%s' '-c features.fast_mode=false -c service_tier=default -c features.ultrafast_mode=false' ;;
+    on) printf '%s' '-c features.fast_mode=true -c service_tier=fast -c features.ultrafast_mode=false' ;;
   esac
 }

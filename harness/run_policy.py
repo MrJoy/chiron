@@ -304,13 +304,15 @@ def codex_arguments(fast: str) -> list[str]:
     """Codex's own settings for ``fast``, given last so no configuration file outranks them.
 
     The feature switch gates the paid tier; the tier itself is pinned too, because an
-    operator's file may name one that the switch does not cover."""
+    operator's file may name one that the switch does not cover. Ultrafast, a faster tier, is
+    off either way: a rule that allows Fast says nothing of it. A Codex without it ignores that."""
 
-    if fast == "off":
-        return ["-c", "features.fast_mode=false", "-c", "service_tier=default"]
-    if fast == "on":
-        return ["-c", "features.fast_mode=true", "-c", "service_tier=fast"]
-    return []
+    given = {"off": ("features.fast_mode=false", "service_tier=default"),
+             "on": ("features.fast_mode=true", "service_tier=fast")}.get(fast)
+    if given is None:
+        return []
+    return [word for setting in (*given, "features.ultrafast_mode=false")
+            for word in ("-c", setting)]
 
 
 def claude_environment(fast: str) -> dict[str, str]:

@@ -54,8 +54,9 @@ Factory asks two questions about each start:
 | `factory.run.fast` | Fast is on, when a rule allows it | Fast is off, and the session starts |
 
 Fast costs more, so `default_action: ALLOW` does not turn it on: a rule has to. Fast is set for
-Codex. Claude Code has only a switch to turn it off, which is used when Fast is off. Other
-agents have no such setting, or choose it by the model's name, which a start rule can refuse.
+Codex, whose faster Ultrafast tier stays off either way. Claude Code has only a switch to turn it
+off, which is used when Fast is off. Other agents have no such setting, or choose it by the
+model's name, which a start rule can refuse.
 
 Every question carries all of these facts, and one that is not known is empty:
 
