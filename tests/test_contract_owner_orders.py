@@ -1,158 +1,254 @@
-"""U-chiron-2748-1 regression. K8/A1 count owners, while K13 covers the text as written.
+"""U-chiron-2748-1 regression at the work-contract CLI.
 
-Exercise the real commands at the file boundary and reuse their public main entry point
-for longer histories so a stale decision can also be seen within a single process.
+K8/A1 count components claiming a fact. The ticket requires first-mention
+order in refusals and preserves the original text in each role's brief.
+K12/K13 keep guidance private and the revision common to both authors.
 """
 
 import json
 import os
+import random
 import re
 import subprocess
 import sys
-from collections.abc import Sequence
-from contextlib import chdir
 from pathlib import Path
-from random import Random
-from typing import Any, NamedTuple
 
 import pytest
 
-from harness.work_contract import main
-
-SCRIPT = Path(__file__).resolve().parents[1] / "harness" / "work_contract.py"
-COMMANDS = ("check", "tester", "coder")
-
-
-class Reply(NamedTuple):
-    code: int
-    stdout: str
-    stderr: str
+CLI = Path(__file__).resolve().parents[1] / "harness" / "work_contract.py"
 
 
 @pytest.mark.parametrize(
-    ("previous", "mentions"),
+    "mentions",
     [
-        (["wing spots"], ["wing spots", "wing spots"]),
-        (["wing spots", "wing spots"], ["wing spots", "  wing   spots  "]),
+        ["wing spots", "wing spots"],
+        ["wing spots", "  wing   spots ", "wing\tspots"],
     ],
-    ids=["exact", "spaced"],
+    ids=["ticket", "spacing"],
 )
-def test_one_owner_keeps_every_mention_in_both_briefs(
-    tmp_path: Path, previous: list[str], mentions: list[str]
-) -> None:
-    """Reject a self-conflict, a silently shortened brief or a revision ignoring the edit."""
+def test_one_owner_keeps_every_mention_in_both_briefs(tmp_path, mentions):
+    """A second mention must neither block rendering nor disappear from either brief."""
     path = tmp_path / "contract.json"
-    original = contract(("plate", previous))
-    repeated = contract(("plate", mentions))
-    guided = dict(repeated, guidance=[{"advice": "Use ink.", "reason": "Pigment lasts."}])
-
-    before = read_commands(save(path, original))
-    after = read_commands(save(path, repeated))
-    with_guidance = read_commands(save(path, guided))
-
-    repeated_revision = rendered_revision(after, repeated)
-    # Even a spacing-only edit changes the contract text covered by K13.
-    assert rendered_revision(before, original) != repeated_revision
-    # K12/K13. Guidance distinguishes the readers but cannot change their revision.
-    assert rendered_revision(with_guidance, guided) == repeated_revision
+    _save(path, _contract(_component("plate", mentions)))
+    _render_revision(path)
 
 
 @pytest.mark.parametrize("seed", range(10))
-def test_owner_orders(tmp_path: Path, capsys: pytest.CaptureFixture[str], seed: int) -> None:
-    """Catch order-dependent ownership, suppressed conflicts and stale refusals after repair."""
-    rng = Random(seed)
-    fact, other, distinct = rng.sample(["wing spots", "wing bars", "wing edges", "tip spots"], 3)
-    spaced = fact.replace(" ", "  \t")
-    first, second = rng.sample(["plate", "atlas"], 2)
-    mentions = [fact, other, fact, spaced]
-    rng.shuffle(mentions)
+def test_owner_orders_and_recovery(tmp_path, seed):
+    """Catch reordered or duplicate diagnostics, stale refusals and destructive reads."""
+    rng = random.Random(seed)
+    first, second, third = rng.sample(["plate", "legend", "inset"], 3)
+    a, b, c = rng.sample(["wing spots", "tail rings", "eye shade", "edge notches"], 3)
+    left = _component(first, [a, b])
+    middle = _component(second, [c, "wing span"])
+    # The third component challenges a, b, c in reverse. Only a matches verbatim.
+    challenges = [c.replace(" ", "  "), b.replace(" ", "\t"), a]
+    right = _component(third, ["antenna shape", *challenges])
+    contract = _contract(left, middle, right)
+    path = tmp_path / "contract.json"
 
-    # Only the two outer components can dispute the fact. A longer name is a distinct fact.
-    middle = ("frame", [f"{fact} count"])
-    separate = (second, [distinct, distinct])
-    edited_mentions = mentions[::-1]
-    reordered = (first, edited_mentions)
-    contested = [distinct, spaced, distinct]
-    if seed % 2:
-        contested.append(fact)
-    claimant = (second, contested)
-    clean = contract((first, [fact, other]), middle, (second, [distinct]))
-    repeated = contract((first, mentions), middle, separate)
-    edited = contract(reordered, middle, separate)
-    reversed_conflict = contract(claimant, middle, reordered)
-    two_conflicts = contract(reordered, middle, (second, [*contested, other]))
-    # Both disputed facts appear in the first component. Either spelling of fact counts.
-    conflict_order = (other, fact) if edited_mentions[0] == other else (fact, other)
-    conflict = contract(reordered, middle, claimant)
+    _save(path, contract)
+    _assert_conflicts(path, {a: [first, third], b: [first, third], c: [second, third]})
 
-    path = tmp_path / "editing" / "contract.json"
-    saved = tmp_path / "saved" / "contract.json"
-    path.parent.mkdir()
-    saved.parent.mkdir()
+    right["owns"] = ["antenna shape"]
+    _save(path, contract)
+    original = _render_revision(path)
+    left["owns"].extend([a, f"  {b.replace(' ', '   ')} "])
+    middle["owns"].append(c.replace(" ", "\t"))
+    right["owns"].append("antenna  shape")  # Still uncontested when all three dispute a.
+    _save(path, contract)
+    repeated = _render_revision(path)
 
-    def read(source: Path) -> dict[str, Reply]:
-        return read_commands(source, capsys, rng.sample(COMMANDS, len(COMMANDS)))
+    for component in contract["components"]:
+        component["owns"].reverse()
+    _save(path, contract)
+    reordered = _render_revision(path)
+    assert len({original, repeated, reordered}) == 3
+    saved = path.read_bytes()
 
-    unique = read(save(path, clean))
-    duplicates = read(save(path, repeated))
-    shuffled = read(save(path, edited))
-    saved.write_bytes(path.read_bytes())
-    backwards = read(save(path, reversed_conflict))
-    both = read(save(path, two_conflicts))
-    blocked = read(save(path, conflict))
-    for _ in range(rng.randint(1, 3)):
-        assert read(path) == blocked
-    # A fresh process reopening the saved copy must see the same briefs as before the dispute.
-    reopened = read_commands(saved)
-    recovered = read(save(path, edited))
-    reread = read(path)
+    # First mentions are now b, a, c. Second claimants arrive in order a, c, b.
+    middle["owns"].extend([a, a.replace(" ", "  ")])
+    right["owns"].extend(challenges)
+    _save(path, contract)
+    _assert_conflicts(path, {a: [first, second, third], b: [first, third], c: [second, third]})
 
-    original_revision = rendered_revision(unique, clean)
-    repeated_revision = rendered_revision(duplicates, repeated)
-    reordered_revision = rendered_revision(shuffled, edited)
-    assert len({original_revision, repeated_revision, reordered_revision}) == 3
-    assert_conflicts(backwards, second, first, fact)
-    assert_conflicts(both, first, second, *conflict_order)
-    assert_conflicts(blocked, first, second, fact)
-    assert reopened == recovered == reread == shuffled
+    path.write_bytes(saved)
+    # Recovery and a second read without an intervening rewrite must agree.
+    for _ in range(2):
+        assert _render_revision(path) == reordered
+    reopened = tmp_path / "reopened" / "moth.json"
+    reopened.parent.mkdir()
+    reopened.write_bytes(path.read_bytes())
+    assert _render_revision(reopened) == reordered
 
 
-@pytest.mark.parametrize(
-    "claims",
-    [["wing spots"], ["wing   spots"], ["wing spots", "wing   spots"]],
-    ids=["exact", "spaced", "repeated"],
-)
-def test_different_owners_still_block_both_briefs(tmp_path: Path, claims: list[str]) -> None:
-    """A normalized claim by a second component must not be discarded as a repeat."""
-    disputed = contract(("plate", ["wing spots"]), ("atlas", claims))
-    results = read_commands(save(tmp_path / "contract.json", disputed))
-    assert_conflicts(results, "plate", "atlas", "wing spots")
+def test_revision_includes_repeats_and_spacing_but_excludes_guidance(tmp_path):
+    """K12/K13 forbid sharing advice or computing the revision from deduplicated facts."""
+    path = tmp_path / "contract.json"
+    mentions = ["wing spots"]
+    contract = _contract(_component("plate", mentions))
+    _save(path, contract)
+    single = _render_revision(path)
+    mentions.append("wing spots")
+    _save(path, contract)
+    repeated = _render_revision(path)
+    mentions[1] = "wing  spots"
+    _save(path, contract)
+    spaced = _render_revision(path)
+    assert len({single, repeated, spaced}) == 3
+
+    contract["guidance"] = [{"advice": "Draw a grid.", "reason": "Keep marks aligned."}]
+    _save(path, contract)
+    assert _render_revision(path) == spaced
 
 
-def test_repetition_cannot_hide_an_open_question(tmp_path: Path) -> None:
-    """K11. Resolving a false ownership gap must leave unrelated gaps in force."""
-    pending = contract(("plate", ["wing spots", "wing spots"]))
-    pending["questions"] = ["Which wing is visible?"]
-    for reply in read_commands(save(tmp_path / "contract.json", pending)).values():
-        assert (reply.code, reply.stdout) == (1, "")
-        assert pending["questions"][0] in reply.stderr
-        assert "owned by" not in reply.stderr
+def test_distinct_facts_with_shared_words_remain_separate(tmp_path):
+    """A shared prefix or different word boundary must not merge two facts."""
+    path = tmp_path / "contract.json"
+    _save(
+        path,
+        _contract(
+            _component("plate", ["wing spots", "wing bands"]),
+            _component("legend", ["wing spot count", "wingspots"]),
+        ),
+    )
+    _render_revision(path)
+
+
+def test_two_owners_still_block_both_briefs(tmp_path):
+    """A1 must fire even when neither component repeats its claim."""
+    path = tmp_path / "contract.json"
+    _save(
+        path,
+        _contract(_component("plate", ["wing spots"]), _component("legend", ["wing spots"])),
+    )
+    _assert_conflicts(path, {"wing spots": ["plate", "legend"]})
+
+
+def test_open_question_remains_the_only_gap(tmp_path):
+    """Ignoring repeat mentions must not bypass or add to the K11 refusal."""
+    path = tmp_path / "contract.json"
+    contract = _contract(_component("plate", ["wing spots", "wing spots"]))
+    question = "Which marks are visible?"
+    contract["questions"] = [question]
+    _save(path, contract)
+    for result in _commands(path):
+        _assert_refused(result, 1)
+        assert question in result.stderr
+        assert "is owned by" not in result.stderr
+        assert ": 1 to resolve " in result.stderr
 
 
 @pytest.mark.parametrize("error", ["JSON", "owns"])
-def test_malformed_input_is_not_an_ownership_gap(tmp_path: Path, error: str) -> None:
-    """A parse or shape error must not render, crash or return the gap exit code."""
+def test_malformed_input_is_an_error_not_an_ownership_gap(tmp_path, error):
+    """Syntax and field errors must exit 2 without emitting any part of a brief."""
     path = tmp_path / "contract.json"
-    invalid = contract(("plate", ["wing spots"]))
-    invalid["components"][0]["owns"] = "wing spots"
-    path.write_text("{" if error == "JSON" else json.dumps(invalid), encoding="utf-8")
-    for reply in read_commands(path).values():
-        assert (reply.code, reply.stdout) == (2, "")
-        assert error in reply.stderr
-        assert "Traceback" not in reply.stderr
+    if error == "JSON":
+        path.write_bytes(b'{"schema":"work-contract/1","components":[')
+    else:
+        _save(path, _contract(_component("plate", ["wing spots", "wing spots", None])))
+    for result in _commands(path):
+        _assert_refused(result, 2)
+        assert path.name in result.stderr
+        assert error in result.stderr
 
 
-def contract(*owners: tuple[str, list[str]]) -> dict[str, Any]:
+def _render_revision(path):
+    """Both briefs must reproduce the saved mentions and share the check revision."""
+    contract = json.loads(path.read_bytes())
+    results = _commands(path)
+    assert [result.returncode for result in results] == [0, 0, 0], [r.stderr for r in results]
+    check, tester, coder = results
+    assert check.stderr == coder.stderr == ""
+    revision = _revision(check.stdout)
+    for brief in (tester.stdout, coder.stdout):
+        assert _revision(brief) == revision
+        assert contract["outcome"] in brief
+        assert contract["done_when"][0]["statement"] in brief
+        assert _ownership_lists(brief) == [
+            (row["name"], row["owns"]) for row in contract["components"]
+        ]
+    if contract["guidance"]:
+        assert "guidance" in tester.stderr.lower()
+        for item in contract["guidance"]:
+            for text in item.values():
+                assert text in coder.stdout
+                assert text not in check.stdout
+                assert text not in tester.stdout + tester.stderr
+    else:
+        assert tester.stderr == ""
+    return revision
+
+
+def _revision(output):
+    revisions = re.findall(r"\brevision ([0-9a-f]{12})\b", output, re.IGNORECASE)
+    assert len(revisions) == 1, output
+    return revisions[0]
+
+
+def _ownership_lists(brief):
+    """Keep the actual bullet order and all whitespace inside each fact."""
+    claims = []
+    for section in brief.split("## Component: ")[1:]:
+        name = section.partition(" (")[0]
+        ownership = section.partition("Owns:\n")[2].partition("\n\n")[0]
+        claims.append((name, [line.removeprefix("- ") for line in ownership.splitlines()]))
+    return claims
+
+
+def _assert_conflicts(path, owners):
+    # The scenario supplies the claimants. Only the file supplies their facts' order.
+    components = json.loads(path.read_bytes())["components"]
+    mentions = (" ".join(text.split()) for row in components for text in row["owns"])
+    expected = [
+        f"- '{fact}' is owned by {' and '.join(owners[fact])}"
+        for fact in dict.fromkeys(mentions)
+        if fact in owners
+    ]
+    for result in _commands(path):
+        _assert_refused(result, 1)
+        summary, *lines = result.stderr.splitlines()
+        assert f": {len(owners)} to resolve " in summary
+        reported = [line.partition(";")[0] for line in lines]
+        assert reported == expected
+
+
+def _assert_refused(result, code):
+    assert result.returncode == code, (result.args, result.stderr)
+    assert result.stdout == ""
+    assert result.stderr.strip()
+    assert "Traceback" not in result.stderr
+
+
+def _commands(path):
+    return (
+        _run(path, "check", path.name),
+        _run(path, "brief", path.name, "--role", "tester"),
+        _run(path, "brief", path.name, "--role", "coder"),
+    )
+
+
+def _run(path, *args):
+    before = path.read_bytes()
+    result = subprocess.run(
+        [sys.executable, "-B", CLI, *args],
+        cwd=path.parent,
+        env={"PATH": os.defpath},
+        capture_output=True,
+        encoding="utf-8",
+        timeout=5,
+        check=False,
+    )
+    assert path.read_bytes() == before, result.args
+    assert set(path.parent.iterdir()) == {path}, result.args
+    return result
+
+
+def _save(path, contract):
+    path.write_text(json.dumps(contract, indent=2) + "\n", encoding="utf-8")
+
+
+def _contract(*components):
     return {
         "schema": "work-contract/1",
         "outcome": "Show a moth.",
@@ -161,97 +257,18 @@ def contract(*owners: tuple[str, list[str]]) -> dict[str, Any]:
         "assumptions": [],
         "questions": [],
         "constraints": [],
-        "components": [
-            {
-                "name": name,
-                "purpose": "Show marks.",
-                "criticality": "Standard",
-                "owns": facts,
-                "uses": [],
-                "invariants": [],
-                "operations": [],
-            }
-            for name, facts in owners
-        ],
+        "components": list(components),
         "guidance": [],
     }
 
 
-def save(path: Path, data: dict[str, Any]) -> Path:
-    path.write_text(json.dumps(data), encoding="utf-8")
-    return path
-
-
-def read_commands(
-    path: Path,
-    capsys: pytest.CaptureFixture[str] | None = None,
-    order: Sequence[str] = COMMANDS,
-) -> dict[str, Reply]:
-    contents = path.read_bytes()
-    results = {}
-    for action in order:
-        args = ["check", str(path)] if action == "check" else ["brief", str(path), "--role", action]
-        results[action] = invoke(path.parent, args, capsys)
-        assert path.read_bytes() == contents
-        assert list(path.parent.iterdir()) == [path]
-    return results
-
-
-def invoke(cwd: Path, args: list[str], capsys: pytest.CaptureFixture[str] | None) -> Reply:
-    if capsys is not None:
-        with chdir(cwd):
-            code = main(args)
-        return Reply(code, *capsys.readouterr())
-    run = subprocess.run(
-        [sys.executable, "-B", str(SCRIPT), *args],
-        env={"PATH": os.defpath},
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
-    return Reply(run.returncode, run.stdout, run.stderr)
-
-
-def rendered_revision(results: dict[str, Reply], data: dict[str, Any]) -> str:
-    check, tester, coder = results["check"], results["tester"], results["coder"]
-    assert (check.code, tester.code, coder.code) == (0, 0, 0), results
-    assert check.stderr == coder.stderr == ""
-    if not data["guidance"]:
-        assert tester.stderr == ""
-    for item in data["guidance"]:
-        for text in item.values():
-            assert text in coder.stdout
-            assert text not in tester.stdout + tester.stderr
-
-    revision = printed_revision(check.stdout)
-    done = data["done_when"][0]
-    for brief in (tester.stdout, coder.stdout):
-        assert printed_revision(brief) == revision
-        assert data["outcome"] in brief
-        assert f"{done['id']}: {done['statement']}" in brief
-        sections = brief.split("## Component: ")[1:]
-        for row, section in zip(data["components"], sections, strict=True):
-            assert section.startswith(f"{row['name']} ({row['criticality']})\n")
-            assert row["purpose"] in section
-            _, label, facts = section.partition("Owns:\n")
-            assert label
-            assert facts.partition("\n\n")[0].splitlines() == [f"- {fact}" for fact in row["owns"]]
-    return revision
-
-
-def printed_revision(output: str) -> str:
-    revisions = re.findall(r"\b[Rr]evision ([0-9a-f]{12})\b", output)
-    assert len(revisions) == 1, output
-    return revisions[0]
-
-
-def assert_conflicts(results: dict[str, Reply], first: str, second: str, *facts: str) -> None:
-    # Disputed facts and their owners must appear in the order first mentioned.
-    expected = [f"- '{fact}' is owned by {first} and {second}" for fact in facts]
-    for reply in results.values():
-        assert (reply.code, reply.stdout) == (1, "")
-        gaps = [
-            line.partition(";")[0] for line in reply.stderr.splitlines() if line.startswith("- ")
-        ]
-        assert gaps == expected
+def _component(name, owns):
+    return {
+        "name": name,
+        "purpose": "Show marks.",
+        "criticality": "Standard",
+        "owns": owns,
+        "uses": [],
+        "invariants": [],
+        "operations": [],
+    }
