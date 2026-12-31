@@ -18,7 +18,7 @@ The invariants:
 * With it, a start needs an explicit "allow", and Fast is on only when a rule says so.
 * No usable answer is a refusal: an engine or a file that went missing is not permission.
 * Only a start is judged. A running session is never touched, and one that ended is restarted
-  on what it began with, so new rules cannot strand work.
+  on what it is known to have begun with, so neither new rules nor a broken file strands work.
 * A refusal names the rule, its version and its reason, and what to do about it.
 
 The facts are what this machine says about itself. They scope settings; they do not prove who
@@ -143,35 +143,54 @@ def _ask(settings: Mapping[str, str], known: Facts, environ: Mapping[str, str]) 
         why = " ".join(result.stderr.split())[:400]
         raise NoAnswer(why or f"the rules engine stopped with exit code {result.returncode}")
     try:
-        reply = json.loads(result.stdout)
-        if reply["schema"] != PROTOCOL:
-            raise ValueError
-        start, fast = reply["answers"]
-        answers = {}
-        for name, answer in ((START, start), (FAST, fast)):
-            if answer["tool_name"] != name or answer["decision"] not in ("allow", "deny", "ask"):
-                raise ValueError
-            answers[name] = (answer["decision"], str(answer["rule"] or ""),
-                             str(answer["reason"] or "no reason given"))
-        return {"version": int(reply["rules"]["version"]),
-                "digest": "sha256:" + str(reply["rules"]["sha256"]), "answers": answers}
-    except (ValueError, KeyError, TypeError) as error:
+        return _read_reply(json.loads(result.stdout))
+    except (ValueError, KeyError, TypeError, RecursionError) as error:
         raise NoAnswer("the rules engine answered in a form this Factory does not know"
                        ) from error
 
 
+def _read_reply(reply: Any) -> dict[str, Any]:
+    """The reply as it stands: a field of another type is not converted, it is not a reply."""
+
+    version, digest = reply["rules"]["version"], reply["rules"]["sha256"]
+    start, fast = reply["answers"]
+    if (reply["schema"] != PROTOCOL or type(version) is not int or version < 0
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise ValueError("not a reply")
+    answers = {}
+    for name, answer in ((START, start), (FAST, fast)):
+        rule, reason = answer["rule"], answer["reason"]
+        if (answer["tool_name"] != name or answer["decision"] not in ("allow", "deny", "ask")
+                or any(text is not None and (not isinstance(text, str) or not text.strip())
+                       for text in (rule, reason))):
+            raise ValueError("not an answer")
+        answers[name] = (answer["decision"], rule or "", reason or "no reason given")
+    return {"version": version, "digest": f"sha256:{digest}", "answers": answers}
+
+
 def decide(find: Callable[[], Facts], *, resume: bool = False,
            environ: Mapping[str, str] | None = None) -> Decision:
-    """Judge one start, or raise PolicyRefusal. ``resume`` restarts what was already allowed."""
+    """Judge one start, or raise PolicyRefusal.
+
+    ``resume`` restarts what is known to have started before, on the selection it had. Whatever
+    cannot be read then, the operator's file, the facts or the answer, costs it Fast and no more.
+    The same failure stops a new start."""
 
     env = os.environ if environ is None else environ
-    settings = model_settings.configuration(env).get("run_rules")
+    try:
+        settings = model_settings.configuration(env).get("run_rules")
+    except (OSError, ValueError) as error:
+        why = f"the operator's configuration cannot be read: {error}"
+        if resume:
+            return Decision(fast="off", warning=why)
+        raise PolicyRefusal(f"{why}, so nothing starts", "put it right and start again"
+                            ) from error
     if settings is None:
         return Decision()
-    known = find()
     try:
+        known = find()
         reply = _ask(settings, known, env)
-    except NoAnswer as error:
+    except (OSError, ValueError, KeyError, TypeError) as error:
         if resume:
             return Decision(fast="off", warning=str(error))
         raise PolicyRefusal(
@@ -242,10 +261,6 @@ def main(argv: list[str] | None = None) -> int:
         )
     except PolicyRefusal as refusal:
         print("\n".join(" ".join(part.split()) for part in (refusal.args[0], refusal.remediation)))
-        return REFUSED
-    except (OSError, ValueError) as error:
-        print(f"the operator's configuration cannot be read: {' '.join(str(error).split())}\n"
-              "put it right and start again")
         return REFUSED
     if decision.warning:
         print(f"run-policy: warning: {decision.warning}", file=sys.stderr)

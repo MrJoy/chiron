@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import model_settings, run_policy
+from harness import model_settings, run_policy, run_record
 from tests.test_harness_scripts import _ignite_and_launcher, read_chain
 
 HARNESS = Path(run_policy.__file__).parent
@@ -110,7 +110,10 @@ def test_a_refusal_says_which_rule_why_and_the_way_on(rules, said):
     lambda folder: (folder / "answers.json").write_text('{"broken": "unknown field `modle`"}'),
     lambda folder: (folder / "answers.json").write_text(
         json.dumps({run_policy.START: {"decision": "perhaps"}})),
-], ids=["no engine", "not json", "silent", "another protocol", "broken rules", "unknown word"])
+    lambda folder: (folder / "config.toml").write_text("[run_rules\n"),
+    lambda folder: (folder / "config.toml").unlink(),
+], ids=["no engine", "not json", "silent", "another protocol", "broken rules", "unknown word",
+        "broken configuration", "no configuration"])
 def test_no_usable_answer_starts_nothing_new_and_strands_nothing(rules, break_it):
     env = rules()
     break_it(rules.folder)
@@ -118,6 +121,39 @@ def test_no_usable_answer_starts_nothing_new_and_strands_nothing(rules, break_it
         run_policy.decide(known(), environ=env)
     decision = run_policy.decide(known(), resume=True, environ=env)
     assert decision.fast == "off" and decision.warning
+
+
+@pytest.mark.parametrize("wrong", [
+    {"version": "7"}, {"version": 7.0}, {"version": True}, {"version": None}, {"version": -1},
+    {"sha256": "ab"}, {"sha256": "AB" * 32}, {"sha256": 7}, {"sha256": "ab" * 32 + "\n"},
+], ids=str)
+def test_a_reply_whose_rules_are_not_named_exactly_is_no_answer(rules, wrong):
+    env = rules()
+    engine = rules.folder / "engine"
+    engine.write_text(engine.read_text().replace(
+        '{"version": 7, "sha256": "ab" * 32}',
+        repr({"version": 7, "sha256": "ab" * 32, **wrong})))
+    with pytest.raises(run_policy.PolicyRefusal, match="does not know"):
+        run_policy.decide(known(), environ=env)
+
+
+@pytest.mark.parametrize("wrong", [
+    {"rule": 7}, {"rule": ["launch_week"]}, {"rule": ""}, {"reason": 7}, {"reason": {}},
+], ids=str)
+def test_an_answer_with_a_field_of_another_type_is_no_answer(rules, wrong):
+    with pytest.raises(run_policy.PolicyRefusal, match="does not know"):
+        run_policy.decide(known(), environ=rules(**{run_policy.FAST: wrong}))
+
+
+def test_facts_that_cannot_be_found_stop_a_new_start_only(rules):
+    def missing():
+        raise OSError("the repository is gone")
+
+    env = rules()
+    with pytest.raises(run_policy.PolicyRefusal, match="the repository is gone"):
+        run_policy.decide(missing, environ=env)
+    decision = run_policy.decide(missing, resume=True, environ=env)
+    assert decision.fast == "off" and "the repository is gone" in decision.warning
 
 
 @pytest.mark.parametrize("section", [
@@ -190,31 +226,153 @@ def test_a_lane_is_refused_before_it_starts_and_an_allowed_one_records_its_rules
     assert FAST in _window(tmux_log, "tester")
 
 
-def test_a_refused_coordinator_opens_no_window_and_a_restart_is_never_refused(
-        tmp_path, rules, monkeypatch):
-    from harness import run_record
+SAME = {"agent": "codex", "model": "", "effort": ""}
+OTHER = {**SAME, "model": "big"}
+SESSION = "01890000-0000-7000-8000-00000000000%d"
 
+
+class Seat:
+    """A run's Validator, with only the evidence a test gives it."""
+
+    def __init__(self, root, monkeypatch, env):
+        self.root = root
+        (root / "validator").mkdir(parents=True)
+        monkeypatch.setenv("FACTORY_CONFIG", env["FACTORY_CONFIG"])
+
+    def judge(self, chosen):
+        return run_record._coordinator_policy(
+            self.root, {"repository": str(self.root)}, "validator", chosen)
+
+    def is_new(self, chosen):
+        """The rules refuse this selection, so it starts only as a restart."""
+        try:
+            self.judge(chosen)
+        except run_policy.PolicyRefusal:
+            return True
+        return False
+
+    def session(self, number):
+        (self.root / "validator-session-id").write_text(SESSION % number + "\n")
+
+    def register(self, pid=4242):
+        (self.root / "validator-process.json").write_text(json.dumps({
+            "schema": "factory-worker-process/1", "slot": "validator",
+            "worker": {"pid": pid, "started": "Thu Dec 31 12:00:00 2026", "command": "codex"}}))
+
+    def record(self, state, chosen, prior=None):
+        choices = {role: chosen for role in model_settings.ROLES}
+        run_record._record_coordinator_starts(
+            self.root, state, choices, {"validator": run_policy.Decision()},
+            {"validator": prior})
+
+
+@pytest.fixture
+def seat(tmp_path, rules, monkeypatch):
+    return Seat(tmp_path / "r1", monkeypatch, rules(**REFUSE))
+
+
+def test_a_confirmed_start_comes_back_and_another_selection_is_a_new_choice(seat):
+    assert seat.is_new(SAME)
+    seat.session(1)
+    seat.record("planned", SAME)
+    seat.register()
+    seat.record("started", SAME)
+    assert not seat.is_new(SAME)
+    assert seat.judge(SAME).fast == "off"
+    assert seat.is_new(OTHER)
+    # A new conversation in the same seat is a new start, whatever the one before it ran on.
+    seat.session(2)
+    assert seat.is_new(SAME)
+
+
+def test_a_start_that_was_planned_and_never_registered_proves_nothing(seat):
+    seat.record("planned", SAME)
+    seat.record("started", SAME)  # No process of its own: nothing is confirmed.
+    assert seat.is_new(SAME)
+    # What an earlier start left behind does not confirm this one.
+    seat.register()
+    seat.record("started", SAME, prior=run_record._process_worker(seat.root, "validator"))
+    assert seat.is_new(SAME)
+    # Nor does a failed change of selection replace what did start.
+    seat.record("started", SAME)
+    seat.record("planned", OTHER)
+    assert not seat.is_new(SAME) and seat.is_new(OTHER)
+
+
+@pytest.mark.parametrize("spoil", [
+    lambda line: "not json",
+    lambda line: line[: len(line) // 2],
+    lambda line: "[]",
+    lambda line: json.dumps({**json.loads(line), "role": "coder"}),
+    lambda line: json.dumps({**json.loads(line), "state": "maybe"}),
+    lambda line: json.dumps({**json.loads(line), "worker": None}),
+    lambda line: json.dumps({**json.loads(line), "session": 7}),
+    lambda line: json.dumps({**json.loads(line), "choices": {"validator": SAME}}),
+    lambda line: json.dumps({**json.loads(line), "schema_version": "another/1"}),
+])
+def test_a_spoiled_record_is_never_permission(seat, spoil):
+    seat.register()
+    seat.record("started", SAME)
+    assert not seat.is_new(SAME)
+    log = seat.root / run_record.START_LOG
+    # Even beside a good row: what the record says is then not known.
+    log.write_text(log.read_text() + spoil(log.read_text().strip()) + "\n")
+    assert seat.is_new(SAME) and seat.is_new(OTHER)
+
+
+def test_a_run_from_before_these_records_keeps_the_selection_its_launcher_names(seat):
+    launcher = seat.root / "validator" / "launch-0001.sh"
+    launcher.write_text("#!/bin/sh\nexec env -i FACTORY_VALIDATOR_AGENT=codex "
+                        "FACTORY_VALIDATOR_MODEL= FACTORY_VALIDATOR_EFFORT= codex\n")
+    os.utime(launcher, (1000, 1000))
+    assert seat.is_new(SAME)  # Written, and never seen to run.
+    (seat.root / "validator-process.json").write_text("{}")
+    assert seat.is_new(SAME)
+    seat.register()
+    assert not seat.is_new(SAME) and seat.is_new(OTHER)
+    # A later attempt that never registered does not speak for the one that did.
+    later = seat.root / "validator" / "launch-0002.sh"
+    later.write_text(launcher.read_text().replace("MODEL=", "MODEL=big"))
+    registered = (seat.root / "validator-process.json").stat().st_mtime
+    os.utime(later, (registered + 5, registered + 5))
+    assert not seat.is_new(SAME) and seat.is_new(OTHER)
+
+
+def test_a_started_run_comes_back_without_a_readable_configuration(seat, rules):
+    (rules.folder / "config.toml").write_text("[run_rules\n")
+    with pytest.raises(ValueError):  # A new run has nothing to come back on.
+        run_record._coordinator_choices(seat.root)
+    seat.record("planned", OTHER)
+    with pytest.raises(ValueError):
+        run_record._coordinator_choices(seat.root)
+    seat.register()
+    seat.record("started", OTHER)
+    choices = run_record._coordinator_choices(seat.root)
+    assert choices["validator"] == OTHER
+    decision = seat.judge(choices["validator"])
+    assert decision.fast == "off" and "cannot be read" in decision.warning
+
+
+def test_a_coordinator_starts_on_what_the_rules_settle_and_is_recorded(tmp_path, rules):
     env = rules()
-    root, _, tmux_log, _ = _ignite_and_launcher(
+    root, _, _, _ = _ignite_and_launcher(
         tmp_path, "Start coordinators under rules.", {"FACTORY_CONFIG": env["FACTORY_CONFIG"]})
     launchers = [path.read_text() for path in (root / "validator").glob("launch-*.sh")]
     assert launchers and all(
         " ".join(run_policy.codex_arguments("off")) in " ".join(shlex.split(text))
         for text in launchers)
-    rows = [json.loads(line) for line in
-            (root / run_record.POLICY_LOG).read_text().splitlines()]
-    assert {(row["role"], row["version"], row["fast"]) for row in rows} == {
-        ("validator", 7, "off"), ("orchestrator", 7, "off")}
+    # An earlier Factory's launcher is read by these three names, so they must stay in it.
+    assert all(f"FACTORY_VALIDATOR_{field}=" in text
+               for text in launchers for field in ("AGENT", "MODEL", "EFFORT"))
+    rows = [json.loads(line) for line in (root / run_record.START_LOG).read_text().splitlines()]
+    assert {(row["state"], row["role"], row["policy"]["version"], row["policy"]["fast"])
+            for row in rows} == {("planned", "validator", 7, "off"),
+                                 ("planned", "orchestrator", 7, "off")}
 
-    monkeypatch.setenv("FACTORY_CONFIG", env["FACTORY_CONFIG"])
-    document = json.loads((root / "harness.json").read_text())
-    same = {"agent": "codex", "model": "", "effort": ""}
-    rules(**REFUSE)
-    (root / "validator-process.json").unlink(missing_ok=True)
-    with pytest.raises(run_policy.PolicyRefusal):
-        run_record._coordinator_policy(root, document, "validator", same)
-    # It has run before: the same seat comes back, a different one is a new choice.
-    (root / "validator-process.json").write_text("{}")
-    assert run_record._coordinator_policy(root, document, "validator", same).fast == "off"
-    with pytest.raises(run_policy.PolicyRefusal):
-        run_record._coordinator_policy(root, document, "validator", {**same, "model": "big"})
+
+def test_a_refused_coordinator_opens_no_window(tmp_path, rules):
+    env = rules(**REFUSE)
+    with pytest.raises(AssertionError, match="no_big_models"):
+        _ignite_and_launcher(tmp_path, "Refused.", {"FACTORY_CONFIG": env["FACTORY_CONFIG"]})
+    log = tmp_path / "tmux.log"
+    assert not log.exists() or "-n validator" not in log.read_text()

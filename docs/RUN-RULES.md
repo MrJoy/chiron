@@ -70,12 +70,20 @@ refuse everything else and name it as the `alternative`.
 ## What is certain
 
 - **One set of rules per start.** Both answers come from the same bytes. Their version and
-  SHA-256 are kept in the lane's launch record, or in the run's `run-policy.jsonl` for the
-  Validator and Orchestrator. A later change to the file does not change what a run started on.
-- **No answer is not a yes.** If the engine is missing or cannot understand the rules, nothing
-  new starts, and the refusal says what to put right.
+  SHA-256 are kept in the lane's launch record, or in the run's `coordinator-starts.jsonl` for
+  the Validator and Orchestrator. A later change to the file does not change what a run started
+  on.
+- **No answer is not a yes.** If the engine is missing, cannot understand the rules or replies
+  in any other form, nothing new starts. The same goes for a configuration or a fact that cannot
+  be read. The refusal says what to put right.
 - **Nothing underway is stranded.** A running session is never touched. One that ended comes
-  back on the selection it began with, whatever the rules say now; only Fast is settled again.
+  back on the selection it began with, whatever the rules say now and even while they or the
+  configuration cannot be read; only Fast is settled again, and it is off until they can.
+- **Began means seen to begin.** `coordinator-starts.jsonl` has a `planned` row before a
+  coordinator's window opens and a `started` row once its own process has registered. Only a
+  `started` row for the same role, conversation and selection makes a start a restart. If it is
+  missing or the file is damaged, the start is judged as a new one. A run from before this record
+  is held to the selection in the launcher its registered process came from.
 - **The facts are the machine's own word.** Rules scope settings and catch mistakes. They do not
   prove who somebody is, and whoever can edit the configuration can edit the rules.
 

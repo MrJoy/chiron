@@ -41,7 +41,8 @@ dash_status = (importlib.import_module("harness.dash_status") if __package__
                else importlib.import_module("dash_status"))
 
 SCHEMA = "factory-harness/3"
-POLICY_LOG = "run-policy.jsonl"
+START_LOG = "coordinator-starts.jsonl"
+START_SCHEMA = "factory-coordinator-start/1"
 
 
 def _dash_requested() -> bool:
@@ -1389,42 +1390,134 @@ def _run_policy() -> ModuleType:
             else importlib.import_module("run_policy"))
 
 
-def _coordinator_start(root: Path, role: str) -> dict | None:
-    """The selection a coordinator was last started with, or None for a first start.
-    It is {} for one started before any run rules applied."""
-    if not (root / f"{role}-process.json").exists():
-        return None
+def _process_worker(root: Path, role: str) -> dict[str, Any] | None:
+    """The process a coordinator registered, or None without a well-formed receipt."""
     try:
-        rows = [json.loads(line) for line in (root / POLICY_LOG).read_text().splitlines()]
+        row = read_json(root / f"{role}-process.json")
+    except (OSError, ValueError):
+        return None
+    worker = row.get("worker")
+    if (row.get("schema") != "factory-worker-process/1" or row.get("slot") != role
+            or not isinstance(worker, dict)):
+        return None
+    identity = {key: worker.get(key) for key in ("pid", "started")}
+    return identity if _is_worker(identity) else None
+
+
+def _is_worker(value: object) -> bool:
+    return (isinstance(value, dict) and value.keys() == {"pid", "started"}
+            and type(value["pid"]) is int and value["pid"] > 1
+            and isinstance(value["started"], str) and 0 < len(value["started"]) <= 128)
+
+
+def _is_choices(value: object) -> bool:
+    settings = (importlib.import_module("harness.model_settings") if __package__
+                else importlib.import_module("model_settings"))
+    return (isinstance(value, dict) and value.keys() == set(settings.ROLES)
+            and all(isinstance(chosen, dict) and chosen.keys() == set(settings.FIELDS)
+                    and all(isinstance(field, str) and "\0" not in field
+                            for field in chosen.values()) and chosen["agent"]
+                    for chosen in value.values()))
+
+
+def _coordinator_starts(root: Path) -> list[dict[str, Any]]:
+    """Every retained coordinator start, oldest first. One row that is not exactly what this
+    module writes makes the whole record unusable: what it says is then not known."""
+    try:
+        fd = os.open(root / START_LOG, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        rows = []
-    return next((row["selection"] for row in reversed(rows) if row["role"] == role), {})
+        return []
+    with os.fdopen(fd, encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4 * 1024 * 1024:
+            raise ValueError("coordinator starts are not a bounded regular record")
+        rows = [json.loads(line) for line in stream.read().splitlines()]
+    for row in rows:
+        if (not isinstance(row, dict) or row.get("schema_version") != START_SCHEMA
+                or row.get("role") not in ("validator", "orchestrator")
+                or not _is_choices(row.get("choices"))
+                or not isinstance(row.get("session"), str | None)
+                or not (row.get("state") == "planned" and row.get("worker") is None
+                        or row.get("state") == "started" and _is_worker(row.get("worker")))):
+            raise ValueError("coordinator starts are malformed")
+    return rows
+
+
+def _record_coordinator_starts(root: Path, state: str, choices: dict[str, dict[str, str]],
+                               judged: dict[str, Any],
+                               prior: dict[str, dict[str, Any] | None]) -> None:
+    """Keep what each coordinator is about to start on, and again once it has: only the second
+    is evidence. A seat whose own process did not register is not confirmed."""
+    rows = []
+    for role, decision in judged.items():
+        worker = _process_worker(root, role) if state == "started" else None
+        if state == "started" and worker in (None, prior[role]):
+            continue
+        rows.append({
+            "schema_version": START_SCHEMA, "state": state, "role": role, "choices": choices,
+            "ts": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+            "session": _coordinator_session(root, role), "worker": worker,
+            "policy": decision.record() if decision.fast else None,
+        })
+    if rows:
+        fd = os.open(root / START_LOG,
+                     os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write("".join(json.dumps(row, sort_keys=True) + "\n"
+                                 for row in rows).encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+
+
+def _legacy_selection(root: Path, role: str) -> dict[str, str] | None:
+    """What a coordinator from before START_LOG ran on, from the launcher its process receipt
+    followed. A launcher newer than the receipt belongs to an attempt that never registered."""
+    if _process_worker(root, role) is None:
+        return None
+    registered = (root / f"{role}-process.json").stat().st_mtime_ns
+    launchers = [(path.stat().st_mtime_ns, path) for path in (root / role).glob("launch-*.sh")
+                 if path.is_file() and not path.is_symlink()]
+    earlier = [entry for entry in launchers if entry[0] <= registered]
+    if not earlier:
+        return None
+    given = dict(word.split("=", 1) for word in shlex.split(max(earlier)[1].read_text(),
+                                                          comments=True) if "=" in word)
+    chosen = {field: given.get(f"FACTORY_{role.upper()}_{field.upper()}")
+              for field in ("agent", "model", "effort")}
+    return cast(dict[str, str], chosen) if None not in chosen.values() else None
+
+
+def _started_selection(root: Path, role: str) -> dict[str, str] | None:
+    """The exact selection this coordinator is known to have started on, in the conversation it
+    still has. None when that is absent, malformed or another conversation's: not known is
+    never read as permission, so the start is then judged as a new one."""
+    try:
+        rows = [row for row in _coordinator_starts(root) if row["role"] == role]
+        if not rows:
+            return _legacy_selection(root, role)
+        row = next((row for row in reversed(rows) if row["state"] == "started"), None)
+        session = _coordinator_session(root, role)
+    except (OSError, ValueError):
+        return None
+    if row is None or None not in (session, row["session"]) and session != row["session"]:
+        return None
+    return cast(dict[str, str], row["choices"][role])
 
 
 def _coordinator_policy(root: Path, doc: dict, role: str, chosen: dict[str, str]) -> Any:
-    """Judge one coordinator's start. Restarting what an earlier start was allowed is never
+    """Judge one coordinator's start. Restarting exactly what is known to have started is never
     refused, and only Fast is settled anew; a restart on another selection is a new choice."""
     policy = _run_policy()
     return policy.decide(
         lambda: policy.facts(run=root.name, repository=Path(doc["repository"]), role=role,
                              **chosen),
-        resume=_coordinator_start(root, role) in ({}, chosen),
+        resume=_started_selection(root, role) == chosen,
     )
 
 
-def _record_coordinator_policy(root: Path, starts: dict[str, tuple[dict, Any]]) -> None:
-    """Keep the exact rules each coordinator start was judged by."""
-    rows = [
-        {"ts": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"), "role": role,
-         "selection": chosen, **decision.record()}
-        for role, (chosen, decision) in starts.items() if decision.fast
-    ]
-    if rows:
-        with (root / POLICY_LOG).open("a", encoding="utf-8") as stream:
-            stream.writelines(json.dumps(row, sort_keys=True) + "\n" for row in rows)
-
-
-def _coordinator_choices() -> dict[str, dict[str, str]]:
+def _coordinator_choices(root: Path) -> dict[str, dict[str, str]]:
+    """What each role runs on. While the operator's configuration cannot be read, a run that
+    started before comes back on what it is known to have started on; a new one does not start."""
     settings = (importlib.import_module("harness.model_settings") if __package__
                 else importlib.import_module("model_settings"))
     billing = os.environ.get("FACTORY_SEAT_BILLING", "plan")
@@ -1435,6 +1528,18 @@ def _coordinator_choices() -> dict[str, dict[str, str]]:
             "resident coordination uses the signed-in plan; "
             "metered authors require explicit lane spend caps"
         )
+    try:
+        settings.configuration(os.environ)
+    except (OSError, ValueError):
+        try:
+            started = [row for row in _coordinator_starts(root) if row["state"] == "started"]
+        except (OSError, ValueError):
+            started = []
+        if not started:
+            raise
+        # Each coordinator's own last start speaks for it, and the newest for the other roles.
+        return {**started[-1]["choices"],
+                **{row["role"]: row["choices"][row["role"]] for row in started}}
     return {role: settings.resolve(role) for role in settings.ROLES}
 
 
@@ -1579,7 +1684,7 @@ def _coordinator_readiness(
     remaining: Callable[[], float] = lambda: 30.0,
 ) -> _CoordinatorReadiness:
     """Resolve exact local coordinator inputs without starting native clients."""
-    choices = _coordinator_choices()
+    choices = _coordinator_choices(root)
     resources = resource_home()
     lifecycle = importlib.import_module("harness.run_lifecycle")
     lifecycle.check_validator_mode(root, choices["validator"]["agent"], required=required)
@@ -1892,7 +1997,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             pass
         else:
             telemetry.close_abandoned(root)
-    choices = readiness.choices if readiness else _coordinator_choices()
+    choices = readiness.choices if readiness else _coordinator_choices(root)
     selected = {role: choices[role]["agent"] for role in ("validator", "orchestrator")}
     # The task record stays immutable; startup records the actual selected adapter separately.
     lifecycle = importlib.import_module("harness.run_lifecycle")
@@ -1908,7 +2013,8 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
     # Scripts are emitted only once the final role-specific dispatch guard has
     # completed. Its retained delivery witness travels to the actual consumer.
     launch_files: dict[str, tuple[Path, list[str], list[str], list[str], Path | None]] = {}
-    judged: dict[str, tuple[dict, Any]] = {}
+    judged: dict[str, Any] = {}
+    prior_processes: dict[str, dict[str, Any] | None] = {}
     for role, agent in selected.items():
         if only and role != only:
             continue
@@ -1924,7 +2030,8 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
         decision = _coordinator_policy(root, doc, role, choices[role])
         if decision.warning:
             print(f"factory: warning: run rules: {decision.warning}", file=sys.stderr)
-        judged[role] = (choices[role], decision)
+        judged[role] = decision
+        prior_processes[role] = _process_worker(root, role)
         # Claude Code's own files are never read or written here. A folder it has not seen asks
         # its trust question in the seat's window, for the operator to answer; until the session
         # reports that it started, the seat's status is "starting" and nothing is typed into it.
@@ -2100,7 +2207,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             if kept := importlib.import_module("harness.inbox_wake").reopen(root):
                 print(f"Factory {run}: inbox polling resumes; the earlier stop is kept as "
                       f"inbox-wake/{kept.name}", file=sys.stderr)
-        _record_coordinator_policy(root, judged)
+        _record_coordinator_starts(root, "planned", choices, judged, prior_processes)
         for role, _, _, shell_command in commands:
             # The first pane creates the session and releases the absence guard;
             # both exact executable selections must still hold for every pane.
@@ -2182,6 +2289,12 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             )
         if dispatch is not None:
             dispatch.registered([role for role, _, _, _ in commands], prior_workers)
+        try:
+            _record_coordinator_starts(root, "started", choices, judged, prior_processes)
+        except (OSError, ValueError) as error:
+            # They run. Losing the record costs a later restart its recognition, not this work.
+            print(f"factory: warning: this start could not be recorded: {error}",
+                  file=sys.stderr)
         if any(agents.coordinator_wake_resume(agent) for agent in selected.values()):
             wake = shlex.join([*(socket_env or ["env"]), f"FACTORY_TMUX={tmux[0]}",
                                sys.executable, str(tools / "inbox_wake.py"),
