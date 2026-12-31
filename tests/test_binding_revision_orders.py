@@ -1,7 +1,7 @@
 """Binding revision orders (R-chiron-342-1). Only unchanged intent can renew a citation.
 
 The sequence oracle tracks versions and cord counts independently of the digests.
-Build plans keep their steps current so only an oracle link can lose coverage.
+Build plans vary step and oracle citations separately to check each kind of coverage.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from hashlib import sha256
 from random import Random
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from factory_core.build_plan import (
     CONSTRUCTION_REGENERATE,
@@ -23,6 +24,7 @@ from factory_core.build_plan import (
     PatternDefinition,
     verify_build_plan,
 )
+from factory_core.manifest import digest_obj
 from factory_core.provenance import (
     CLAIM_TASK,
     PHASE_ARCHITECTURE,
@@ -36,6 +38,7 @@ from factory_core.provenance import (
     ProvenanceReport,
     verify_intent_provenance,
 )
+from factory_runtime.schema import load_schema, validate_document
 
 
 def _digest(text: str) -> str:
@@ -157,6 +160,73 @@ def test_rejections_cannot_be_attributed_to_a_similarly_named_task() -> None:
     current = _fold(1, 3, old)
     citations = {"task-1": old, "task-10": _reference(current), "task-100": old}
     _check(current, citations, {"task-1", "task-100"})
+
+
+def _sheet(phase: str, name: str, *items: IntentItem) -> PhaseArtifact:
+    return PhaseArtifact(
+        artifact_id=name,
+        phase=phase,
+        version="0",
+        source_digest=digest_obj(name),
+        human_ratifier="reviewer-1",
+        validator_ratifier="reviewer-2",
+        items=items,
+    )
+
+
+def test_colons_in_task_and_item_ids_cannot_merge_two_rejections() -> None:
+    # The task and item IDs can each contain a namespace. Joining the fields
+    # with colons gives "task:sheet:sheet:fold" for both distinct claims.
+    before = _sheet(
+        PHASE_PRODUCT_SPECIFICATION,
+        "sheet",
+        IntentItem("sheet:fold", "Make two folds."),
+        IntentItem("fold", "Bind with 2 cords."),
+    )
+    folds, cords = (before.backreference(item) for item in before.items)
+    after = replace(
+        before,
+        version="1",
+        source_digest=digest_obj("updated sheet"),
+        items=(
+            IntentItem("sheet:fold", "Make three folds.", (folds,)),
+            IntentItem("fold", "Bind with 3 cords.", (cords,)),
+        ),
+    )
+    phases = (
+        after,
+        _sheet(PHASE_ARCHITECTURE, "tools", IntentItem("jig", "Use a jig.")),
+        _sheet(PHASE_OPERATIONAL_MATURITY, "checks", IntentItem("count", "Count the cords.")),
+    )
+    first = ProvenanceClaim("task", CLAIM_TASK, folds)
+    second = ProvenanceClaim("task:sheet", CLAIM_TASK, cords)
+    for phase in (before, *phases):
+        validate_document("phase-artifact", phase.body())
+    # The current evidence bundle uses the v2 claims schema, including its local refs.
+    schema = load_schema("evidence-bundle-v2")
+    validation = Draft202012Validator({"$defs": schema["$defs"], **schema["properties"]["claims"]})
+    validation.validate([first.to_dict(), second.to_dict()])
+    original = (before, *phases[1:])
+    original_trust = {phase.artifact_id: phase.content_digest for phase in original}
+    assert ProvenanceBundle(original, (first, second), original_trust).verify().satisfied
+
+    trust = {phase.artifact_id: phase.content_digest for phase in phases}
+    prefixes = ("intent-digest-mismatch:", "backreference-artifact-digest-mismatch:")
+    # Renaming a task must not change how many stale citations are reported.
+    control = replace(second, claim_id="task:other")
+    groups = ((first,), (second,), (first, control), (first, second), (second, first))
+    counts = []
+    for claims in groups:
+        bundle = ProvenanceBundle(phases, claims, trust)
+        direct = verify_intent_provenance(phases, claims, trust)
+        bundled = ProvenanceBundle.from_dict(bundle.to_dict()).verify()
+        for report in (direct, bundled):
+            assert not report.satisfied
+            assert report.resolved_claims == ()
+            assert all(issue.startswith(prefixes) for issue in report.issues)
+        counts.append((len(direct.issues), len(bundled.issues)))
+    # Each rejection contributes one mismatch, regardless of order or verification path.
+    assert counts == [(len(group), len(group)) for group in groups]
 
 
 def test_return_to_two_cords_rejects_only_the_three_cord_citation() -> None:
@@ -289,6 +359,33 @@ def test_unchanged_oracle_link_needs_a_declared_renewal(declared: bool) -> None:
     link = replace(bundle.plan.oracle_links[0], expectation=old)
     plan = replace(bundle.plan, oracle_links=(link,))
     _check_coverage(replace(bundle, plan=plan), int(declared), ready=declared)
+
+
+def test_rejected_step_citation_leaves_an_implementation_gap_with_a_current_oracle() -> None:
+    # Keep these two kinds of coverage independent. Relaxing this check would let
+    # a current oracle hide a step that still implements the old requirement.
+    original = _fold(0, 2)
+    previous = _plan(_phases(original))
+    current = _fold(1, 3, _reference(original))
+    bundle = _plan(_phases(current))
+    _check_coverage(bundle, 1, ready=True)
+
+    plan = replace(bundle.plan, steps=previous.plan.steps)
+    validate_document("build-plan", plan.body())
+    report = verify_build_plan(replace(bundle, plan=plan))
+
+    assert not report.ready
+    assert report.verified_oracle_link_count == 1
+    assert report.covered_expectation_count == 1
+    gap = "build-plan-implementation-coverage-missing:"
+    assert [issue for issue in report.issues if issue.startswith(gap)] == [
+        f"{gap}{current.artifact_id}:fold"
+    ]
+    mismatches = (
+        "build-plan-provenance:intent-digest-mismatch:",
+        "build-plan-provenance:backreference-artifact-digest-mismatch:",
+    )
+    assert sum(issue.startswith(mismatches) for issue in report.issues) == 1
 
 
 def _change_first_item(artifact: PhaseArtifact, statement: str) -> PhaseArtifact:
