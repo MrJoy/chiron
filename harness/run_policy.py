@@ -43,8 +43,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-model_settings = importlib.import_module(
-    "harness.model_settings" if __package__ else "model_settings")
+model_settings = (importlib.import_module("harness.model_settings") if __package__
+                  else importlib.import_module("model_settings"))
 
 SCHEMA = "factory-run-policy/1"
 PROTOCOL = "signet-judge/1"
