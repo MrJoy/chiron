@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from factory_core.criticality import normalize_label
-from factory_core.handover import DoneComposition, Handover, _effective_handovers
+from factory_core.handover import DoneComposition, Handover
 from factory_core.verdict import (
     TERRITORY_COVERED,
     TERRITORY_KIND_SCENARIO,
@@ -190,18 +190,44 @@ def _scope_union_gap(composition: DoneComposition, handovers: Sequence[Handover]
     if not missing:
         return False
 
-    # compose_done records a reason for every missing verb. Direct callers can
-    # also supply a snapshot of current scopes without reasons or evidence.
-    if composition.reasons or any(record.evidence is not None for record in handovers):
-        effective = _effective_handovers(tuple(handovers), reports=[], hard_reasons=[])
-    else:
-        effective = [record for record in handovers if not record.retracts]
+    # compose_done gives every missing verb a reason. Only direct callers can
+    # supply a scope snapshot without composition diagnostics or bound evidence.
+    snapshots: dict[str, list[Handover]] = {}
+    verified: dict[str, list[Handover]] = {}
+    for record in handovers:
+        key = normalize_label(record.handover_id)
+        evidence = record.evidence
+        if evidence is None or not evidence.present:
+            if not composition.reasons:
+                snapshots.setdefault(key, []).append(record)
+        elif evidence.verifies_binding(record.authority_body()):
+            verified.setdefault(key, []).append(record)
 
+    # A verified history takes precedence only for its own handover ID.
+    histories = snapshots | verified
     return any(
         normalize_label(verb) in missing
-        for record in effective
-        for verb in record.scope.assumed_in_scope_by_others
+        for history in histories.values()
+        for verb in _current_assumptions(history)
     )
+
+
+def _current_assumptions(history: Sequence[Handover]) -> tuple[str, ...]:
+    """Only the undisputed latest claim for one ID can contribute assumptions."""
+
+    latest = max(history, key=lambda record: record.ledger_position)
+    if latest.retracts:
+        return ()
+
+    # Replays agree on the authority body. A disputed highest position leaves
+    # no current claim, even if there was an undisputed claim at a lower one.
+    if any(
+        record.authority_body() != latest.authority_body()
+        for record in history
+        if record is not latest and record.ledger_position == latest.ledger_position
+    ):
+        return ()
+    return latest.scope.assumed_in_scope_by_others
 
 
 def _oracle_frame_untested(coverage: CoverageMap) -> bool:
