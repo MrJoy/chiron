@@ -330,8 +330,9 @@ def _documented_queue_handoff(
 def receipt_document(repository: Path, receipt: Mapping[str, Any]) -> bytes:
     """The exact bytes of a queue receipt's own task document, or ValueError.
 
-    The receipt names it by commit, path and digest. The document then has to give this very
-    receipt again, so one that was made for another request, revision or commit is refused."""
+    The receipt pins the document by commit, path and digest. The receipt regenerated from
+    that document must identify the same request, revision, target, source and descriptive spec.
+    """
     reference = _document_reference(receipt["task_document_ref"])
     raw = _read_task_document(repository, reference)
     try:
@@ -346,9 +347,11 @@ def receipt_document(repository: Path, receipt: Mapping[str, Any]) -> bytes:
             request, repository=repository, repository_id=receipt["repository_id"],
         )
         made = handoff["queue_receipt"] or {}
-        # Not the rendered task's digest: another version of Factory can word that differently.
+        # Factory versions can word the rendered task differently, so task_sha256 may vary.
         same = all(made.get(name) == receipt[name] for name in (
-            "task_id", "revision", "repository_id", "commit", "tree", "handoff_sha256"))
+            "task_id", "revision", "repository_id", "commit", "tree", "handoff_sha256",
+            "source_ref", "source_evidence_sha256", "spec_identity_sha256",
+        ))
     except (KeyError, TypeError, RecursionError):
         raise ValueError("prepared task document is invalid") from None
     if not same:
