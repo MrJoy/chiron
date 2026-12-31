@@ -296,10 +296,100 @@ def _title(task: str) -> str:
     """The task's first heading. A task given as plain words has none, so then its first line."""
 
     task = task.replace("\r\n", "\n").replace("\r", "\n")
-    first = re.search(r"^#{1,6}[ \t]+(\S.*)", task, re.M) or re.search(r"(\S.*)", task)
+    for line in _task_lines(task):
+        if heading := re.match(r"#{1,6}[ \t]+(\S.*)", line):
+            return heading[1].strip()[:LONGEST_TITLE]
+
+    first = re.search(r"(\S.*)", task)
     if not first:
         raise Unreported("empty: TASK.md")
     return first[1].strip()[:LONGEST_TITLE]
+
+
+def _task_lines(task: str) -> Iterator[str]:
+    """Keep example delimiters local to the list item or block that opened them."""
+
+    indents = [0]  # The task itself contains every list item.
+    list_item = re.compile(r" {0,3}(?:[-+*]|[0-9]{1,9}[.)]) {1,4}")
+    end = None
+    in_paragraph = False
+    for line in task.split("\n"):
+        content = line.expandtabs(4)
+        if content.strip():
+            indent = len(content) - len(content.lstrip(" "))
+            while indent < indents[-1]:
+                indents.pop()
+                end = None
+                in_paragraph = False
+        offset = indents[-1]
+        if end:
+            if end.search(content[offset:]):
+                end = None
+            continue
+
+        while item := list_item.match(content, offset):
+            offset = item.end()
+            indents.append(offset)
+            in_paragraph = False
+        content = content[offset:]
+        if html := _html_end(content, in_paragraph):
+            # HTML can close on its opening line. A fence needs a separate line.
+            in_paragraph = False
+            end = None if html.search(content) else html
+        else:
+            end = _fence_end(content)
+            in_paragraph = end is None and bool(content.strip())
+            if end is None:
+                yield line
+
+
+def _fence_end(line: str) -> re.Pattern[str] | None:
+    """A closing fence uses the opening character at least as many times."""
+
+    marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+    if not marker:
+        return None
+    fence = marker[1]
+    # Backticks in the info string distinguish inline spans from fence openers.
+    if fence[0] == "`" and "`" in marker[2]:
+        return None
+    return re.compile(rf"^ {{0,3}}{fence[0]}{{{len(fence)},}} *$")
+
+
+def _html_end(line: str, in_paragraph: bool) -> re.Pattern[str] | None:
+    """Inside raw HTML a fence marker is literal until the block ends."""
+
+    if not re.match(r" {0,3}<", line):
+        return None
+    tag = line.strip()
+    if tag.startswith("<!--"):
+        return re.compile("-->")
+    if tag.startswith("<?"):
+        return re.compile(r"\?>")
+    if tag.startswith("<![CDATA["):
+        return re.compile(r"\]\]>")
+    if re.match(r"<![A-Za-z]", tag):
+        return re.compile(">")
+    if raw := re.match(r"<(pre|script|style|textarea)(?=[ >]|$)", tag, re.I):
+        return re.compile(rf"</{raw[1]}>", re.I)
+    # Markdown requires complete attributes. Placeholders like <TODO #123> are prose.
+    value = r"""(?:[^\s"'=<>`]+|"[^"]*"|'[^']*')"""
+    attribute = rf" +[a-zA-Z_:][a-zA-Z0-9_.:-]*(?: *= *{value})?"
+    block = re.match(rf"<([a-zA-Z][a-zA-Z0-9-]*)(?:{attribute})* *>", tag)
+    if not block:
+        return None
+    name = block[1].lower()
+    # Only block tags can interrupt prose or start a block with text on the same line.
+    if (in_paragraph or block.end() < len(tag)) and name not in (
+        "address article aside blockquote body caption center colgroup dd details dialog "
+        "dir div dl dt fieldset figcaption figure footer form frameset h1 h2 h3 h4 h5 h6 "
+        "head header hgroup html iframe legend li main menu menuitem nav noframes ol "
+        "optgroup option p search section summary table tbody td tfoot th thead title tr ul"
+    ).split():
+        return None
+    if name in "area base br col embed hr img input link meta param source track wbr".split():
+        return None
+    return re.compile(rf"^ *$|</{block[1]}>", re.I)
 
 
 def repository(root: Path) -> str:
