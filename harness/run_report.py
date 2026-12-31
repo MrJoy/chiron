@@ -312,6 +312,7 @@ def _task_lines(task: str) -> Iterator[str]:
     indents = [0]  # The task itself contains every list item.
     list_item = re.compile(r" {0,3}(?:[-+*]|[0-9]{1,9}[.)]) {1,4}")
     end = None
+    in_paragraph = False
     for line in task.split("\n"):
         content = line.expandtabs(4)
         if content.strip():
@@ -319,6 +320,7 @@ def _task_lines(task: str) -> Iterator[str]:
             while indent < indents[-1]:
                 indents.pop()
                 end = None
+                in_paragraph = False
         offset = indents[-1]
         if end:
             if end.search(content[offset:]):
@@ -328,12 +330,15 @@ def _task_lines(task: str) -> Iterator[str]:
         while item := list_item.match(content, offset):
             offset = item.end()
             indents.append(offset)
+            in_paragraph = False
         content = content[offset:]
-        if html := _html_end(content):
+        if html := _html_end(content, in_paragraph):
             # HTML can close on its opening line. A fence needs a separate line.
+            in_paragraph = False
             end = None if html.search(content) else html
         else:
             end = _fence_end(content)
+            in_paragraph = end is None and bool(content.strip())
             if end is None:
                 yield line
 
@@ -351,7 +356,7 @@ def _fence_end(line: str) -> re.Pattern[str] | None:
     return re.compile(rf"^ {{0,3}}{fence[0]}{{{len(fence)},}} *$")
 
 
-def _html_end(line: str) -> re.Pattern[str] | None:
+def _html_end(line: str, in_paragraph: bool) -> re.Pattern[str] | None:
     """Inside raw HTML a fence marker is literal until the block ends."""
 
     if not re.match(r" {0,3}<", line):
@@ -371,8 +376,16 @@ def _html_end(line: str) -> re.Pattern[str] | None:
     block = re.fullmatch(r"<([a-zA-Z][\w-]*)(?: [^<>]*)?>", tag)
     if not block or tag.endswith("/>"):
         return None
-    void = "area base br col embed hr img input link meta param source track wbr"
-    if block[1].lower() in void.split():
+    name = block[1].lower()
+    # Only block tags can interrupt prose. A standalone <span> can still be inline.
+    if in_paragraph and name not in (
+        "address article aside blockquote body caption center colgroup dd details dialog "
+        "dir div dl dt fieldset figcaption figure footer form frameset h1 h2 h3 h4 h5 h6 "
+        "head header hgroup html iframe legend li main menu menuitem nav noframes ol "
+        "optgroup option p search section summary table tbody td tfoot th thead title tr ul"
+    ).split():
+        return None
+    if name in "area base br col embed hr img input link meta param source track wbr".split():
         return None
     return re.compile(rf"^ *$|</{block[1]}>", re.I)
 
