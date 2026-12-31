@@ -283,14 +283,13 @@ def _shifts(
             if head.nested:
                 delta["total"] = len(new) - len(old)
                 delta["non-violations"] = delta["total"] - delta["violations"]
-        if head.nested:
-            # An unpaired caller contributes observed identities, not a made-up count
-            # for the missing side. It can still exchange a call with a paired one.
-            changed, uncertain = _identity_delta(delta, base, old, head, new)
-            if changed:
-                changed_callers.add(caller)
-            if uncertain:
-                uncertain_callers.add(caller)
+        # Equal counts can hide exchanged calls even when the file blobs differ.
+        # Unpaired HTTP callers still contribute their observed call identities.
+        changed, uncertain = _identity_delta(delta, base, old, head, new)
+        if changed:
+            changed_callers.add(caller)
+        if uncertain:
+            uncertain_callers.add(caller)
         for key, change in delta.items():
             if change:
                 changes.setdefault(key, {})[caller] = change
