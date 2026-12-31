@@ -1439,9 +1439,33 @@ def _coordinator_starts(root: Path) -> list[dict[str, Any]]:
                 or not _is_choices(row.get("choices"))
                 or not isinstance(row.get("session"), str | None)
                 or not (row.get("state") == "planned" and row.get("worker") is None
-                        or row.get("state") == "started" and _is_worker(row.get("worker")))):
+                        or row.get("state") in ("started", "bound")
+                        and _is_worker(row.get("worker")))):
             raise ValueError("coordinator starts are malformed")
     return rows
+
+
+def _append_starts(root: Path, rows: list[dict[str, Any]]) -> None:
+    fd = os.open(root / START_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows).encode())
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _confirmed_start(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """One role's last confirmed start, with the conversation bound to it later if its id was
+    not known at the time. A start is bound once, and only on its own worker."""
+    start = None
+    for row in rows:
+        if row["state"] == "started":
+            start = row
+        elif row["state"] == "bound":
+            if (start is None or start["session"] is not None or row["session"] is None
+                    or (row["worker"], row["choices"]) != (start["worker"], start["choices"])):
+                raise ValueError("a conversation is bound to no such start")
+            start = {**start, "session": row["session"]}
+    return start
 
 
 def _record_coordinator_starts(root: Path, state: str, choices: dict[str, dict[str, str]],
@@ -1461,13 +1485,7 @@ def _record_coordinator_starts(root: Path, state: str, choices: dict[str, dict[s
             "policy": decision.record() if decision.fast else None,
         })
     if rows:
-        fd = os.open(root / START_LOG,
-                     os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write("".join(json.dumps(row, sort_keys=True) + "\n"
-                                 for row in rows).encode())
-            stream.flush()
-            os.fsync(stream.fileno())
+        _append_starts(root, rows)
 
 
 def _legacy_selection(root: Path, role: str) -> dict[str, str] | None:
@@ -1489,20 +1507,33 @@ def _legacy_selection(root: Path, role: str) -> dict[str, str] | None:
 
 
 def _started_selection(root: Path, role: str) -> dict[str, str] | None:
-    """The exact selection this coordinator is known to have started on, in the conversation it
-    still has. None when that is absent, malformed or another conversation's: not known is
-    never read as permission, so the start is then judged as a new one."""
+    """The exact selection this coordinator is known to have started on, or None.
+
+    A start whose conversation is known is recognized by that conversation. Until then it is
+    recognized by its worker, which must be the last one this role registered; a conversation
+    that worker has reported since is bound to the start here, once. Evidence that is absent,
+    malformed or another start's is never permission: the start is then judged as a new one."""
     try:
         rows = [row for row in _coordinator_starts(root) if row["role"] == role]
         if not rows:
             return _legacy_selection(root, role)
-        row = next((row for row in reversed(rows) if row["state"] == "started"), None)
+        start = _confirmed_start(rows)
         session = _coordinator_session(root, role)
+        if start is None:
+            return None
+        if start["session"] is not None:
+            if session != start["session"]:
+                return None
+        elif _process_worker(root, role) != start["worker"]:
+            return None
+        elif session is not None:
+            _append_starts(root, [{
+                **start, "state": "bound", "session": session,
+                "ts": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+            }])
     except (OSError, ValueError):
         return None
-    if row is None or None not in (session, row["session"]) and session != row["session"]:
-        return None
-    return cast(dict[str, str], row["choices"][role])
+    return cast(dict[str, str], start["choices"][role])
 
 
 def _coordinator_policy(root: Path, doc: dict, role: str, chosen: dict[str, str]) -> Any:

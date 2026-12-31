@@ -319,8 +319,62 @@ def test_a_confirmed_start_comes_back_and_another_selection_is_a_new_choice(seat
     assert not seat.is_new(SAME)
     assert seat.judge(SAME).fast == "off"
     assert seat.is_new(OTHER)
-    # A new conversation in the same seat is a new start, whatever the one before it ran on.
+    # Its conversation is what identifies it: another one is a new start, and so is none.
+    seat.register(pid=5000)
+    assert not seat.is_new(SAME)
     seat.session(2)
+    assert seat.is_new(SAME)
+    (seat.root / "validator-session-id").unlink()
+    assert seat.is_new(SAME)
+
+
+def test_a_conversation_learned_late_is_bound_once_to_the_start_that_opened_it(seat):
+    seat.register()
+    seat.record("started", SAME)
+    assert not seat.is_new(SAME)  # The very worker that was confirmed is the last to register.
+    seat.session(1)
+    assert not seat.is_new(SAME)
+    rows = [json.loads(line) for line in
+            (seat.root / run_record.START_LOG).read_text().splitlines()]
+    assert [(row["state"], row["session"]) for row in rows] == [
+        ("started", None), ("bound", SESSION % 1)]
+    # From now on only that conversation counts, whichever worker is there.
+    seat.register(pid=5000)
+    assert not seat.is_new(SAME)
+    seat.session(2)
+    assert seat.is_new(SAME)
+
+
+@pytest.mark.parametrize("later", ["no conversation", "a conversation"])
+def test_a_newer_start_that_was_never_confirmed_does_not_inherit(seat, later):
+    seat.register()
+    seat.record("started", SAME)
+    seat.record("planned", SAME)
+    seat.register(pid=5000)  # The newer window registered; its start was never confirmed.
+    if later == "a conversation":
+        seat.session(1)
+    assert seat.is_new(SAME)
+    (seat.root / "validator-process.json").unlink()
+    assert seat.is_new(SAME)
+    assert "bound" not in (seat.root / run_record.START_LOG).read_text()
+
+
+@pytest.mark.parametrize("forge", [
+    lambda row: {**row, "worker": {"pid": 5000, "started": "another"}},
+    lambda row: {**row, "session": None},
+    lambda row: {**row, "choices": {role: OTHER for role in model_settings.ROLES}},
+])
+def test_a_binding_that_does_not_fit_its_start_spoils_the_record(seat, forge):
+    seat.register()
+    seat.record("started", SAME)
+    seat.session(1)
+    assert not seat.is_new(SAME)
+    log = seat.root / run_record.START_LOG
+    started, bound = log.read_text().splitlines()
+    log.write_text(started + "\n" + json.dumps(forge(json.loads(bound))) + "\n")
+    assert seat.is_new(SAME) and seat.is_new(OTHER)
+    # Twice is as wrong as wrongly.
+    log.write_text("\n".join([started, bound, bound]) + "\n")
     assert seat.is_new(SAME)
 
 

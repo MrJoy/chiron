@@ -88,8 +88,10 @@ refuse everything else and name it as the `alternative`.
   configuration cannot be read; only Fast is settled again, and it is off until they can.
 - **Began means seen to begin.** `coordinator-starts.jsonl` has a `planned` row before a
   coordinator's window opens and a `started` row once its own process has registered. Only a
-  `started` row for the same role, conversation and selection makes a start a restart. If it is
-  missing or the file is damaged, the start is judged as a new one. A run from before this record
+  `started` row for the same role, conversation and selection makes a start a restart. A
+  conversation whose id came later is added once, as a `bound` row, while that same process is
+  still the last to have registered. If any of this is missing or damaged, the start is judged
+  as a new one. A run from before this record
   is held to the selection in the launcher its registered process came from.
 - **The facts are the machine's own word.** Rules scope settings and catch mistakes. They do not
   prove who somebody is, and whoever can edit the configuration can edit the rules.
