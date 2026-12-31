@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FENCED = "```\n# Plot\n```\n# Ridge"
 INLINE = "`# Plot`\n# Ridge"
 TILDE = "~~~\n# Plot\n~~~\n# Ridge"
+PLACEHOLDER = "<TODO #123>\n"
 
 
 def make_runs(home):
@@ -78,6 +79,8 @@ def report(home, capture=None):
         pytest.param(FENCED, id="backticks"),
         pytest.param(INLINE, id="inline"),
         pytest.param(TILDE, id="tilde"),
+        # W5 regression: a plain-text placeholder must leave the opening fence active.
+        pytest.param(PLACEHOLDER + FENCED, id="todo-before-fence"),
         pytest.param("<RUN_ID>\n# Ridge", id="placeholder-before-heading"),
         pytest.param("<RUN_ID>\n" + FENCED, id="placeholder-before-fence"),
         pytest.param("<RUN_ID>\n```\n\n# Plot\n```\n# Ridge", id="placeholder-fence-blank"),
@@ -107,13 +110,16 @@ def test_cli_reopens_first_real_heading(tmp_path, task):
         (" \n\t", None),
         ("Meadow\nBrook", "Meadow"),
         ("Meadow\n```\n# Plot\n```", "Meadow"),
+        (PLACEHOLDER + "```\n# Plot\n```", "<TODO #123>"),
+        ("<TODO #456>\n```\n# Grove\n```\n## Summit\n# Brook", "Summit"),
         ("# " + "草" * 201, "草" * 200),
         ("草" * 200 + "x\nBrook", "草" * 200),
         ("Intro\n## Summit\n# Brook", "Summit"),
         ("````md\n```\n# Plot\n````\n## Summit\n# Brook", "Summit"),
     ],
     ids=[
-        "blank", "plain", "only-fenced-heading", "limit", "fallback-limit",
+        "blank", "plain", "only-fenced-heading", "todo-fallback", "todo-first-heading",
+        "limit", "fallback-limit",
         "first-heading", "shorter-fence-inside-example",
     ],
 )
