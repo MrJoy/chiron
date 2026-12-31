@@ -309,39 +309,46 @@ def _title(task: str) -> str:
 def _task_lines(task: str) -> Iterator[str]:
     """Keep example delimiters local to the list item or block that opened them."""
 
-    indents: list[int] = []
+    indents = [0]  # The task itself contains every list item.
     list_item = re.compile(r" {0,3}(?:[-+*]|[0-9]{1,9}[.)]) {1,4}")
-    fence = ""
-    html_end = None
+    end = None
     for line in task.split("\n"):
         content = line.expandtabs(4)
         if content.strip():
             indent = len(content) - len(content.lstrip(" "))
-            while indents and indent < indents[-1]:
+            while indent < indents[-1]:
                 indents.pop()
-                fence = ""
-                html_end = None
-        offset = indents[-1] if indents else 0
-        if not fence and not html_end:
-            while item := list_item.match(content, offset):
-                offset = item.end()
-                indents.append(offset)
-            html_end = _html_end(content[offset:])
-        content = content[offset:]
-        if html_end:
-            if html_end.search(content):
-                html_end = None
+                end = None
+        offset = indents[-1]
+        if end:
+            if end.search(content[offset:]):
+                end = None
             continue
 
-        marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)", content)
-        if fence:
-            if marker and marker[1].startswith(fence) and not marker[2].strip(" \t"):
-                fence = ""
-        # Backticks in the info string distinguish inline spans from fence openers.
-        elif marker and (marker[1][0] == "~" or "`" not in marker[2]):
-            fence = marker[1]
+        while item := list_item.match(content, offset):
+            offset = item.end()
+            indents.append(offset)
+        content = content[offset:]
+        if html := _html_end(content):
+            # HTML can close on its opening line. A fence needs a separate line.
+            end = None if html.search(content) else html
         else:
-            yield line
+            end = _fence_end(content)
+            if end is None:
+                yield line
+
+
+def _fence_end(line: str) -> re.Pattern[str] | None:
+    """A closing fence uses the opening character at least as many times."""
+
+    marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+    if not marker:
+        return None
+    fence = marker[1]
+    # Backticks in the info string distinguish inline spans from fence openers.
+    if fence[0] == "`" and "`" in marker[2]:
+        return None
+    return re.compile(rf"^ {{0,3}}{fence[0]}{{{len(fence)},}} *$")
 
 
 def _html_end(line: str) -> re.Pattern[str] | None:
@@ -349,7 +356,7 @@ def _html_end(line: str) -> re.Pattern[str] | None:
 
     if not re.match(r" {0,3}<", line):
         return None
-    tag = line.lstrip()
+    tag = line.strip()
     if tag.startswith("<!--"):
         return re.compile("-->")
     if tag.startswith("<?"):
@@ -360,14 +367,14 @@ def _html_end(line: str) -> re.Pattern[str] | None:
         return re.compile(">")
     if raw := re.match(r"<(pre|script|style|textarea)(?=[ >]|$)", tag, re.I):
         return re.compile(rf"</{raw[1]}>", re.I)
-    if block := re.match(r"<([a-zA-Z][\w-]*)(?=[ >]|$)", tag):
-        if block[1].lower() in {
-            "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
-            "param", "source", "track", "wbr",
-        } or tag.rstrip().endswith("/>"):
-            return None
-        return re.compile(rf"^ *$|</{block[1]}>", re.I)
-    return None
+    # A tag followed by prose can be a placeholder in the task.
+    block = re.fullmatch(r"<([a-zA-Z][\w-]*)(?: [^<>]*)?>", tag)
+    if not block or tag.endswith("/>"):
+        return None
+    void = "area base br col embed hr img input link meta param source track wbr"
+    if block[1].lower() in void.split():
+        return None
+    return re.compile(rf"^ *$|</{block[1]}>", re.I)
 
 
 def repository(root: Path) -> str:
