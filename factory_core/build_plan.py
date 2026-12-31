@@ -468,20 +468,24 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
         issues.append("build-plan-steps-empty")
     declared_ids = {step.step_id.strip() for step in plan.steps} - {""}
     dependencies: dict[str, tuple[str, ...]] = {}
-    verified_steps: list[str] = []
+    # A normalized ID is verified only if every declaration binds correctly.
+    invalid_bindings: set[str] = set()
+    binding_issues: set[str] = set()
     for step in plan.steps:
         step_id = step.step_id.strip()
+        selected_pattern = patterns.get(step.pattern_id)
+        if selected_pattern is None:
+            binding_issues.add(f"build-step-pattern-unknown:{step_id}:{step.pattern_id}")
+            invalid_bindings.add(step_id)
+        elif step.pattern_digest != selected_pattern.content_digest:
+            binding_issues.add(f"build-step-pattern-digest-mismatch:{step_id}")
+            invalid_bindings.add(step_id)
         if not step_id:
             issues.append("build-step-id-missing")
             continue
         if step_id in dependencies:
             issues.append(f"build-step-id-duplicate:{step_id}")
             continue
-        selected_pattern = patterns.get(step.pattern_id)
-        if selected_pattern is None:
-            issues.append(f"build-step-pattern-unknown:{step_id}:{step.pattern_id}")
-        elif step.pattern_digest != selected_pattern.content_digest:
-            issues.append(f"build-step-pattern-digest-mismatch:{step_id}")
         if not step.intent_backreferences:
             issues.append(f"build-step-intent-empty:{step_id}")
         if not step.configuration:
@@ -497,8 +501,7 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
                 issues.append(f"build-step-dependency-self:{step_id}")
             elif dependency not in declared_ids:
                 issues.append(f"build-step-dependency-unknown:{step_id}:{dependency}")
-        if selected_pattern is not None and step.pattern_digest == selected_pattern.content_digest:
-            verified_steps.append(step_id)
+    issues.extend(sorted(binding_issues))
     for step_id in _cycle_nodes(dependencies):
         issues.append(f"build-step-dependency-cycle:{step_id}")
 
@@ -596,7 +599,7 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
         catalog_digest=catalog.content_digest,
         plan_digest=plan.content_digest,
         phase_artifact_digests=current_phase_digests,
-        verified_step_ids=tuple(sorted(set(verified_steps))),
+        verified_step_ids=tuple(sorted(declared_ids - invalid_bindings)),
         covered_expectation_count=len(linked_expectations),
         verified_oracle_link_count=verified_links,
         issues=unique,
