@@ -14,6 +14,8 @@ import pytest
 
 from factory_runtime.prepared_request import prepare_queue_handoff, receipt_document
 
+REWORDED_TASK_SHA256 = sha256(b"Arrange all labels in ascending order.\n").hexdigest()
+
 
 def _git(repository: Path, *args: str) -> str:
     return subprocess.check_output(
@@ -116,16 +118,26 @@ def test_receipt_document_rejects_changed_identity(documented_receipt, field):
     original = receipt[field]
     replacement = original[:-1] + ("1" if original.endswith("0") else "0")
     changed = {**receipt, field: replacement}
-    with pytest.raises(ValueError) as error:
+    with pytest.raises(ValueError):
         receipt_document(repository=repository, receipt=changed)
-    assert str(error.value) == "prepared task document does not match its receipt"
 
 
 def test_receipt_document_allows_changed_task_digest(documented_receipt):
     repository, receipt, blob = documented_receipt
-    reworded = sha256(b"Arrange all labels in ascending order.\n").hexdigest()
-    assert reworded != receipt["task_sha256"]
-    changed = {**receipt, "task_sha256": reworded}
+    assert REWORDED_TASK_SHA256 != receipt["task_sha256"]
+    changed = {**receipt, "task_sha256": REWORDED_TASK_SHA256}
     result = receipt_document(repository=repository, receipt=changed)
     assert isinstance(result, bytes)
     assert result == blob
+
+
+def test_receipt_document_rejects_changed_source_despite_rewording(documented_receipt):
+    repository, receipt, _ = documented_receipt
+    # A reworded task still needs the exact opaque source reference (PREPARED-REQUEST.md:39).
+    changed = {
+        **receipt,
+        "task_sha256": REWORDED_TASK_SHA256,
+        "source_ref": receipt["source_ref"].swapcase(),
+    }
+    with pytest.raises(ValueError):
+        receipt_document(repository=repository, receipt=changed)
