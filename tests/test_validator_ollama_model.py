@@ -1,10 +1,12 @@
 """Regression for the Ollama Validator settings in README.md, "Choosing models".
 
 Startup and route-status must agree on the model and the source of that choice.
-The CLI tests use an empty home and a private PATH. No resident command is run.
+Only the coordinator tests allow a model lookup, recorded by a synthetic Ollama.
+No resident command is run.
 """
 
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -17,6 +19,7 @@ from harness.model_settings import (
     resolve,
     selection_with_origin,
 )
+from tests.test_coordinator_startup import launch as launch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture
 def validator_env(tmp_path):
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(exist_ok=True)
     return {
         "HOME": str(home),
         "FACTORY_VALIDATOR_AGENT": "ollama",
@@ -73,8 +76,12 @@ print(json.dumps(resident_command(**resolve("validator"), prompt="task", root=Pa
         ({}, {"FACTORY_VALIDATOR_MODEL": "generic:medium"}, "generic:medium", "environment"),
         ({"model": ""}, {}, "", "explicit-run"),
         ({}, {"FACTORY_VALIDATOR_MODEL": ""}, "", "environment"),
+        # Repeating the current agent is not a switch that resets a generic choice.
+        ({"agent": "ollama"}, {"FACTORY_VALIDATOR_MODEL": "same:tag"}, "same:tag", "environment"),
+        ({"agent": "ollama"}, {"FACTORY_VALIDATOR_MODEL": ""}, "", "environment"),
     ],
-    ids=["explicit-model", "generic-model", "explicit-clear", "generic-clear"],
+    ids=["explicit-model", "generic-model", "explicit-clear", "generic-clear",
+         "same-agent-model", "same-agent-clear"],
 )
 def test_dedicated_model_cannot_replace_a_choice_or_clear(
     validator_env, explicit, extra, model, origin
@@ -118,6 +125,31 @@ def test_explicit_switch_to_ollama_keeps_its_model_and_drops_codex_effort(valida
     validator_env.update(FACTORY_VALIDATOR_AGENT="codex", FACTORY_VALIDATOR_EFFORT="high")
     chosen = assert_selection(validator_env, {"agent": "ollama"}, "fixture:small", "environment")
     assert chosen["effort"] == ""
+
+
+@pytest.fixture
+def codex_env(validator_env):
+    # The switch regression needs a *present* generic choice owned by the old agent.
+    return {
+        **validator_env,
+        "FACTORY_VALIDATOR_AGENT": "codex",
+        "FACTORY_VALIDATOR_MODEL": "gpt-fixture",
+    }
+
+
+@pytest.mark.parametrize(
+    "explicit, model, origin",
+    [
+        ({"agent": "ollama"}, "fixture:small", "environment"),
+        ({"agent": "ollama", "model": "argument:large"}, "argument:large", "explicit-run"),
+        ({"agent": "ollama", "model": ""}, "", "explicit-run"),
+    ],
+    ids=["discard-codex-model", "replace-on-switch", "clear-on-switch"],
+)
+def test_switch_discards_codex_model_and_honors_the_new_choice(codex_env, explicit, model, origin):
+    # README.md "Choosing models" and the switch finding. A reset does not
+    # veto the new agent's setting, but a model supplied with --agent does.
+    assert_selection(codex_env, explicit, model, origin)
 
 
 @pytest.mark.parametrize(
@@ -183,6 +215,15 @@ def test_startup_cli_preserves_the_model_and_nul_framing(
     assert result.stdout == expected
 
 
+def test_startup_cli_uses_the_ollama_model_after_a_codex_model_reset(codex_env, tmp_path):
+    result = run_cli(
+        tmp_path, codex_env, ROOT / "harness/model_settings.py", "validator", "--agent", "ollama"
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"ollama\0fixture:small\0\0"
+
+
+@pytest.mark.parametrize("switch", [False, True], ids=["as-configured", "switch-from-codex"])
 @pytest.mark.parametrize(
     "model, executable, status, routing, reason",
     [
@@ -192,11 +233,14 @@ def test_startup_cli_preserves_the_model_and_nul_framing(
     ],
 )
 def test_route_status_reports_selection_and_refusals_without_launching(
-    validator_env, tmp_path, model, executable, status, routing, reason
+    validator_env, codex_env, tmp_path, model, executable, status, routing, reason, switch
 ):
-    validator_env["FACTORY_VALIDATOR_OLLAMA_MODEL"] = model
+    env = codex_env if switch else validator_env
+    env["FACTORY_VALIDATOR_OLLAMA_MODEL"] = model
     args = ("-m", "factory_runtime.cli", "route-status", "--json", "--role", "validator")
-    result = run_cli(tmp_path, validator_env, *args, executable=executable)
+    if switch:
+        args += ("--agent", "ollama")
+    result = run_cli(tmp_path, env, *args, executable=executable)
     assert result.returncode == status, (result.stdout, result.stderr)
     receipt = json.loads(result.stdout)
     assert receipt["effects"] == {"provider_turns": 0, "writes": 0, "authority_granted": False}
@@ -241,3 +285,94 @@ def test_route_status_distinguishes_agent_reset_from_intentional_clear(
     assert field["value"] == ""
     assert field["origin"] == "environment"
     assert field["reset_by_agent"] is reset
+
+
+def start_coordinator(launch, env, *, available=True):
+    # Reuse the synthetic run and binaries only. Exercise the real start CLI,
+    # including its availability check, with no tmux server or resident processes.
+    root, _, binary, *_ = launch
+    log = binary / "startup.jsonl"
+    log.touch()
+    for name, status in (("ollama", 0 if available else 1), ("tmux", 0)):
+        program = binary / name
+        program.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "if 'has-session' in sys.argv: sys.exit(1)\n"
+            f"with open({str(log)!r}, 'a') as out:\n"
+            f"    print(json.dumps([{name!r}, *sys.argv[1:]]), file=out)\n"
+            f"sys.exit({status})\n"
+        )
+        program.chmod(0o700)
+    # A fresh fixture run has no prior processes to wait for.
+    (binary / "ps").write_text("#!/bin/sh\nexit 0\n")
+    (binary / "ps").chmod(0o700)
+    result = subprocess.run(
+        [sys.executable, "-B", "-P", "-m", "harness.run_record", "start",
+         "--runs", root.parent, "--run", root.name],
+        env={**env, "PATH": f"{binary}:/usr/bin:/bin", "PYTHONPATH": str(ROOT)},
+        cwd=env["HOME"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    actions = [
+        call for call in calls
+        if call[0] == "ollama" or "new-session" in call or "new-window" in call
+    ]
+    return result, actions
+
+
+@pytest.mark.parametrize(
+    "generic, expected", [(None, "fixture:small"), ("generic:medium", "generic:medium")],
+    ids=["dedicated", "generic-wins"],
+)
+def test_coordinator_checks_and_launches_the_same_validator_model(
+    validator_env, launch, generic, expected
+):
+    if generic is not None:
+        validator_env["FACTORY_VALIDATOR_MODEL"] = generic
+    result, actions = start_coordinator(launch, validator_env)
+    assert result.returncode == 0, result.stderr
+    assert actions[0] == ["ollama", "show", expected]
+    assert all(call[0] == "tmux" for call in actions[1:])
+    # Check the executable arguments in the actual Validator launcher. The
+    # model could also appear in a prompt or environment without being used.
+    root, _, binary, *_ = launch
+    (validator,) = [w for w in actions[1:] if "-n" in w and w[w.index("-n") + 1] == "validator"]
+    launcher = Path(shlex.split(validator[-1])[-1])
+    assert launcher.parent == root / "validator"
+    words = shlex.split(launcher.read_text(), comments=True)
+    command = words[words.index("--") + 1:]
+    assert command[:5] == [str(binary / "ollama"), "launch", "codex", "--model", expected]
+    assert command.count("--model") == 1
+
+
+def test_coordinator_refuses_unavailable_dedicated_model_without_downloading(validator_env, launch):
+    result, actions = start_coordinator(launch, validator_env, available=False)
+    assert result.returncode == 70, result.stderr
+    assert "never downloads models" in result.stderr
+    assert "fixture:small" in result.stderr
+    assert actions == [["ollama", "show", "fixture:small"]]
+
+
+def test_coordinator_respects_generic_clear_before_checking_availability(validator_env, launch):
+    validator_env["FACTORY_VALIDATOR_MODEL"] = ""
+    result, actions = start_coordinator(launch, validator_env)
+    assert result.returncode == 70, result.stderr
+    assert "ollama requires an explicit installed model" in result.stderr
+    assert actions == []
+
+
+@pytest.mark.parametrize("setting", ["FACTORY_VALIDATOR_OLLAMA_MODEL", "FACTORY_VALIDATOR_MODEL"])
+def test_coordinator_rejects_invalid_model_before_any_probe(validator_env, launch, setting):
+    # The same syntax guard applies to either source, even when another model is available.
+    validator_env[setting] = "bad model"
+    result, actions = start_coordinator(launch, validator_env)
+    assert result.returncode == 70, result.stderr
+    message = result.stderr.lower()
+    assert "invalid" in message and "model" in message
+    assert "bad model" not in result.stdout + result.stderr
+    assert actions == []
