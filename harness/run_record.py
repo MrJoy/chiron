@@ -1134,7 +1134,7 @@ def _capacity_binding(root: Path) -> Binding:
             names.add(entry.name)
     _, doc = load(root.parent, root.name)
     binding = Binding.retained(root, doc)
-    allowed = {"TASK.md", "harness.json", ".kindex-no-index"}
+    allowed = {"TASK.md", "harness.json", ".kindex-no-index", _run_policy().KEPT}
     if "dash_admission" in doc:
         # Only the provisioned marker and this simulation's fenced journal. Never
         # treat an ordinary resident launch, or arbitrary files, as accounted work.
@@ -1477,6 +1477,8 @@ def _record_coordinator_starts(root: Path, state: str, choices: dict[str, dict[s
     is evidence. A seat whose own process did not register is not confirmed."""
     rows = []
     for role, decision in judged.items():
+        if state == "planned":
+            _started_selection(root, role, bind=True)  # Before the next worker takes its place.
         worker = _process_worker(root, role) if state == "started" else None
         if state == "started" and worker in (None, prior[role]):
             continue
@@ -1508,12 +1510,13 @@ def _legacy_selection(root: Path, role: str) -> dict[str, str] | None:
     return cast(dict[str, str], chosen) if None not in chosen.values() else None
 
 
-def _started_selection(root: Path, role: str) -> dict[str, str] | None:
+def _started_selection(root: Path, role: str, bind: bool = False) -> dict[str, str] | None:
     """The exact selection this coordinator is known to have started on, or None.
 
     A start whose conversation is known is recognized by that conversation. Until then it is
     recognized by its worker, which must be the last one this role registered; a conversation
-    that worker has reported since is bound to the start here, once. Evidence that is absent,
+    that worker has reported since is bound to the start, once, when ``bind`` says a start has
+    passed every check: one that is refused leaves the record as it was. Evidence that is absent,
     malformed or another start's is never permission: the start is then judged as a new one."""
     try:
         rows = [row for row in _coordinator_starts(root) if row["role"] == role]
@@ -1528,7 +1531,7 @@ def _started_selection(root: Path, role: str) -> dict[str, str] | None:
                 return None
         elif _process_worker(root, role) != start["worker"]:
             return None
-        elif session is not None:
+        elif bind and session is not None:
             _append_starts(root, [{
                 **start, "state": "bound", "session": session,
                 "ts": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),

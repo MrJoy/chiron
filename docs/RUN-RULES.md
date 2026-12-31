@@ -86,15 +86,16 @@ refuse everything else and name it as the `alternative`.
 - **A run keeps its rules.** `run-rules.json` in the run's folder names the file and engine it
   was created with, or says there were none, and `harness.json` holds its digest. Every later
   start in the run goes by it. If either part is missing or changed, nothing new starts there.
-  Only a run from before this was kept, which has neither, goes by what is configured now.
+  `harness.json` also says which Factory made the run. Only a run made by one from before rules
+  were kept goes by what is configured now. If that cannot be told either, nothing new starts.
 - **Nothing underway is stranded.** A running session is never touched. One that ended comes
   back on the selection it began with, whatever the rules say now and even while they or the
   configuration cannot be read; only Fast is settled again, and it is off until they can.
 - **Began means seen to begin.** `coordinator-starts.jsonl` has a `planned` row before a
   coordinator's window opens and a `started` row once its own process has registered. Only a
   `started` row for the same role, conversation and selection makes a start a restart. A
-  conversation whose id came later is added once, as a `bound` row, while that same process is
-  still the last to have registered. If any of this is missing or damaged, the start is judged
+  conversation whose id came later is added once, as a `bound` row, just before the next start
+  that is let through, while that same process is still the last to have registered. If any of this is missing or damaged, the start is judged
   as a new one. A run from before this record is held to the selection in the launcher its
   registered process came from.
 - **The facts are the machine's own word.** Rules scope settings and catch mistakes. They do not

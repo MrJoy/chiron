@@ -179,21 +179,25 @@ def _document(root: Path) -> dict[str, Any] | None:
 def held_to(root: Path, environ: Mapping[str, str] | None = None) -> dict[str, str] | None:
     """The rules the run at ``root`` was created with, or None where it was created with none.
 
-    Three things are told apart. A run that kept its rules has the file and its digest, and
-    either one alone means that the other was lost. A run from before they were kept has
-    neither, in a record that still names the run; it is held to what is configured now, and so
-    is a lane outside any run. Anything else is unknown, and unknown is an error."""
+    What tells a run that lost its rules from one that never kept any is the build that created
+    it, which the run's record identifies apart from the rules. A build that keeps rules left
+    the file and its digest, and both must be there and agree. A build from before that left
+    neither, and its runs are held to what is configured now. A run whose record is gone, or
+    does not say which build made it, could be either, so its rules are unknown: an error."""
 
     document = _document(root)
+    if document is None or document.get("run_id") != root.name:
+        raise ValueError(f"{root / 'harness.json'} is missing or does not name this run")
+    build = document.get("factory_version")
+    if not isinstance(build, dict) or not isinstance(build.get("version"), str):
+        raise ValueError(f"{root / 'harness.json'} does not say which Factory made this run")
     try:
         content = (root / KEPT).read_bytes()
     except FileNotFoundError:
         content = None
-    if content is None and (document is None or "run_rules" not in document):
-        if document is not None and document.get("run_id") != root.name:
-            raise ValueError("the run's own record does not name this run")
+    if "run_rules_schema" not in build and "run_rules" not in document and content is None:
         return configured(environ)
-    if (content is None or document is None or document.get("run_id") != root.name
+    if (build.get("run_rules_schema") != KEPT_SCHEMA or content is None
             or document.get("run_rules") != _digest(content)):
         raise ValueError(f"the run's own record of its rules, {root / KEPT}, is incomplete")
     kept = json.loads(content)

@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from factory_runtime.version import build_identity
 from harness import model_settings, run_policy, run_record
 from tests.test_harness_scripts import _ignite_and_launcher, read_chain
 
@@ -60,11 +61,22 @@ def rules(tmp_path):
     return answer
 
 
+OLDER = {"name": "Factory", "version": "0.8.31", "harness_schema": "factory-harness/3"}
+
+
 def keep(root, named):
-    """What a new run records about its rules, in both places."""
+    """What a new run records about its rules, in both places, and about what made it."""
     content, digest = run_policy.retained(root.name, named)
     (root / "run-rules.json").write_bytes(content)
-    (root / "harness.json").write_text(json.dumps({"run_id": root.name, "run_rules": digest}))
+    (root / "harness.json").write_text(json.dumps(
+        {"run_id": root.name, "factory_version": build_identity(), "run_rules": digest}))
+
+
+def lose_both(root, **changes):
+    (root / "run-rules.json").unlink()
+    record = {**json.loads((root / "harness.json").read_text()), **changes}
+    del record["run_rules"]
+    (root / "harness.json").write_text(json.dumps(record))
 
 
 def known(**changes):
@@ -177,6 +189,9 @@ def test_a_run_answers_to_the_rules_it_was_created_with(tmp_path, rules, monkeyp
     lambda root: (root / "harness.json").write_text("{"),
     lambda root: (root / "harness.json").write_text("[]"),
     lambda root: (root / "harness.json").write_text('{"run_id": "r1"}'),
+    lose_both,
+    lambda root: lose_both(root, factory_version=None),
+    lambda root: [path.unlink() for path in root.iterdir()],
     lambda root: (root / "harness.json").write_text(json.dumps(
         {**json.loads((root / "harness.json").read_text()), "run_id": "r2"})),
     lambda root: keep(root, {"file": "f"}),
@@ -211,17 +226,30 @@ def test_a_run_from_before_rules_were_kept_answers_to_what_is_configured_now(
     ask = ["--runs", str(root.parent), "--run", "r1", "--role", "coder", "--agent", "codex"]
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("FACTORY_CONFIG", raising=False)
-    for record in ({"run_id": "r1"}, None):  # Such a run, and a lane outside any run.
-        (root / "harness.json").unlink(missing_ok=True)
-        if record:
-            (root / "harness.json").write_text(json.dumps(record))
-        assert run_policy.main(ask) == 0
-        monkeypatch.setenv("FACTORY_CONFIG", env["FACTORY_CONFIG"])
-        assert run_policy.main(ask) == run_policy.REFUSED
-        monkeypatch.delenv("FACTORY_CONFIG")
-    # A record that does not name the run proves nothing about when it was written.
-    (root / "harness.json").write_text("{}")
+    record = root / "harness.json"
+    record.write_text(json.dumps({"run_id": "r1", "factory_version": OLDER}))
+    assert run_policy.main(ask) == 0
+    monkeypatch.setenv("FACTORY_CONFIG", env["FACTORY_CONFIG"])
     assert run_policy.main(ask) == run_policy.REFUSED
+    # One that has part of what only a later Factory leaves is not such a run.
+    monkeypatch.delenv("FACTORY_CONFIG")
+    (root / "run-rules.json").write_bytes(run_policy.retained("r1", None)[0])
+    assert run_policy.main(ask) == run_policy.REFUSED
+
+
+@pytest.mark.parametrize("ruled", [True, False])
+@pytest.mark.parametrize("lose", [
+    lose_both, lambda root: (root / "harness.json").unlink(),
+    lambda root: [(root / name).unlink() for name in ("harness.json", "run-rules.json")]])
+def test_a_managed_run_that_lost_its_records_launches_no_lane(tmp_path, rules, lose, ruled):
+    env = rules()
+    extra = {"FACTORY_CONFIG": env["FACTORY_CONFIG"]} if ruled else {}
+    root, _, tmux_log, launch = _ignite_and_launcher(tmp_path, "Lose the records.", extra)
+    lose(root)
+    refused = launch("coder", "--model", "small")
+    # With no harness.json at all, the launcher stops before there is anything to ask about.
+    assert refused.returncode == (run_policy.REFUSED if lose is lose_both else 70), refused.stderr
+    assert "-n coder" not in tmux_log.read_text()
 
 
 def test_a_packager_s_rules_outrank_the_operator_s_file(tmp_path, rules):
@@ -330,6 +358,7 @@ class Seat:
         self.root = root
         (root / "validator").mkdir(parents=True)
         monkeypatch.setenv("FACTORY_CONFIG", env["FACTORY_CONFIG"])
+        keep(root, run_policy.configured(env))
 
     def judge(self, chosen):
         return run_record._coordinator_policy(
@@ -386,11 +415,16 @@ def test_a_conversation_learned_late_is_bound_once_to_the_start_that_opened_it(s
     seat.record("started", SAME)
     assert not seat.is_new(SAME)  # The very worker that was confirmed is the last to register.
     seat.session(1)
+    log = seat.root / run_record.START_LOG
+    before = log.read_text()
     assert not seat.is_new(SAME)
-    rows = [json.loads(line) for line in
-            (seat.root / run_record.START_LOG).read_text().splitlines()]
+    assert log.read_text() == before  # A start that is only judged may yet be refused.
+    seat.record("planned", SAME)
+    seat.record("planned", SAME)
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
     assert [(row["state"], row["session"]) for row in rows] == [
-        ("started", None), ("bound", SESSION % 1)]
+        ("started", None), ("bound", SESSION % 1), ("planned", SESSION % 1),
+        ("planned", SESSION % 1)]
     # From now on only that conversation counts, whichever worker is there.
     seat.register(pid=5000)
     assert not seat.is_new(SAME)
@@ -432,9 +466,10 @@ def test_a_binding_that_does_not_fit_its_start_spoils_the_record(seat, forge):
     seat.register()
     seat.record("started", SAME)
     seat.session(1)
+    seat.record("planned", SAME)
     assert not seat.is_new(SAME)
     log = seat.root / run_record.START_LOG
-    started, bound = log.read_text().splitlines()
+    started, bound, _ = log.read_text().splitlines()
     log.write_text(started + "\n" + json.dumps(forge(json.loads(bound))) + "\n")
     assert seat.is_new(SAME) and seat.is_new(OTHER)
     # Twice is as wrong as wrongly.
@@ -506,6 +541,9 @@ def test_a_started_run_comes_back_without_a_readable_configuration(seat, rules):
     seat.record("started", OTHER)
     choices = run_record._coordinator_choices(seat.root)
     assert choices["validator"] == OTHER
+    decision = seat.judge(choices["validator"])
+    assert decision.fast == "off" and not decision.warning  # Its own rules are still there.
+    lose_both(seat.root)
     decision = seat.judge(choices["validator"])
     assert decision.fast == "off" and "cannot be read" in decision.warning
 

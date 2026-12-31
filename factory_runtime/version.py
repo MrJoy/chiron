@@ -30,7 +30,10 @@ def build_identity() -> dict[str, Any]:
     root = module.parents[1]
     result: dict[str, Any] = {
         "name": "Factory", "version": __version__, "revision": None, "dirty": None,
-        "harness_schema": "factory-harness/3", "python": sys.version.split()[0],
+        "harness_schema": "factory-harness/3",
+        # A build that says this keeps each run's rules, so a run of its own without them lost
+        # them. A build from before run rules does not say it (harness/run_policy.py).
+        "run_rules_schema": "factory-run-rules/1", "python": sys.version.split()[0],
     }
     if not (root / "pyproject.toml").is_file() or not (root / ".git").exists():
         stamped = _stamped_revision(module.with_name("BUILD_REVISION"))
