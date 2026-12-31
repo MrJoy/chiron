@@ -127,29 +127,29 @@ def _assert_report(
     assert report.satisfied is (not rejected and not repeated), report
     assert len(report.resolved_claims) == len(expected)
     assert {claim.claim_id for claim in report.resolved_claims} == expected
-    sources = {artifact.artifact_id: artifact for artifact in artifacts}
-    for claim in report.resolved_claims:
-        cited = citations[claim.claim_id]
-        source = sources[cited.artifact_id]
-        item = next(item for item in source.items if item.item_id == cited.item_id)
-        assert claim.kind == CLAIM_TASK
-        assert claim.artifact_id == cited.artifact_id
-        assert claim.artifact_digest == source.content_digest
-        assert claim.item_id == item.item_id
-        assert claim.intent_digest == cited.intent_digest == item.intent_digest
-        assert claim.canonical_statement == item.canonical_statement
     _assert_issues(report.issues, {task: citations[task] for task in sorted(rejected)}, repeated)
 
     output = report.to_dict()
     assert output["satisfied"] is report.satisfied
     assert sorted(output["issues"]) == sorted(report.issues)
-    assert sorted(
-        (row["claim_id"], row["intent_digest"], row["canonical_statement"])
-        for row in output["resolved_claims"]
-    ) == sorted(
-        (claim.claim_id, claim.intent_digest, claim.canonical_statement)
-        for claim in report.resolved_claims
-    )
+    rows = {row["claim_id"]: row for row in output["resolved_claims"]}
+    assert len(output["resolved_claims"]) == len(expected)
+    assert rows.keys() == expected
+
+    # The serialized citation must also carry the renewed artifact digest and original intent.
+    sources = {artifact.artifact_id: artifact for artifact in artifacts}
+    for claim in report.resolved_claims:
+        row = rows[claim.claim_id]
+        cited = citations[claim.claim_id]
+        source = sources[cited.artifact_id]
+        item = next(item for item in source.items if item.item_id == cited.item_id)
+        assert claim.kind == row["kind"] == CLAIM_TASK
+        assert claim.artifact_id == row["artifact_id"] == cited.artifact_id
+        assert claim.artifact_digest == row["artifact_digest"] == source.content_digest
+        assert claim.item_id == row["item_id"] == item.item_id
+        assert claim.intent_digest == row["intent_digest"] == cited.intent_digest
+        assert claim.intent_digest == item.intent_digest
+        assert claim.canonical_statement == row["canonical_statement"] == item.canonical_statement
 
 
 def _check_claims(
@@ -197,6 +197,19 @@ def test_unchanged_renewal_requires_the_exact_predecessor() -> None:
     old = _reference(_fold(0, 2))
     _check(_fold(1, 2, old), {"task": old}, set())
     _check(_fold(1, 2), {"task": old}, {"task"})
+
+
+class _TypedCitation(IntentBackreference):
+    """A caller can retain a typed citation while reloading a different document."""
+
+
+@pytest.mark.parametrize("cords", [2, 3])
+def test_reloading_only_the_artifact_keeps_a_typed_task_bound_to_its_intent(cords: int) -> None:
+    # A full bundle round trip would erase the difference in reference classes.
+    held = _TypedCitation.from_dict(_reference(_fold(0, 2)).to_dict())
+    revised = _fold(1, cords, held)
+    reloaded = PhaseArtifact.from_dict(revised.body())
+    _check(reloaded, {"task": held}, set() if cords == 2 else {"task"})
 
 
 def test_refreshed_task_resolves_the_replacement_statement() -> None:
@@ -456,6 +469,44 @@ def test_unchanged_oracle_link_needs_a_declared_renewal(declared: bool) -> None:
         rejected=int(not declared),
         missing_oracle=None if declared else _reference(renewed),
     )
+
+
+@pytest.mark.parametrize(("cords", "credit"), [(2, 1), (3, 0)])
+def test_reloading_only_the_plan_preserves_credit_for_unchanged_intent(
+    cords: int, credit: int
+) -> None:
+    # Here the artifact retains the typed predecessor and the link is deserialized.
+    held = _TypedCitation.from_dict(_reference(_fold(0, 2)).to_dict())
+    product = _fold(1, cords, held)
+    phases = _phases(product)
+    link = OracleLink(held, _reference(phases[2]))
+    bundle = _plan(phases, oracle_links=(link,))
+    reloaded = BuildPlan.from_dict(bundle.plan.body())
+    _check_coverage(
+        replace(bundle, plan=reloaded),
+        links=credit,
+        covered=credit,
+        rejected=1 - credit,
+        missing_oracle=None if credit else _reference(product),
+    )
+
+
+def test_predecessor_fields_must_match_in_one_declaration() -> None:
+    """Dropping any signed field would let one of these near matches renew the citation."""
+    old = _reference(_fold(0, 2))
+    held = _TypedCitation.from_dict(old.to_dict())
+    product = _fold(
+        2,
+        2,
+        replace(old, artifact_id="other-sheet"),
+        replace(old, artifact_digest=_fold(1, 2).content_digest),
+        replace(old, item_id="other-fold"),
+        replace(old, intent_digest=_reference(_fold(1, 3)).intent_digest),
+    )
+    _check(product, {"task": held, "current": _reference(product)}, {"task"})
+    phases = _phases(product)
+    bundle = _plan(phases, oracle_links=(OracleLink(held, _reference(phases[2])),))
+    _check_coverage(bundle, links=0, covered=0, rejected=1, missing_oracle=_reference(product))
 
 
 @pytest.mark.parametrize("phase", [PHASE_PRODUCT_SPECIFICATION, PHASE_ARCHITECTURE])
