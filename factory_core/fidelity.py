@@ -313,7 +313,10 @@ def render(
     id_counts = Counter(d.deliverable_id for d in enumerated)
     duplicate_ids = sorted(key for key, count in id_counts.items() if count > 1)
     if duplicate_ids:
-        raise FidelityError(f"duplicate deliverable IDs in enumeration: {duplicate_ids!r}")
+        raise FidelityError(
+            f"duplicate deliverable IDs in enumeration: {duplicate_ids!r}. "
+            "A retry is safe but will fail until each deliverable has a unique ID."
+        )
 
     attributed = list(attributions)
     reported = list(assessments)
