@@ -467,17 +467,22 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
     if not plan.steps:
         issues.append("build-plan-steps-empty")
     declared_ids = {step.step_id.strip() for step in plan.steps} - {""}
+    selected_digests = {
+        pattern_id: patterns[pattern_id].content_digest
+        for pattern_id in {step.pattern_id for step in plan.steps}
+        if pattern_id in patterns
+    }
     dependencies: dict[str, tuple[str, ...]] = {}
     # A normalized ID is verified only if every declaration binds correctly.
     invalid_bindings: set[str] = set()
     binding_issues: set[str] = set()
     for step in plan.steps:
         step_id = step.step_id.strip()
-        selected_pattern = patterns.get(step.pattern_id)
-        if selected_pattern is None:
+        expected_digest = selected_digests.get(step.pattern_id)
+        if expected_digest is None:
             binding_issues.add(f"build-step-pattern-unknown:{step_id}:{step.pattern_id}")
             invalid_bindings.add(step_id)
-        elif step.pattern_digest != selected_pattern.content_digest:
+        elif step.pattern_digest != expected_digest:
             binding_issues.add(f"build-step-pattern-digest-mismatch:{step_id}")
             invalid_bindings.add(step_id)
         if not step_id:
