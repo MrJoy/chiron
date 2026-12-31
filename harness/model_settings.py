@@ -103,7 +103,6 @@ def selection_with_origin(
 ) -> tuple[dict[str, str], dict[str, tuple[str, bool]]]:
     """Evaluate the same layers used by startup, retaining only selected field provenance."""
     env = os.environ if environ is None else environ
-    explicit = explicit or {}
     chosen = dict(DEFAULTS[role])
     origins = {field: ("shipped-default", False) for field in FIELDS}
     for origin, layer in (
@@ -113,7 +112,7 @@ def selection_with_origin(
             for field in FIELDS
             if f"FACTORY_{role.upper()}_{field.upper()}" in env
         }),
-        ("explicit-run", explicit),
+        ("explicit-run", explicit or {}),
     ):
         # Clear only inherited values, at each precedence boundary. An explicit
         # agent cannot inherit a different CLI's model or reasoning flags.
@@ -123,14 +122,14 @@ def selection_with_origin(
         chosen.update(layer)
         origins.update({field: (origin, False) for field in layer})
 
-    # This model belongs to Ollama even when --agent selected it. An empty
-    # --model or FACTORY_VALIDATOR_MODEL deliberately clears the choice.
+    # A switch to Ollama discards the previous agent's model. A surviving
+    # --model or FACTORY_VALIDATOR_MODEL wins even when deliberately empty.
+    model_origin, reset_by_agent = origins["model"]
     if (
         role == "validator"
         and chosen["agent"] == "ollama"
-        and "model" not in explicit
-        and "FACTORY_VALIDATOR_MODEL" not in env
         and "FACTORY_VALIDATOR_OLLAMA_MODEL" in env
+        and (reset_by_agent or model_origin in {"local-config", "shipped-default"})
     ):
         chosen["model"] = env["FACTORY_VALIDATOR_OLLAMA_MODEL"]
         origins["model"] = ("environment", False)
