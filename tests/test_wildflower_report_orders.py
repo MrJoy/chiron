@@ -72,7 +72,20 @@ def report(home, capture=None):
     return titles
 
 
-@pytest.mark.parametrize("task", [FENCED, INLINE, TILDE], ids=["backticks", "inline", "tilde"])
+@pytest.mark.parametrize(
+    "task",
+    [
+        pytest.param(FENCED, id="backticks"),
+        pytest.param(INLINE, id="inline"),
+        pytest.param(TILDE, id="tilde"),
+        pytest.param("Meadow\n<span>\n# Ridge\n</span>", id="span-after-prose"),
+        pytest.param("Meadow\n<span>\n" + FENCED, id="span-before-fence"),
+        pytest.param("Meadow\n<span>\n</span>\n# Ridge", id="closed-span"),
+        pytest.param("<div>\n# Plot\n</div>\n\n# Ridge", id="block-html"),
+        pytest.param("<div>\n```\n</div>\n\n# Ridge", id="literal-fence-in-html"),
+        pytest.param("- ```\n  # Plot\n  ```\n# Ridge", id="list-fence"),
+    ],
+)
 def test_cli_reopens_first_real_heading(tmp_path, task):
     """A fresh process reading identical bytes must still select Ridge over Plot."""
     live, fresh = tmp_path / "live", tmp_path / "fresh"
@@ -90,10 +103,11 @@ def test_cli_reopens_first_real_heading(tmp_path, task):
     [
         (" \n\t", None),
         ("Meadow\nBrook", "Meadow"),
+        ("Meadow\n```\n# Plot\n```", "Meadow"),
         ("# " + "草" * 201, "草" * 200),
         ("Intro\n## Summit\n# Brook", "Summit"),
     ],
-    ids=["blank", "plain", "limit", "first-heading"],
+    ids=["blank", "plain", "only-fenced-heading", "limit", "first-heading"],
 )
 def test_cli_task_controls(tmp_path, task, title):
     """A blank task must be diagnosed locally and readable titles must retain their limits."""
