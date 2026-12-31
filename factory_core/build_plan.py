@@ -26,6 +26,7 @@ from factory_core.provenance import (
     PhaseArtifact,
     ProvenanceBundle,
     ProvenanceClaim,
+    ResolvedClaim,
     verify_intent_provenance,
 )
 
@@ -178,11 +179,7 @@ class BuildStep:
             "intent_backreferences": [item.to_dict() for item in self.intent_backreferences],
             "depends_on": list(self.depends_on),
             **({"delivers_verbs": sorted(self.delivers_verbs)} if self.delivers_verbs else {}),
-            **(
-                {"promises_probes": sorted(self.promises_probes)}
-                if self.promises_probes
-                else {}
-            ),
+            **({"promises_probes": sorted(self.promises_probes)} if self.promises_probes else {}),
         }
 
     @classmethod
@@ -390,6 +387,24 @@ def _claims(plan: BuildPlan) -> tuple[ProvenanceClaim, ...]:
     return tuple(claims)
 
 
+def _canonicalize(
+    claims: tuple[ProvenanceClaim, ...], resolved_claims: tuple[ResolvedClaim, ...]
+) -> dict[IntentBackreference, IntentBackreference]:
+    """Index successful resolutions by citation so rejected claims cannot supply coverage."""
+    cited = {
+        claim.claim_id: claim.backreference for claim in claims if claim.backreference is not None
+    }
+    return {
+        cited[claim.claim_id]: IntentBackreference(
+            artifact_id=claim.artifact_id,
+            artifact_digest=claim.artifact_digest,
+            item_id=claim.item_id,
+            intent_digest=claim.intent_digest,
+        )
+        for claim in resolved_claims
+    }
+
+
 def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
     """Verify completeness and freshness without granting the IR authority of its own."""
 
@@ -451,15 +466,14 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
         if artifact.phase in REQUIRED_PHASES and artifact.phase not in artifacts:
             artifacts[artifact.phase] = artifact
             current_phase_digests[artifact.phase] = artifact.content_digest
-    # Phase 3 change 4: the blanket phase-map equality is replaced by per-edge
-    # supersedes resolution (verify_intent_provenance + _canonicalize below) —
-    # a re-signed artifact whose items declare their unchanged predecessors keeps
-    # derived work alive per edge; nothing here compares whole maps any more.
+    # The verifier checks each citation because an amendment may preserve only
+    # some of the items in an earlier artifact.
     if set(plan.phase_artifact_digests) != set(REQUIRED_PHASES):
         issues.append("build-plan-phase-set-incomplete")
+    claims = _claims(plan)
     provenance_report = verify_intent_provenance(
         bundle.provenance.artifacts,
-        _claims(plan),
+        claims,
         bundle.provenance.trusted_artifact_digests,
     )
     issues.extend(f"build-plan-provenance:{item}" for item in provenance_report.issues)
@@ -522,41 +536,13 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
             upstream.update(references)
         elif phase == PHASE_OPERATIONAL_MATURITY:
             operational.update(references)
-    # Per-edge supersedes canonicalization (Phase 3 change 4, new host code):
-    # a stale reference maps to its current item ONLY via the exact declared
-    # prior-authority quadruple in the current item's signed supersedes set.
-    current_items: dict[tuple[str, str], tuple[Any, Any]] = {}
-    for phase_artifact in artifacts.values():
-        for item in phase_artifact.items:
-            current_items[(phase_artifact.artifact_id, item.item_id)] = (
-                phase_artifact,
-                item,
-            )
 
-    def _canonicalize(reference: IntentBackreference) -> IntentBackreference:
-        located = current_items.get((reference.artifact_id, reference.item_id))
-        if located is None:
-            return reference
-        phase_artifact, item = located
-        if reference.artifact_digest == phase_artifact.content_digest:
-            return reference
-        for superseded in item.supersedes:
-            if (
-                superseded.artifact_id == reference.artifact_id
-                and superseded.artifact_digest == reference.artifact_digest
-                and superseded.item_id == reference.item_id
-                and superseded.intent_digest == reference.intent_digest
-            ):
-                return phase_artifact.backreference(item)
-        return reference
-
+    canonical = _canonicalize(claims, provenance_report.resolved_claims)
     implemented = {
-        canonical
+        canonical[reference]
         for step in plan.steps
-        for canonical in (
-            _canonicalize(reference) for reference in step.intent_backreferences
-        )
-        if canonical in upstream
+        for reference in step.intent_backreferences
+        if reference in canonical
     }
     for missing in sorted(upstream - implemented, key=lambda row: (row.artifact_id, row.item_id)):
         issues.append(
@@ -570,17 +556,21 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
     if not plan.oracle_links:
         issues.append("build-plan-oracle-links-empty")
     for link in plan.oracle_links:
-        pair = (_canonicalize(link.expectation), _canonicalize(link.oracle))
+        # Keep unresolved citations distinct when checking for duplicate pairs.
+        pair = (
+            canonical.get(link.expectation, link.expectation),
+            canonical.get(link.oracle, link.oracle),
+        )
         if pair in pairs:
             issues.append("build-plan-oracle-link-duplicate")
             continue
         pairs.add(pair)
         canonical_expectation, canonical_oracle = pair
         valid = True
-        if canonical_expectation not in upstream:
+        if link.expectation not in canonical or canonical_expectation not in upstream:
             issues.append("build-plan-oracle-expectation-not-upstream")
             valid = False
-        if canonical_oracle not in operational:
+        if link.oracle not in canonical or canonical_oracle not in operational:
             issues.append("build-plan-oracle-not-operational")
             valid = False
         if valid:

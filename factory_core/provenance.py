@@ -11,10 +11,9 @@ it. This module implements the deterministic part of that rule:
 * a missing phase, untrusted artifact, unresolved item, or mismatched digest is reported as an
   unsatisfied control.
 
-Binding the artifact digest as well as the item digest is deliberate. An approved amendment
-creates a new artifact address and invalidates every downstream plan, test, control, and
-evidence reference derived from the old version even when an individual sentence did not
-change.
+An amendment changes the artifact digest. A prior reference survives only if the current
+item explicitly lists that exact reference in ``supersedes`` and its intent digest still
+matches the cited statement.
 
 This deliberately does **not** decide semantic equivalence. A digest cannot determine whether
 two paraphrases mean the same thing, and pretending otherwise would launder an agent judgment
@@ -128,8 +127,8 @@ class IntentBackreference:
 
     ``artifact_digest`` freezes the whole signed phase artifact for the run.
     ``intent_digest`` prevents a stable item id from being replayed after its canonical
-    statement changes. Both are required: the first invalidates all derived work on any
-    amendment; the second binds the exact authorizing line.
+    statement changes. A declared predecessor can carry a reference across an artifact
+    revision only while the cited intent stays the same.
     """
 
     artifact_id: str
@@ -191,9 +190,7 @@ class IntentItem:
             canonical_statement=str(raw.get("canonical_statement", "")),
             supersedes=tuple(
                 IntentBackreference.from_dict(reference)
-                for reference in (
-                    raw_supersedes if isinstance(raw_supersedes, Sequence) else ()
-                )
+                for reference in (raw_supersedes if isinstance(raw_supersedes, Sequence) else ())
                 if isinstance(reference, Mapping)
             ),
         )
@@ -541,48 +538,16 @@ def verify_intent_provenance(
         if ref.artifact_id not in artifact_index:
             issues.append(f"artifact-unresolved:{claim_id}:{ref.artifact_id}")
             continue
-        resolved_artifact = artifact_index[ref.artifact_id]
-        if (
-            not _is_digest(ref.artifact_digest)
-            or ref.artifact_digest != resolved_artifact.content_digest
-        ):
-            # Phase 3 change 4 — per-edge supersedes resolution, NEW HOST CODE,
-            # labeled as such: a stale backreference resolves to the current item
-            # ONLY when the exact prior authority quadruple
-            # (artifact_id, old artifact_digest, item_id, old intent_digest) is
-            # DECLARED in the current item's signed supersedes set. A re-signed
-            # artifact whose items declare their unchanged predecessors keeps
-            # derived work alive; an item whose canonical statement actually
-            # changed cannot declare its old self and so still drifts the plan.
-            stale_item = item_index.get((ref.artifact_id, ref.item_id))
-            if (
-                stale_item is None
-                or not _is_digest(ref.artifact_digest)
-                or not any(
-                    superseded.artifact_id == ref.artifact_id
-                    and superseded.artifact_digest == ref.artifact_digest
-                    and superseded.item_id == ref.item_id
-                    and superseded.intent_digest == ref.intent_digest
-                    for superseded in stale_item.supersedes
-                )
-            ):
-                issues.append(
-                    f"backreference-artifact-digest-mismatch:{claim_id}:{ref.artifact_id}"
-                )
-                continue
-            resolved.append(
-                ResolvedClaim(
-                    claim_id=claim_id,
-                    kind=claim.kind,
-                    artifact_id=ref.artifact_id,
-                    artifact_digest=resolved_artifact.content_digest,
-                    item_id=ref.item_id,
-                    intent_digest=stale_item.intent_digest,
-                    canonical_statement=stale_item.canonical_statement,
-                )
-            )
-            continue
+        artifact_digest = artifact_index[ref.artifact_id].content_digest
         resolved_item = item_index.get((ref.artifact_id, ref.item_id))
+        # An exact predecessor permits a new artifact digest only. Every citation
+        # must still match the current item's intent below.
+        if not _is_digest(ref.artifact_digest) or (
+            ref.artifact_digest != artifact_digest
+            and (resolved_item is None or ref not in resolved_item.supersedes)
+        ):
+            issues.append(f"backreference-artifact-digest-mismatch:{claim_id}:{ref.artifact_id}")
+            continue
         if resolved_item is None:
             issues.append(f"item-unresolved:{claim_id}:{ref.artifact_id}:{ref.item_id}")
             continue
@@ -595,7 +560,7 @@ def verify_intent_provenance(
                 claim_id=claim_id,
                 kind=claim.kind,
                 artifact_id=ref.artifact_id,
-                artifact_digest=resolved_artifact.content_digest,
+                artifact_digest=artifact_digest,
                 item_id=ref.item_id,
                 intent_digest=expected_digest,
                 canonical_statement=resolved_item.canonical_statement,
