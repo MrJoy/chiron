@@ -63,6 +63,12 @@ class ChecklistItemResult:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> ChecklistItemResult:
+        """Read the observed boolean without coercing other values into passing evidence."""
+
+        passed = raw.get("passed")
+        if not isinstance(passed, bool):
+            raise ValueError("checklist item 'passed' must be a boolean")
+
         recorded_at_raw = raw.get("recorded_at", 0)
         try:
             recorded_at = int(recorded_at_raw)
@@ -71,7 +77,7 @@ class ChecklistItemResult:
         evidence_raw = raw.get("evidence")
         return cls(
             id=str(raw.get("id", "")),
-            passed=bool(raw.get("passed", False)),
+            passed=passed,
             detail=str(raw.get("detail", "")),
             recorded_at=recorded_at,
             evidence=EvidenceIntegrity.from_dict(
