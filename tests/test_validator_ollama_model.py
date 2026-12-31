@@ -88,8 +88,14 @@ def test_dedicated_model_cannot_replace_a_choice_or_clear(
 
 @pytest.mark.parametrize(
     "agent_in_env, dedicated",
-    [(True, "namespace/fixture.v2:tiny-1"), (False, "fixture:small"), (False, "")],
-    ids=["env-agent", "configured-agent", "clear-configured-model"],
+    [
+        (True, "namespace/fixture.v2:tiny-1"),
+        (False, "fixture:small"),
+        (False, ""),
+        # The environment owns the choice even if its value matches the local default.
+        (False, "local:default"),
+    ],
+    ids=["env-agent", "configured-agent", "clear-configured-model", "same-tag-new-origin"],
 )
 def test_environment_choice_beats_a_local_ollama_default(
     validator_env, tmp_path, agent_in_env, dedicated
@@ -210,3 +216,28 @@ def test_route_status_reports_selection_and_refusals_without_launching(
         assert field["redacted"] is False
         assert route["executable"]["name"] == "ollama"
         assert route["executable"]["path"] == (str(tmp_path / "ollama") if executable else None)
+
+
+@pytest.mark.parametrize("dedicated, reset", [(None, True), ("", False)], ids=["absent", "clear"])
+def test_route_status_distinguishes_agent_reset_from_intentional_clear(
+    validator_env, tmp_path, dedicated, reset
+):
+    # README.md:111,132. Switching from the default Codex resets the model.
+    # An explicitly empty Ollama choice has the same value but supersedes that reset.
+    if dedicated is None:
+        del validator_env["FACTORY_VALIDATOR_OLLAMA_MODEL"]
+    else:
+        validator_env["FACTORY_VALIDATOR_OLLAMA_MODEL"] = dedicated
+    chosen, origins = selection_with_origin("validator", environ=validator_env)
+    assert chosen["model"] == resolve("validator", environ=validator_env)["model"] == ""
+    assert origins["model"] == ("environment", reset)
+
+    args = ("-m", "factory_runtime.cli", "route-status", "--json", "--role", "validator")
+    result = run_cli(tmp_path, validator_env, *args)
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    (route,) = json.loads(result.stdout)["routes"]
+    assert route["reason"] == "invalid-selection"
+    field = route["selection"]["model"]
+    assert field["value"] == ""
+    assert field["origin"] == "environment"
+    assert field["reset_by_agent"] is reset
