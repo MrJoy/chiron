@@ -373,7 +373,7 @@ def _html_end(line: str, in_paragraph: bool) -> re.Pattern[str] | None:
     if raw := re.match(r"<(pre|script|style|textarea)(?=[ >]|$)", tag, re.I):
         return re.compile(rf"</{raw[1]}>", re.I)
     # A tag followed by prose can be a placeholder in the task.
-    block = re.fullmatch(r"<([a-zA-Z][\w-]*)(?: [^<>]*)?>", tag)
+    block = re.fullmatch(r"<([a-zA-Z][a-zA-Z0-9-]*)(?: [^<>]*)?>", tag)
     if not block or tag.endswith("/>"):
         return None
     name = block[1].lower()
