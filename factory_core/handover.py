@@ -62,6 +62,16 @@ def _labels(value: Any) -> tuple[str, ...]:
     )
 
 
+def _preconditions(value: Any) -> tuple[str, ...]:
+    """Evidence binds the exact text and number of occurrences of each precondition."""
+    if value is None:
+        return ()
+    items = tuple(value) if isinstance(value, (list, tuple, set, frozenset)) else (value,)
+    if not all(isinstance(item, str) for item in items):
+        raise HandoverError("preconditions_for_next must contain only strings")
+    return items
+
+
 @dataclass(frozen=True)
 class HandoverScope:
     """The explicit scope boundary a completion claim is true within.
@@ -164,7 +174,7 @@ class Handover:
             scope=HandoverScope.from_dict(scope_raw),
             ledger_position=position,
             evidence_digests=tuple(str(d) for d in raw.get("evidence_digests", ()) or ()),
-            preconditions_for_next=_labels(raw.get("preconditions_for_next")),
+            preconditions_for_next=_preconditions(raw.get("preconditions_for_next")),
             retracts=bool(raw.get("retracts", False)),
             forcing_event_digest=str(raw.get("forcing_event_digest", "")),
             evidence=EvidenceIntegrity.from_dict(
