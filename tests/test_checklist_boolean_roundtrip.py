@@ -38,14 +38,30 @@ def _serialized(item_id: str, passed: bool, recorded_at: int = 1, detail: str = 
     return raw
 
 
-def _assert_rejected(raw: dict) -> None:
+def _assert_invalid_display(displayed: dict, item_id: str) -> None:
+    assert displayed["required_item_ids"] == [item_id]
+    assert displayed["satisfied"] is False
+    assert displayed["satisfied_item_ids"] == []
+    assert displayed["integrity_issues"]
+
+
+def _assert_malformed(raw: dict) -> None:
+    """U-chiron-2716-1 allows explicit rejection or a visible integrity issue."""
+    item_id = raw["id"]
     try:
         result = ChecklistItemResult.from_dict(raw)
-    except ValueError as error:
-        assert str(error) == "checklist item 'passed' must be a boolean"
-    else:
-        report = verify_checklist((raw["id"],), (result,), SUBJECT)
-        pytest.fail(f"Reader accepted malformed 'passed' and produced {report.to_dict()}")
+    except (TypeError, ValueError) as error:
+        # Only the observation changed. The ticket leaves the diagnostic wording open.
+        assert str(error).strip()
+        return
+
+    report = verify_checklist((item_id,), (result,), SUBJECT)
+    assert report.satisfied is False
+    assert report.satisfied_item_ids == ()
+    assert report.integrity_issues
+    displayed = json.loads(json.dumps(report.to_dict()))
+    _assert_invalid_display(displayed, item_id)
+    assert displayed["integrity_issues"] == list(report.integrity_issues)
 
 
 def _read_boolean(raw: dict) -> ChecklistItemResult:
@@ -90,30 +106,31 @@ def _assert_report(
 
 
 def test_textual_false_cannot_reuse_passing_evidence() -> None:
-    """Changing only the outer flag must stop the read before it can credit reed/1."""
+    """Changing only the outer flag must prevent credit for reed/1."""
     original = _serialized(ITEM, True)
     changed = deepcopy(original)
     changed["passed"] = "false"
     _assert_report([original], credit=(ITEM,))
-    _assert_rejected(changed)
+    _assert_malformed(changed)
 
 
 @pytest.mark.parametrize(
     "value",
-    [None, 0, 1, -1, 0.0, 1.0, "", "true", "False", "0", [], [False], {}, {"ok": True}],
+    [None, 0, 1, -1, 0.0, 1.0, "", "true", "False", "0", "false\0", [], [False], {}, {"ok": True}],
     ids=json.dumps,
 )
-def test_other_non_boolean_values_are_rejected(value: object) -> None:
-    """Accepting truthy containers or numbers equal to booleans would bypass the rule."""
-    raw = _serialized(ITEM, True)
-    raw["passed"] = value
-    _assert_rejected(raw)
+def test_other_non_boolean_values_cannot_match_either_observation(value: object) -> None:
+    """Coercion can look like an integrity check when only the opposite evidence is tried."""
+    for passed in (True, False):
+        raw = _serialized(ITEM, passed)
+        raw["passed"] = value
+        _assert_malformed(json.loads(json.dumps(raw)))
 
 
 def test_missing_passed_cannot_default_to_an_observed_failure() -> None:
     raw = _serialized(ITEM, False)
     del raw["passed"]
-    _assert_rejected(raw)
+    _assert_malformed(raw)
 
 
 def test_missing_evidence_does_not_exempt_a_row_from_boolean_validation() -> None:
@@ -121,7 +138,7 @@ def test_missing_evidence_does_not_exempt_a_row_from_boolean_validation() -> Non
     raw["evidence"] = None
     _assert_report([raw], gaps=("checklist-item-evidence-missing:reed/1",))
     raw["passed"] = "false"
-    _assert_rejected(raw)
+    _assert_malformed(raw)
 
 
 def test_absent_required_item_still_reports_one_gap() -> None:
@@ -176,15 +193,21 @@ def test_reordered_updates_preserve_independent_results(seed: int) -> None:
         staged[failing] = deepcopy(correction)
         _assert_report(staged.values(), required=required, credit=required)
 
-    changed = deepcopy(originals[passing])
-    changed["passed"] = "false"
-    for source in (changed, changed, deepcopy(changed)):
-        _assert_rejected(source)
-    _assert_report([originals[passing]], required=(passing,), credit=(passing,))
+    for item_id, text in ((passing, "false"), (failing, "true"), (failing, "false")):
+        changed = deepcopy(originals[item_id])
+        changed["passed"] = text
+        for source in (changed, changed, deepcopy(changed)):
+            _assert_malformed(source)
+    _assert_report(
+        originals.values(),
+        required=required,
+        credit=(passing,),
+        failures=(f"checklist-item-failed:{failing}",),
+    )
 
 
-def test_promotion_gate_reports_malformed_input_without_writing_a_verdict(tmp_path: Path) -> None:
-    """A parse refusal must not leave even a blocking verdict for a caller to consume."""
+def test_promotion_gate_cannot_credit_a_malformed_required_item(tmp_path: Path) -> None:
+    """A parse refusal writes no verdict. A reported integrity issue must block promotion."""
     valid = _serialized(ITEM, True)
     changed = deepcopy(valid)
     changed["passed"] = "false"
@@ -192,12 +215,24 @@ def test_promotion_gate_reports_malformed_input_without_writing_a_verdict(tmp_pa
     for run, row in ((control, valid), (malformed, changed)):
         run.mkdir(parents=True)
         request = {"candidate_digest": SUBJECT, "gates": [row]}
-        inputs = {"request": request, "policy": {}, "profile": {}}
+        inputs = {"request": request, "policy": {}, "profile": {"required_gate_ids": [ITEM]}}
         (run / "promotion_inputs.json").write_text(json.dumps(inputs), encoding="utf-8")
 
-    # A readable request with no surfaces receives a normal blocking verdict.
-    assert render(control)["allowed"] is False
+    # With no surfaces promotion is blocked either way. Check the actual checklist credit.
+    baseline = render(control)
+    assert baseline["allowed"] is False
+    assert baseline["checklist"]["satisfied"] is True
+    assert baseline["checklist"]["satisfied_item_ids"] == [ITEM]
     assert json.loads((control / PROMOTION_VERDICT).read_text(encoding="utf-8"))["allowed"] is False
-    with pytest.raises(PromotionGateError, match="promotion-inputs-malformed"):
-        render(malformed)
-    assert not (malformed / PROMOTION_VERDICT).exists()
+    verdict_path = malformed / PROMOTION_VERDICT
+    try:
+        verdict = render(malformed)
+    except PromotionGateError as error:
+        assert "promotion-inputs-malformed" in str(error)
+        assert not verdict_path.exists()
+    else:
+        assert verdict["allowed"] is False
+        _assert_invalid_display(verdict["checklist"], ITEM)
+        persisted = json.loads(verdict_path.read_text(encoding="utf-8"))
+        assert persisted["allowed"] is False
+        _assert_invalid_display(persisted["checklist"], ITEM)
