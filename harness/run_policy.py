@@ -1,0 +1,258 @@
+"""Ask the operator's rules engine whether a run may start, and whether it may use Fast.
+
+The rules, and the program that judges them, belong to the operator. This module describes a
+start, asks, and holds the start to the answer; it reads no rule itself. ``[run_rules]`` in the
+operator's configuration names both:
+
+    [run_rules]
+    file = "/path/to/runs.yaml"
+    engine = "signet-eval"        # the default: found on PATH
+
+The engine is run as ``ENGINE judge --rules FILE`` with two questions on stdin, in the
+signet-judge/1 protocol: ``factory.run.start`` and ``factory.run.fast``. Both answers come
+from the same bytes, whose version and digest go into the start's record.
+
+The invariants:
+
+* Without ``[run_rules]`` nothing here applies, and nothing extra runs.
+* With it, a start needs an explicit "allow", and Fast is on only when a rule says so.
+* No usable answer is a refusal: an engine or a file that went missing is not permission.
+* Only a start is judged. A running session is never touched, and one that ended is restarted
+  on what it began with, so new rules cannot strand work.
+* A refusal names the rule, its version and its reason, and what to do about it.
+
+The facts are what this machine says about itself. They scope settings; they do not prove who
+somebody is, and whoever can edit the operator's files can edit the rules.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import importlib
+import json
+import os
+import pwd
+import re
+import shutil
+import socket
+import subprocess
+import sys
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+model_settings = importlib.import_module(
+    "harness.model_settings" if __package__ else "model_settings")
+
+SCHEMA = "factory-run-policy/1"
+PROTOCOL = "signet-judge/1"
+START, FAST = "factory.run.start", "factory.run.fast"
+REFUSED = 77
+TIMEOUT = 10
+# What a start is known by. Launchers pass a function that finds it, called only when rules
+# are configured: a machine without them runs nothing extra.
+Facts = Mapping[str, Any]
+
+
+class PolicyRefusal(ValueError):
+    """A start the rules do not allow, with the way on."""
+
+    def __init__(self, message: str, remediation: str) -> None:
+        super().__init__(message)
+        self.remediation = remediation
+
+    def __str__(self) -> str:
+        return f"{self.args[0]}; {self.remediation}"
+
+
+class NoAnswer(ValueError):
+    """The engine gave nothing this module can act on."""
+
+
+@dataclass(frozen=True)
+class Decision:
+    """What was settled for one start. ``fast`` is "" when no rules are configured."""
+
+    fast: str = ""
+    version: int | None = None
+    digest: str = ""
+    rules: tuple[str, ...] = ()
+    warning: str = ""
+
+    def record(self) -> dict[str, Any]:
+        return {"schema_version": SCHEMA, "version": self.version, "digest": self.digest or None,
+                "fast": self.fast or None, "rules": list(self.rules),
+                "warning": self.warning or None}
+
+
+def _git(arguments: list[str], environ: Mapping[str, str]) -> str:
+    """One configuration value. Reading configuration runs nothing the repository names."""
+
+    env = {key: environ[key] for key in ("HOME", "PATH", "XDG_CONFIG_HOME") if key in environ}
+    try:
+        result = subprocess.run(["git", *arguments], capture_output=True, text=True, timeout=10,
+                                env=env, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def facts(*, run: str, repository: Path | None, role: str, agent: str, model: str,
+          effort: str, environ: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Every fact a rule may use, always all of them: one that is not known is empty."""
+
+    env = os.environ if environ is None else environ
+    try:
+        person = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        person = ""
+    project = ""
+    if repository is not None:
+        origin = _git(["-C", str(repository), "config", "--local", "--get", "remote.origin.url"],
+                      env)
+        named = re.search(r"([^/:\s]+)/([^/:\s]+?)(?:\.git)?/?$", origin)
+        project = f"{named[1]}/{named[2]}" if named else repository.name
+    return {
+        "project": project, "person": person,
+        "email": _git(["config", "--global", "--get", "user.email"], env),
+        "run": run, "machine": socket.gethostname().split(".", 1)[0], "role": role,
+        # One provider under two spellings is one agent to a rule.
+        "agent": "codex" if agent == "codex-interactive" else agent,
+        "model": model, "effort": effort,
+        # 20300131, so that a rule can end on a day: param_lt(day, 20300201).
+        "day": int(dt.date.today().strftime("%Y%m%d")),
+    }
+
+
+def _ask(settings: Mapping[str, str], known: Facts, environ: Mapping[str, str]) -> dict[str, Any]:
+    named = settings.get("engine", "signet-eval")
+    engine = shutil.which(os.path.expanduser(named), path=environ.get("PATH"))
+    if engine is None:
+        raise NoAnswer(f"the rules engine {named!r} is not installed here")
+    question = json.dumps({"calls": [{"tool_name": name, "tool_input": dict(known)}
+                                     for name in (START, FAST)]})
+    try:
+        result = subprocess.run(
+            [engine, "judge", "--rules", os.path.expanduser(settings["file"])], input=question,
+            capture_output=True, text=True, timeout=TIMEOUT, check=False)
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as error:
+        raise NoAnswer(f"the rules engine did not answer ({type(error).__name__})") from error
+    if result.returncode:
+        why = " ".join(result.stderr.split())[:400]
+        raise NoAnswer(why or f"the rules engine stopped with exit code {result.returncode}")
+    try:
+        reply = json.loads(result.stdout)
+        if reply["schema"] != PROTOCOL:
+            raise ValueError
+        start, fast = reply["answers"]
+        answers = {}
+        for name, answer in ((START, start), (FAST, fast)):
+            if answer["tool_name"] != name or answer["decision"] not in ("allow", "deny", "ask"):
+                raise ValueError
+            answers[name] = (answer["decision"], str(answer["rule"] or ""),
+                             str(answer["reason"] or "no reason given"))
+        return {"version": int(reply["rules"]["version"]),
+                "digest": "sha256:" + str(reply["rules"]["sha256"]), "answers": answers}
+    except (ValueError, KeyError, TypeError) as error:
+        raise NoAnswer("the rules engine answered in a form this Factory does not know"
+                       ) from error
+
+
+def decide(find: Callable[[], Facts], *, resume: bool = False,
+           environ: Mapping[str, str] | None = None) -> Decision:
+    """Judge one start, or raise PolicyRefusal. ``resume`` restarts what was already allowed."""
+
+    env = os.environ if environ is None else environ
+    settings = model_settings.configuration(env).get("run_rules")
+    if settings is None:
+        return Decision()
+    known = find()
+    try:
+        reply = _ask(settings, known, env)
+    except NoAnswer as error:
+        if resume:
+            return Decision(fast="off", warning=str(error))
+        raise PolicyRefusal(
+            f"the run rules gave no answer, so nothing starts: {error}",
+            f"put {settings['file']} and its engine right, or remove [run_rules] to start "
+            "without rules",
+        ) from error
+    decision, rule, reason = reply["answers"][START]
+    if decision != "allow" and not resume:
+        by = f"rule {rule!r}" if rule else "their default"
+        raise PolicyRefusal(
+            f"run rules v{reply['version']} refuse {known['role'] or 'this'} on "
+            f"{known['model'] or 'its default model'} for {known['project'] or known['run']} "
+            f"({by}: {reason})",
+            f"change what you start, or have whoever keeps {settings['file']} allow it",
+        )
+    fast, fast_rule, _ = reply["answers"][FAST]
+    return Decision(
+        # Fast costs more, so a default is not enough: a rule has to allow it.
+        "on" if fast == "allow" and fast_rule else "off",
+        reply["version"], reply["digest"], tuple(name for name in (rule, fast_rule) if name),
+    )
+
+
+def codex_arguments(fast: str) -> list[str]:
+    """Codex's own settings for ``fast``, given last so no configuration file outranks them.
+
+    The feature switch gates the paid tier; the tier itself is pinned too, because an
+    operator's file may name one that the switch does not cover."""
+
+    if fast == "off":
+        return ["-c", "features.fast_mode=false", "-c", "service_tier=default"]
+    if fast == "on":
+        return ["-c", "features.fast_mode=true", "-c", "service_tier=fast"]
+    return []
+
+
+def claude_environment(fast: str) -> dict[str, str]:
+    return {"CLAUDE_CODE_DISABLE_FAST_MODE": "1"} if fast == "off" else {}
+
+
+def repository(runs: str, run: str) -> Path | None:
+    """The repository a run's own record names."""
+
+    try:
+        document = json.loads((Path(runs) / run / "harness.json").read_text(encoding="utf-8"))
+        return Path(document["repository"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Two lines for a launcher: Fast and the record, or the refusal and the way on."""
+
+    parser = argparse.ArgumentParser(prog="run_policy.py", description=__doc__.splitlines()[0])
+    parser.add_argument("--runs", required=True)
+    parser.add_argument("--run", required=True)
+    for field in ("role", "agent", "model", "effort"):
+        parser.add_argument(f"--{field}", default="")
+    parser.add_argument("--resume", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        decision = decide(
+            lambda: facts(run=args.run, repository=repository(args.runs, args.run),
+                          role=args.role, agent=args.agent, model=args.model,
+                          effort=args.effort),
+            resume=args.resume,
+        )
+    except PolicyRefusal as refusal:
+        print("\n".join(" ".join(part.split()) for part in (refusal.args[0], refusal.remediation)))
+        return REFUSED
+    except (OSError, ValueError) as error:
+        print(f"the operator's configuration cannot be read: {' '.join(str(error).split())}\n"
+              "put it right and start again")
+        return REFUSED
+    if decision.warning:
+        print(f"run-policy: warning: {decision.warning}", file=sys.stderr)
+    print(f"{decision.fast or 'none'}\n"
+          f"{json.dumps(decision.record(), sort_keys=True, separators=(',', ':'))}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

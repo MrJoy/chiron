@@ -1,0 +1,83 @@
+# Run rules
+
+An operator can hold every run on a machine to rules: which models may start, how much effort
+they may use, and who may use Fast mode. Factory does not judge the rules. It asks a rules
+engine before each start, obeys the answer and records which rules it was given.
+
+## Turn it on
+
+Name a rules file in `~/.config/factory/config.toml` (or `FACTORY_CONFIG`):
+
+```toml
+[run_rules]
+file = "/path/to/runs.yaml"
+engine = "signet-eval"      # optional; a name on PATH, or a path
+```
+
+Without this section nothing applies and nothing extra runs. The engine is
+[Signet Eval](https://github.com/wandercom/signet-eval), in a version that has `judge`. That
+mode reads only the named file, so a Signet policy already on the machine is neither used nor
+changed.
+
+## Write the rules
+
+```yaml
+version: 1                  # raise it with each change
+default_action: ALLOW
+rules:                      # the first match wins
+  - name: no_big_models_on_docs
+    tool_pattern: '^factory\.run\.start$'
+    conditions: ["param_eq(project, 'acme/docs')", "matches(model, '^big-')"]
+    action: DENY
+    reason: Documentation does not need the largest models
+    alternative: leave the model out, or name small-1
+
+  - name: launch_week_fast
+    tool_pattern: '^factory\.run\.fast$'
+    conditions: ["param_eq(project, 'acme/web')", "param_lt(day, 20300201)"]
+    action: ALLOW
+    reason: Launch week, until the end of January
+```
+
+Factory asks two questions about each start:
+
+| Question | An allow | Anything else |
+|---|---|---|
+| `factory.run.start` | the session starts | it is refused, with the rule, its reason and the way on |
+| `factory.run.fast` | Fast is on, when a rule allows it | Fast is off, and the session starts |
+
+Fast costs more, so `default_action: ALLOW` does not turn it on: a rule has to. Fast is set for
+Codex. Claude Code has only a switch to turn it off, which is used when Fast is off. Other
+agents have no such setting, or choose it by the model's name, which a start rule can refuse.
+
+Every question carries all of these facts, and one that is not known is empty:
+
+| Fact | What it is |
+|---|---|
+| `project` | `owner/name` from the repository's `origin`, or its folder's name |
+| `person`, `email` | the account's login name, and Git's global `user.email` |
+| `run` | the run's name |
+| `machine` | the host's name, up to the first dot |
+| `role` | `validator`, `orchestrator`, `coder` or `tester` |
+| `agent` | `codex`, `claude`, `cursor-agent` and so on |
+| `model`, `effort` | what was selected; empty when the agent's own default applies |
+| `day` | today as a number, 20300131, so that a rule can end |
+
+An empty `model` means the agent chooses. A cap that must hold should refuse an empty one too.
+A configuration that rules require goes in the role defaults in the same file; a rule can then
+refuse everything else and name it as the `alternative`.
+
+## What is certain
+
+- **One set of rules per start.** Both answers come from the same bytes. Their version and
+  SHA-256 are kept in the lane's launch record, or in the run's `run-policy.jsonl` for the
+  Validator and Orchestrator. A later change to the file does not change what a run started on.
+- **No answer is not a yes.** If the engine is missing or cannot understand the rules, nothing
+  new starts, and the refusal says what to put right.
+- **Nothing underway is stranded.** A running session is never touched. One that ended comes
+  back on the selection it began with, whatever the rules say now; only Fast is settled again.
+- **The facts are the machine's own word.** Rules scope settings and catch mistakes. They do not
+  prove who somebody is, and whoever can edit the configuration can edit the rules.
+
+Share one file across machines the way any configuration is shared. Its history belongs in the
+repository it comes from.

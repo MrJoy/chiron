@@ -41,7 +41,7 @@ def configuration(env: Mapping[str, str]) -> dict:
     if path.exists() or "FACTORY_CONFIG" in env:
         with path.open("rb") as stream:
             config = tomllib.load(stream)
-        unknown = config.keys() - {"roles", "system_one"}
+        unknown = config.keys() - {"roles", "system_one", "run_rules"}
         roles = config.get("roles", {})
         if unknown or not isinstance(roles, dict) or roles.keys() - set(ROLES):
             raise ValueError(f"invalid role defaults in {path}")
@@ -54,6 +54,11 @@ def configuration(env: Mapping[str, str]) -> dict:
         if (not isinstance(screen, dict) or screen.keys() - {"profile"}
                 or ("profile" in screen and not isinstance(screen["profile"], bool))):
             raise ValueError(f"invalid System One settings in {path}")
+        rules = config.get("run_rules")
+        if rules is not None and (
+                not isinstance(rules, dict) or not {"file"} <= rules.keys() <= {"file", "engine"}
+                or any(not isinstance(v, str) or not v.strip() for v in rules.values())):
+            raise ValueError(f"[run_rules] needs a file and may name an engine in {path}")
         return config
     return {}
 

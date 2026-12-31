@@ -20,10 +20,11 @@ import shlex
 import stat
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from io import BufferedReader
 from pathlib import Path
 from subprocess import CompletedProcess
+from types import ModuleType
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, cast
 
 if TYPE_CHECKING:
@@ -40,6 +41,7 @@ dash_status = (importlib.import_module("harness.dash_status") if __package__
                else importlib.import_module("dash_status"))
 
 SCHEMA = "factory-harness/3"
+POLICY_LOG = "run-policy.jsonl"
 
 
 def _dash_requested() -> bool:
@@ -856,8 +858,10 @@ def agy_seat_support(executable: str | None, root: Path) -> str:
 
 
 def resident_command(agent: str, model: str, effort: str, prompt: str, root: Path,
-                     settings: str = "") -> list[str]:
-    """CLI adapters describe syntax, never an approved-model list."""
+                     settings: str = "", policy_args: Sequence[str] = ()) -> list[str]:
+    """CLI adapters describe syntax, never an approved-model list.
+
+    ``policy_args`` are Codex settings the run rules decided, last so they outrank the rest."""
     settings_module = importlib.import_module("harness.model_settings")
     settings_module.resident_program(agent, model)
     sandbox = os.environ.get("FACTORY_LANE_SANDBOX", "on")
@@ -882,6 +886,7 @@ def resident_command(agent: str, model: str, effort: str, prompt: str, root: Pat
             "--no-alt-screen",
             *model_args,
             *effort_args,
+            *policy_args,
             prompt,
         ]
     if agent in {"claude", "agy"}:
@@ -1379,6 +1384,46 @@ class _CoordinatorReadiness(NamedTuple):
     remaining: Callable[[], float]
 
 
+def _run_policy() -> ModuleType:
+    return (importlib.import_module("harness.run_policy") if __package__
+            else importlib.import_module("run_policy"))
+
+
+def _coordinator_start(root: Path, role: str) -> dict | None:
+    """The selection a coordinator was last started with, or None for a first start.
+    It is {} for one started before any run rules applied."""
+    if not (root / f"{role}-process.json").exists():
+        return None
+    try:
+        rows = [json.loads(line) for line in (root / POLICY_LOG).read_text().splitlines()]
+    except FileNotFoundError:
+        rows = []
+    return next((row["selection"] for row in reversed(rows) if row["role"] == role), {})
+
+
+def _coordinator_policy(root: Path, doc: dict, role: str, chosen: dict[str, str]) -> Any:
+    """Judge one coordinator's start. Restarting what an earlier start was allowed is never
+    refused, and only Fast is settled anew; a restart on another selection is a new choice."""
+    policy = _run_policy()
+    return policy.decide(
+        lambda: policy.facts(run=root.name, repository=Path(doc["repository"]), role=role,
+                             **chosen),
+        resume=_coordinator_start(root, role) in ({}, chosen),
+    )
+
+
+def _record_coordinator_policy(root: Path, starts: dict[str, tuple[dict, Any]]) -> None:
+    """Keep the exact rules each coordinator start was judged by."""
+    rows = [
+        {"ts": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"), "role": role,
+         "selection": chosen, **decision.record()}
+        for role, (chosen, decision) in starts.items() if decision.fast
+    ]
+    if rows:
+        with (root / POLICY_LOG).open("a", encoding="utf-8") as stream:
+            stream.writelines(json.dumps(row, sort_keys=True) + "\n" for row in rows)
+
+
 def _coordinator_choices() -> dict[str, dict[str, str]]:
     settings = (importlib.import_module("harness.model_settings") if __package__
                 else importlib.import_module("model_settings"))
@@ -1557,6 +1602,7 @@ def _coordinator_readiness(
         if role == "validator" and agent == "kickoff":
             # A human-held Validator has no local program to probe or launch.
             continue
+        _coordinator_policy(root, doc, role, chosen)  # Refused before anything is spent.
         if agents.coordinator_wake_resume(agent):
             prompt_path = directory / "initial-prompt.txt"
             if os.path.lexists(prompt_path):
@@ -1862,6 +1908,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
     # Scripts are emitted only once the final role-specific dispatch guard has
     # completed. Its retained delivery witness travels to the actual consumer.
     launch_files: dict[str, tuple[Path, list[str], list[str], list[str], Path | None]] = {}
+    judged: dict[str, tuple[dict, Any]] = {}
     for role, agent in selected.items():
         if only and role != only:
             continue
@@ -1874,6 +1921,10 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
         prompt_file = directory / "initial-prompt.txt"
         if agent == "kickoff" and role == "validator":
             continue
+        decision = _coordinator_policy(root, doc, role, choices[role])
+        if decision.warning:
+            print(f"factory: warning: run rules: {decision.warning}", file=sys.stderr)
+        judged[role] = (choices[role], decision)
         # Claude Code's own files are never read or written here. A folder it has not seen asks
         # its trust question in the seat's window, for the operator to answer; until the session
         # reports that it started, the seat's status is "starting" and nothing is typed into it.
@@ -1916,7 +1967,10 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             # the configured one, nor a bypass. FACTORY_LANE_SANDBOX=off is the configuration
             # that adds its native permissive flag (above).
         else:
-            argv = resident_command(agent, model, effort, prompt, root, settings=seat_settings)
+            argv = resident_command(
+                agent, model, effort, prompt, root, settings=seat_settings,
+                policy_args=_run_policy().codex_arguments(decision.fast),
+            )
         if readiness:
             program, executable, _ = readiness.executables[role]
             if argv[0] != program:
@@ -1938,6 +1992,8 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                 raise ValueError(available.stderr.strip() or "Ollama model is unavailable")
         env = _coordinator_seat_env(root, doc, resources, choices, agent, agent_bin,
                                     custom_claude, seat_settings=seat_settings)
+        if agent == "claude":
+            env.update(_run_policy().claude_environment(decision.fast))
         if readiness is None and model and agent in {"agy", "cursor-agent"}:
             lane_agent = importlib.import_module("harness.lane_agent")
             lane_agent.verify_native_catalog(
@@ -2044,6 +2100,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             if kept := importlib.import_module("harness.inbox_wake").reopen(root):
                 print(f"Factory {run}: inbox polling resumes; the earlier stop is kept as "
                       f"inbox-wake/{kept.name}", file=sys.stderr)
+        _record_coordinator_policy(root, judged)
         for role, _, _, shell_command in commands:
             # The first pane creates the session and releases the absence guard;
             # both exact executable selections must still hold for every pane.

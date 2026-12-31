@@ -850,6 +850,17 @@ if [ "$PANE_DEAD" = "0" ]; then
   echo "lane-message: queued $MESSAGE_ID to $RUN:$SLOT, NOT delivered: it reaches the lane at its next turn boundary, with no receipt"
   exit 0
 elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
+  # A restarted session keeps the model it began with, whatever the run rules now cap, and
+  # takes their present word on Fast. Last, so nothing before it outranks it.
+  POLICY=$("$FACTORY_PYTHON" "$D/run_policy.py" --resume --runs "$FACTORY_RUNS_ROOT" \
+    --run "$RUN" --role "$LANE" --agent "$AGENT") || {
+    echo "lane-message: the run rules could not be asked: ${POLICY%%$'\n'*}" >&2; exit 70;
+  }
+  POLICY_FAST="${POLICY%%$'\n'*}"
+  if [ "$AGENT" = codex-interactive ]; then
+    FAST_ARGS=$(factory_policy_codex_args "$POLICY_FAST")
+    [ -z "$FAST_ARGS" ] || RESUME_ARGS="${RESUME_ARGS:+$RESUME_ARGS }$FAST_ARGS"
+  fi
   # The profile the launch recorded (workspace, the lane's .git, Kinbase's own paths); a lane
   # launched before it was kept gets it built now.
   if [ -f "$TMUX_ROOT/$SLOT-codex-profile" ]; then
@@ -888,6 +899,9 @@ elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
   ENV_PREFIX+="$STARTUP_ENV"
   # As at launch (tmux_lane.sh): the operator's Kindex hooks stay silent in a resumed lane too.
   ENV_PREFIX+=" KINDEX_REVIEW_WORKER=1"
+  case "$AGENT:$POLICY_FAST" in claude:off|claude-ollama:off)
+    ENV_PREFIX+=" CLAUDE_CODE_DISABLE_FAST_MODE=1" ;;
+  esac
   # The launch's cache settings, carried in one variable for the provider's program alone
   # (as at launch): none of them is set under its own name on a trusted program.
   ENV_PREFIX+="${LANE_ENV_ASSIGN:+ $LANE_ENV_ASSIGN}"
