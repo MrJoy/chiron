@@ -296,7 +296,20 @@ def _title(task: str) -> str:
     """The task's first heading. A task given as plain words has none, so then its first line."""
 
     task = task.replace("\r\n", "\n").replace("\r", "\n")
-    first = re.search(r"^#{1,6}[ \t]+(\S.*)", task, re.M) or re.search(r"(\S.*)", task)
+    fence = ""
+    for line in task.split("\n"):
+        marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip(" \t"):
+                fence = ""
+            continue
+        # A backtick in the info string can indicate inline code instead of a fence.
+        if marker and (marker[1][0] == "~" or "`" not in marker[2]):
+            fence = marker[1]
+        elif heading := re.match(r"#{1,6}[ \t]+(\S.*)", line):
+            return heading[1].strip()[:LONGEST_TITLE]
+
+    first = re.search(r"(\S.*)", task)
     if not first:
         raise Unreported("empty: TASK.md")
     return first[1].strip()[:LONGEST_TITLE]
