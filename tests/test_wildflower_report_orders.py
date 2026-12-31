@@ -89,6 +89,15 @@ def report(home, capture=None):
         pytest.param("Meadow\n<span>\n</span>\n# Ridge", id="closed-span"),
         pytest.param("<div>\n# Plot\n</div>\n\n# Ridge", id="block-html"),
         pytest.param("<div>\n```\n</div>\n\n# Ridge", id="literal-fence-in-html"),
+        # W5: text after a block opener leaves the marker literal. Treating it
+        # as a fence would hide Ridge even after the HTML block's blank line.
+        pytest.param("<div>Meadow\n```\n</div>\n\n# Ridge", id="block-text-literal-marker"),
+        pytest.param(
+            '<section class="trail">Meadow\n# Plot\n~~~\n</section>\n\n# Ridge',
+            id="block-text-hidden-heading-and-marker",
+        ),
+        # Inline markup leaves the fence active across a blank line.
+        pytest.param("<span>Meadow</span>\n```\n\n# Plot\n```\n# Ridge", id="inline-text-fence"),
         pytest.param("- ```\n  # Plot\n  ```\n# Ridge", id="list-fence"),
     ],
 )
