@@ -960,9 +960,13 @@ class Keeper:
                     self._give_back(task.id, "start failed")
 
     def _built_here(self, r, task):
-        """Whether this home had its one run of the task, or of this revision of a ticket."""
-        going = r["state"] not in FINAL or self._owes(r)
-        return r["task"] == task.id and (going or r.get("request") == task.request)
+        """Open work blocks all revisions. History counts only for its source and revision."""
+        if r["task"] != task.id:
+            return False
+        if r["state"] not in FINAL or self._owes(r):
+            return True
+        source = self.data["source"]
+        return r.get("planned_by", source) == source and r.get("request") == task.request
 
     def _claim(self, task, branch):
         """Claim one task, first noting it down in case the answer never comes."""
