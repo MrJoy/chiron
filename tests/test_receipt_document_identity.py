@@ -7,6 +7,7 @@ the rendered task, and hence its digest, may change independently.
 import json
 import os
 import subprocess
+import sys
 from hashlib import sha256
 from pathlib import Path
 
@@ -14,6 +15,7 @@ import pytest
 
 from factory_runtime.prepared_request import prepare_queue_handoff, receipt_document
 
+REPOSITORY_ID = "fixture-repository"
 IDENTITY_FIELDS = ("spec_identity_sha256", "source_ref", "source_evidence_sha256")
 REWORDED_TASK_SHA256 = sha256(b"Arrange all labels in ascending order.\n").hexdigest()
 
@@ -52,14 +54,13 @@ def _file_state(root: Path) -> dict[Path, tuple[int, bytes]]:
 
 
 @pytest.fixture
-def documented_receipt(tmp_path: Path):
+def documented_request(tmp_path: Path):
     repository = tmp_path / "repository"
     repository.mkdir()
     _git(repository, "init", "-q", "--template=")
     _git(repository, "commit", "--allow-empty", "-qm", "Task target")
     commit, tree = _git(repository, "rev-parse", "HEAD", "HEAD^{tree}").splitlines()
 
-    repository_id = "fixture-repository"
     fields = {
         "request": {
             "id": "fixture-request",
@@ -68,7 +69,7 @@ def documented_receipt(tmp_path: Path):
             "source_state": "verified",
             "evidence_sha256": sha256(b"source evidence").hexdigest(),
         },
-        "target": {"repository_id": repository_id, "commit": commit, "tree": tree},
+        "target": {"repository_id": REPOSITORY_ID, "commit": commit, "tree": tree},
         "plan": {
             "capability": "Sort labels.",
             "architecture": "Sort a copy of the input.",
@@ -91,32 +92,46 @@ def documented_receipt(tmp_path: Path):
         "schema": "factory-prepared-request/3",
         **fields,
         "task_document_ref": {
-            "repository_id": repository_id,
+            "repository_id": REPOSITORY_ID,
             "commit": _git(repository, "rev-parse", "HEAD"),
             "path": path.name,
             "sha256": sha256(blob).hexdigest(),
         },
     }
-    handoff = prepare_queue_handoff(request, repository=repository, repository_id=repository_id)
+    return repository, request, blob
+
+
+@pytest.fixture
+def documented_receipt(tmp_path: Path, documented_request):
+    repository, request, blob = documented_request
+    handoff = prepare_queue_handoff(request, repository=repository, repository_id=REPOSITORY_ID)
     receipt = handoff["queue_receipt"]
     assert receipt["schema"] == "factory-prepared-queue-receipt/2"
 
     # HEAD and the worktree describe the same task, but only the pinned commit has these bytes.
-    path.write_bytes(json.dumps(document).encode())
+    path = repository / request["task_document_ref"]["path"]
+    path.write_bytes(json.dumps(json.loads(blob)).encode())
     _git(repository, "commit", "-qam", "Reformat the task document")
     before = _file_state(tmp_path)
     yield repository, receipt, blob
     assert _file_state(tmp_path) == before
 
 
-def test_receipt_document_returns_exact_pinned_blob(documented_receipt):
-    repository, receipt, blob = documented_receipt
+def _canonical_sha256(value: dict) -> str:
+    canonical = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return sha256(canonical.encode()).hexdigest()
+
+
+def _assert_document_identity(receipt: dict, blob: bytes) -> None:
     document = json.loads(blob)
-    canonical_spec = json.dumps(document["spec_identity"], sort_keys=True, separators=(",", ":"))
     assert receipt["source_ref"] == document["request"]["source_ref"]
     assert receipt["source_evidence_sha256"] == document["request"]["evidence_sha256"]
-    assert receipt["spec_identity_sha256"] == sha256(canonical_spec.encode()).hexdigest()
+    assert receipt["spec_identity_sha256"] == _canonical_sha256(document["spec_identity"])
 
+
+def test_receipt_document_returns_exact_pinned_blob(documented_receipt):
+    repository, receipt, blob = documented_receipt
+    _assert_document_identity(receipt, blob)
     result = receipt_document(repository=repository, receipt=receipt)
     assert isinstance(result, bytes)
     assert result == blob
@@ -141,6 +156,14 @@ def test_receipt_document_requires_each_identity_field(documented_receipt, field
     del partial[field]
     with pytest.raises(ValueError):
         receipt_document(repository=repository, receipt=partial)
+
+
+def test_receipt_document_rejects_null_evidence(documented_receipt):
+    """Null is possible at intake, but cannot replace evidence present in the pinned blob."""
+    repository, receipt, _ = documented_receipt
+    changed = {**receipt, "source_evidence_sha256": None}
+    with pytest.raises(ValueError):
+        receipt_document(repository=repository, receipt=changed)
 
 
 def test_receipt_document_rejects_transposed_digests(documented_receipt):
@@ -173,3 +196,71 @@ def test_receipt_document_rejects_changed_source_despite_rewording(documented_re
     }
     with pytest.raises(ValueError):
         receipt_document(repository=repository, receipt=changed)
+
+
+def _prepare_cli(repository: Path, request: dict) -> subprocess.CompletedProcess[str]:
+    (repository / "request.json").write_text(json.dumps(request), encoding="utf-8")
+    return subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-P",
+            "-m",
+            "factory_runtime.cli",
+            "prepare-queue-handoff",
+            "--fixture",
+            "request.json",
+            "--repo",
+            ".",
+            "--repository-id",
+            REPOSITORY_ID,
+        ],
+        cwd=repository,
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(repository.parent),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_prepare_queue_handoff_cli_emits_document_identity(documented_request):
+    repository, request, blob = documented_request
+    result = _prepare_cli(repository, request)
+    assert result.returncode == 0, result.stderr
+    handoff = json.loads(result.stdout)
+    assert handoff["disposition"] == "prepared"
+    receipt = handoff["queue_receipt"]
+    assert receipt["schema"] == "factory-prepared-queue-receipt/2"
+    assert receipt["task_document_ref"] == request["task_document_ref"]
+    _assert_document_identity(receipt, blob)
+    assert receipt["handoff_sha256"] == handoff["handoff_sha256"] == _canonical_sha256(request)
+    rendered_digest = sha256(handoff["task_markdown"].encode()).hexdigest()
+    assert receipt["task_sha256"] == handoff["task_sha256"] == rendered_digest
+    assert receipt_document(repository=repository, receipt=receipt) == blob
+
+
+def test_prepare_queue_handoff_cli_holds_unknown_spec(documented_request):
+    repository, request, _ = documented_request
+    result = _prepare_cli(repository, {**request, "spec_identity": None})
+    assert result.returncode == 0, result.stderr
+    handoff = json.loads(result.stdout)
+    assert handoff["disposition"] == "held"
+    assert handoff["queue_receipt"] is None
+    assert handoff["run_id"] is None
+
+
+def test_prepare_queue_handoff_cli_refuses_conflicting_spec(documented_request):
+    repository, request, _ = documented_request
+    conflict = {**request["spec_identity"], "goal": "Reverse the labels."}
+    result = _prepare_cli(repository, {**request, "spec_identity": conflict})
+    assert result.returncode == 2, result.stderr or result.stdout
+    # A diagnostic must not double as a successful handoff.
+    if result.stdout.strip():
+        diagnostic = json.loads(result.stdout)
+        assert diagnostic.get("disposition") not in ("prepared", "held")
+        assert diagnostic.get("queue_receipt") is None
