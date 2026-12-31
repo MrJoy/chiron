@@ -296,23 +296,78 @@ def _title(task: str) -> str:
     """The task's first heading. A task given as plain words has none, so then its first line."""
 
     task = task.replace("\r\n", "\n").replace("\r", "\n")
-    fence = ""
-    for line in task.split("\n"):
-        marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
-        if fence:
-            if marker and marker[1].startswith(fence) and not marker[2].strip(" \t"):
-                fence = ""
-            continue
-        # A backtick in the info string can indicate inline code instead of a fence.
-        if marker and (marker[1][0] == "~" or "`" not in marker[2]):
-            fence = marker[1]
-        elif heading := re.match(r"#{1,6}[ \t]+(\S.*)", line):
+    for line in _task_lines(task):
+        if heading := re.match(r"#{1,6}[ \t]+(\S.*)", line):
             return heading[1].strip()[:LONGEST_TITLE]
 
     first = re.search(r"(\S.*)", task)
     if not first:
         raise Unreported("empty: TASK.md")
     return first[1].strip()[:LONGEST_TITLE]
+
+
+def _task_lines(task: str) -> Iterator[str]:
+    """Keep example delimiters local to the list item or block that opened them."""
+
+    indents: list[int] = []
+    list_item = re.compile(r" {0,3}(?:[-+*]|[0-9]{1,9}[.)]) {1,4}")
+    fence = ""
+    html_end = None
+    for line in task.split("\n"):
+        content = line.expandtabs(4)
+        if content.strip():
+            indent = len(content) - len(content.lstrip(" "))
+            while indents and indent < indents[-1]:
+                indents.pop()
+                fence = ""
+                html_end = None
+        offset = indents[-1] if indents else 0
+        if not fence and not html_end:
+            while item := list_item.match(content, offset):
+                offset = item.end()
+                indents.append(offset)
+            html_end = _html_end(content[offset:])
+        content = content[offset:]
+        if html_end:
+            if html_end.search(content):
+                html_end = None
+            continue
+
+        marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)", content)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip(" \t"):
+                fence = ""
+        # Backticks in the info string distinguish inline spans from fence openers.
+        elif marker and (marker[1][0] == "~" or "`" not in marker[2]):
+            fence = marker[1]
+        else:
+            yield line
+
+
+def _html_end(line: str) -> re.Pattern[str] | None:
+    """Inside raw HTML a fence marker is literal until the block ends."""
+
+    if not re.match(r" {0,3}<", line):
+        return None
+    tag = line.lstrip()
+    if tag.startswith("<!--"):
+        return re.compile("-->")
+    if tag.startswith("<?"):
+        return re.compile(r"\?>")
+    if tag.startswith("<![CDATA["):
+        return re.compile(r"\]\]>")
+    if tag.startswith("<!"):
+        return re.compile(">")
+    if raw := re.match(r"<(pre|script|style|textarea)(?=[ >]|$)", tag, re.I):
+        return re.compile(rf"</{raw[1]}>", re.I)
+    if block := re.match(r"<([a-zA-Z][\w-]*)(?=[ >]|$)", tag):
+        if block[1].lower() in {
+            "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+            "param", "source", "track", "wbr",
+        } or tag.rstrip().endswith("/>"):
+            return None
+        return re.compile(rf"^ *$|</{block[1]}>", re.I)
+    return None
 
 
 def repository(root: Path) -> str:
