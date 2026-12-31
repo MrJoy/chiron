@@ -70,7 +70,8 @@ def test_owner_orders(tmp_path: Path, capsys: pytest.CaptureFixture[str], seed: 
     # Only the two outer components can dispute the fact. A longer name is a distinct fact.
     middle = ("frame", [f"{fact} count"])
     separate = (second, [distinct, distinct])
-    reordered = (first, mentions[::-1])
+    edited_mentions = mentions[::-1]
+    reordered = (first, edited_mentions)
     contested = [distinct, spaced, distinct]
     if seed % 2:
         contested.append(fact)
@@ -80,6 +81,8 @@ def test_owner_orders(tmp_path: Path, capsys: pytest.CaptureFixture[str], seed: 
     edited = contract(reordered, middle, separate)
     reversed_conflict = contract(claimant, middle, reordered)
     two_conflicts = contract(reordered, middle, (second, [*contested, other]))
+    # Both disputed facts appear in the first component. Either spelling of fact counts.
+    conflict_order = (other, fact) if edited_mentions[0] == other else (fact, other)
     conflict = contract(reordered, middle, claimant)
 
     path = tmp_path / "editing" / "contract.json"
@@ -109,7 +112,7 @@ def test_owner_orders(tmp_path: Path, capsys: pytest.CaptureFixture[str], seed: 
     reordered_revision = rendered_revision(shuffled, edited)
     assert len({original_revision, repeated_revision, reordered_revision}) == 3
     assert_conflicts(backwards, second, first, fact)
-    assert_conflicts(both, first, second, fact, other)
+    assert_conflicts(both, first, second, *conflict_order)
     assert_conflicts(blocked, first, second, fact)
     assert reopened == recovered == reread == shuffled
 
@@ -244,11 +247,11 @@ def printed_revision(output: str) -> str:
 
 
 def assert_conflicts(results: dict[str, Reply], first: str, second: str, *facts: str) -> None:
-    # K8 requires every disputed fact. Only the owners within a diagnostic have a set order.
-    expected = sorted(f"- '{fact}' is owned by {first} and {second}" for fact in facts)
+    # Disputed facts and their owners must appear in the order first mentioned.
+    expected = [f"- '{fact}' is owned by {first} and {second}" for fact in facts]
     for reply in results.values():
         assert (reply.code, reply.stdout) == (1, "")
         gaps = [
             line.partition(";")[0] for line in reply.stderr.splitlines() if line.startswith("- ")
         ]
-        assert sorted(gaps) == expected
+        assert gaps == expected
