@@ -11,6 +11,7 @@ from argparse import Namespace
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from copy import deepcopy
 from io import StringIO
+from stat import S_ISREG
 
 import pytest
 
@@ -62,9 +63,18 @@ def pinned(root, before, after):
     )
 
 
+def tree_state(root):
+    """Catch in-place edits and mode changes, including inside the Git store."""
+    state = {}
+    for path in (root, *root.rglob("*")):
+        mode = path.lstat().st_mode
+        state[path.relative_to(root)] = (mode, path.read_bytes() if S_ISREG(mode) else None)
+    return state
+
+
 def scan(pins, *args, refusal=None):
     root = pins.repo.parent
-    before = set(root.rglob("*"))
+    before = tree_state(root)
     out, err = StringIO(), StringIO()
     # Include any relative output alongside the store and external policy in the write check.
     with chdir(root), redirect_stdout(out), redirect_stderr(err):
@@ -73,7 +83,7 @@ def scan(pins, *args, refusal=None):
             "--repo", str(pins.repo), "--base", pins.base, "--head", pins.head,
             "--policy", str(pins.policy), "--policy-sha256", pins.policy_sha256,
         ])
-    assert set(root.rglob("*")) == before
+    assert tree_state(root) == before
     if refusal:
         assert code == 2
         assert out.getvalue() == ""
@@ -227,6 +237,44 @@ def test_inherited_move(tmp_path, mode):
         if mode == "portfolio":
             candidates = [r["evidence_id"] for r in packet["candidates"]]
             assert candidates == ([row["id"]] if folder == "b" else [])
+
+
+@pytest.mark.parametrize("mode", ["pr", "portfolio"])
+@pytest.mark.parametrize(("extra", "native_status", "reason"), [
+    (b'import "./local.ts";', "coverage_lost", "unresolved-dependency"),
+    (b"const load = require;", "worsened", "parse-uncertain"),
+], ids=["missing-local", "loader-alias"])
+def test_exact_move_with_uncertain_base(tmp_path, mode, extra, native_status, reason):
+    """Selecting only the old path must retain uncertainty even for a native increase."""
+    # The local import resolves only in b/. A loader alias leaves the literal counts
+    # intact but prevents the review from treating the base count as complete.
+    card = CARD + b"\n" + extra
+    shared = {"b/local.ts": "// local"}
+    pins = pinned(tmp_path, {OLD: card, **shared}, {NEW: card, **shared})
+    blob = blob_id(pins.repo, pins.base, OLD, home=tmp_path)
+    full = scan(pins, "arch-scan")
+    native, = full["differential"]
+    assert native["renamed_from"] == OLD
+    assert native["identity"]["source_path"] == NEW
+    assert native["status"] == native_status
+
+    packet = review(pins, mode, (OLD,))
+    arch = packet["lenses"]["architecture"]
+    assert arch["native"]["digest"] == digest_obj(full)
+    assert arch["coverage"]["base"][reason] == 1
+    assert arch["coverage"]["changed"]["omitted"] == 1
+    assert findings(arch) == ([], 0)
+    assert arch["history"] == []
+    row, = arch["uncertain"]
+    assert row["status"] == "unknown" and row["reason"] == reason
+    assert row["rule_id"] == "rail" and row["coverage"] == "unknown"
+    assert row["head_selected"] is False
+    assert row["base"]["source"]["path"] == OLD
+    assert row["head"]["source"]["path"] == NEW
+    assert row["base"]["source"]["blob"] == row["head"]["source"]["blob"] == blob
+    assert (row["base"]["count"], row["head"]["count"]) == (1, 2)
+    if mode == "portfolio":
+        assert packet["candidates"] == []
 
 
 @pytest.mark.parametrize("mode", ["pr", "portfolio"])
