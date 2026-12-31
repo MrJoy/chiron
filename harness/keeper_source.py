@@ -436,6 +436,12 @@ class FileSource:
         self, task_id: str, worker: str, *, evidence: str, stopped: str | None = None,
         commit: str | None = None,
     ) -> None:
-        with self._owned(task_id, worker) as (record, _):
+        with self._owned(task_id, worker) as (record, time):
             self._verified(record, stopped)
+            self._require_current_lease(record, time)
             record.update(evidence=evidence)
+
+    def _require_current_lease(self, record: dict, time: float) -> None:
+        """The claims file can still name the worker after its lease lapses."""
+        if not self._leased(record, time):
+            raise Refused("not-holder")
