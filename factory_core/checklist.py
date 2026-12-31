@@ -124,18 +124,21 @@ def verify_checklist(
     resulting manifest. Unknown result ids are reported but do not satisfy a required item.
     """
 
-    required_list = tuple(
-        normalize_checklist_id(item_id)
-        for item_id in required_item_ids
-        if normalize_checklist_id(item_id)
-    )
-    required = tuple(dict.fromkeys(required_list))
     integrity: list[str] = []
     gaps: list[str] = []
     failures: list[str] = []
     reports: list[str] = []
     satisfied: list[str] = []
 
+    required_list: list[str] = []
+    for raw_id in required_item_ids:
+        item_id = normalize_checklist_id(raw_id)
+        if not item_id:
+            integrity.append("checklist-required-item-id-missing")
+            continue
+        required_list.append(item_id)
+
+    required = tuple(dict.fromkeys(required_list))
     if len(required_list) != len(required):
         integrity.append("checklist-required-item-duplicate")
 
