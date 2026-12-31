@@ -643,10 +643,11 @@ def _replace_region(raw: bytes, *, name: str, section: str) -> bytes:
     counts = text.count(begin), text.count(end)
     if counts == (0, 0):
         return (text.rstrip("\n") + "\n\n" + section).encode("utf-8")
-    if counts != (1, 1):
+    start = text.find(begin)
+    end_start = text.find(end)
+    if counts != (1, 1) or end_start < start:
         raise RunGuidanceError(f"{name} guidance markers are malformed")
-    start = text.index(begin)
-    finish = text.index(end, start) + len(end)
+    finish = end_start + len(end)
     if finish < len(text) and text[finish] == "\n":
         finish += 1
     return (text[:start] + section + text[finish:]).encode("utf-8")
