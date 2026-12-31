@@ -375,12 +375,12 @@ def _html_end(line: str, in_paragraph: bool) -> re.Pattern[str] | None:
     # Markdown requires complete attributes. Placeholders like <TODO #123> are prose.
     value = r"""(?:[^\s"'=<>`]+|"[^"]*"|'[^']*')"""
     attribute = rf" +[a-zA-Z_:][a-zA-Z0-9_.:-]*(?: *= *{value})?"
-    block = re.fullmatch(rf"<([a-zA-Z][a-zA-Z0-9-]*)(?:{attribute})* *>", tag)
-    if not block or tag.endswith("/>"):
+    block = re.match(rf"<([a-zA-Z][a-zA-Z0-9-]*)(?:{attribute})* *>", tag)
+    if not block:
         return None
     name = block[1].lower()
-    # Only block tags can interrupt prose. A standalone <span> can still be inline.
-    if in_paragraph and name not in (
+    # Only block tags can interrupt prose or start a block with text on the same line.
+    if (in_paragraph or block.end() < len(tag)) and name not in (
         "address article aside blockquote body caption center colgroup dd details dialog "
         "dir div dl dt fieldset figcaption figure footer form frameset h1 h2 h3 h4 h5 h6 "
         "head header hgroup html iframe legend li main menu menuitem nav noframes ol "
