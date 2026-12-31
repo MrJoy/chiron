@@ -139,12 +139,14 @@ def _code(
     base_partial: set[str],
     head_partial: set[str],
 ) -> _Rows:
-    changed = sorted(p for p in head_partial if before.get(p) != after[p])
-    removed = sorted(base_partial - after.keys())
-    head_gaps = {r["id"]: next((p for p in changed if matches(p, r["from"])), None) for r in rules}
-    move_gaps = {r["id"]: next((p for p in removed if matches(p, r["from"])), None) for r in rules}
     rows: _Rows = {}
     destinations = _moves(rows, base, head, before, after)
+    changed = sorted(p for p in head_partial if before.get(p) != after[p])
+    # An exact move consumes the source file even if inspection was partial.
+    assigned = {key.source_path for key in destinations}
+    removed = sorted(base_partial - after.keys() - assigned)
+    head_gaps = {r["id"]: next((p for p in changed if matches(p, r["from"])), None) for r in rules}
+    move_gaps = {r["id"]: next((p for p in removed if matches(p, r["from"])), None) for r in rules}
     for key, n in head.items():
         if key not in rows:
             count = base.get(key, 0)
