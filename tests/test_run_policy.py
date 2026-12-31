@@ -6,6 +6,7 @@ tests cover the asking and the obeying, never the judging.
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -15,7 +16,13 @@ import pytest
 
 from factory_runtime.version import build_identity
 from harness import model_settings, run_policy, run_record
-from tests.test_harness_scripts import _ignite_and_launcher, read_chain
+from tests.test_harness_scripts import (
+    _ignite_and_launcher,
+    hosted_codex_restart_fields,
+    ordinary_message_fixture,
+    read_chain,
+    run,
+)
 
 HARNESS = Path(run_policy.__file__).parent
 ENGINE = """#!{python}
@@ -375,6 +382,56 @@ def test_a_lane_is_refused_before_it_starts_and_an_allowed_one_records_its_rules
     rules(**FAST_RULE)
     assert launch("tester").returncode == 0
     assert FAST in _window(tmux_log, "tester")
+
+
+CONFIGURED = ['model="big"', 'model_reasoning_effort="low"']
+
+
+@pytest.mark.parametrize("turn, config, effort", [
+    ({"effort": "high"}, [], "high"),
+    ({"effort": "high"}, CONFIGURED, "high"),
+    ({"effort": ""}, CONFIGURED, "low"),
+    ({"effort": ""}, [], ""),
+    ({}, CONFIGURED, "low"),
+    ({}, [], None),
+])
+def test_a_restarted_lane_is_asked_about_on_what_it_restarts_on(
+        tmp_path, rules, turn, config, effort):
+    """An older launch record says no effort, so nor does this one: the turn record does."""
+    operator, root, env, tmux_log = ordinary_message_fixture(tmp_path)
+    env["FACTORY_CONFIG"] = rules(**FAST_RULE)["FACTORY_CONFIG"]
+    made = json.loads((root / "harness.json").read_text())
+    keep(root, run_policy.configured(env))
+    (root / "harness.json").write_text(json.dumps(
+        {**made, **json.loads((root / "harness.json").read_text())}))
+    lane = tmp_path / "standalone-coder"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(lane)], check=True)
+    launches = root / "tmux-lanes"
+    launches.mkdir()
+    (launches / "coder-thread-id").write_text(SESSION % 1 + "\n")
+    (launches / "coder-turn.json").write_text(json.dumps({
+        "schema_version": "factory-lane-turn/1", "agent": "codex-interactive",
+        "model": "big", **turn, "extra": [], "persistent": True}))
+    (launches / "coder-launch.jsonl").write_text(json.dumps({
+        "schema_version": "factory-tmux-lane-launch/1", "status": "active", "run_id": "r1",
+        "role": "coder", "agent": "codex-interactive", "mode": "launch", "persistent": True,
+        "model": "big", "model_config": config, "repository": str(lane),
+        **hosted_codex_restart_fields(launches)}) + "\n")
+
+    run(["bash", str(HARNESS / "tmux_lane_message.sh"), "r1", "validator", "coder", "status",
+         "--runs", str(root.parent)], operator, env)
+
+    restart = next(line for line in tmux_log.read_text().splitlines() if "codex resume" in line)
+    assert "big" in restart
+    if effort is None:
+        # Nothing says what it runs on, so it comes back, and no rule can give it Fast.
+        assert NO_FAST in restart and not (tmp_path / "rules/asked.jsonl").exists()
+        return
+    assert FAST in restart
+    told = re.findall(r'model_reasoning_effort=\W*(\w+)', restart)
+    assert (told or [""])[-1] == effort  # Codex takes the last one it is given
+    asked = [call["tool_input"] for call in rules.asked()[-1]]
+    assert [(facts["model"], facts["effort"]) for facts in asked] == [("big", effort)] * 2
 
 
 SAME = {"agent": "codex", "model": "", "effort": ""}
