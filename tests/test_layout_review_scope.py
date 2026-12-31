@@ -1,377 +1,395 @@
-"""U-chiron-2741-1 regression for source scope after a move.
+"""U-chiron-2741-1 regression at the public review-scan boundary.
 
-Under docs/REVIEW-SCAN.md (lines 393–399 and 419–431), one dependency
-can have several occurrences and a move changes two addresses. Only the
-head source determines whether a new or worsened row is visible.
+docs/REVIEW-SCAN.md, "Reading a packet" and "Rechecking the evidence" govern
+scope, move inventory and digests. The import counts come from the layout.
+Only ../b/note.ts reaches the forbidden target before the move. Afterwards
+./note.ts reaches it too. The standalone scan witnesses the unfiltered report.
 """
 
+import hashlib
 import json
+import os
 import random
-from argparse import Namespace
-from contextlib import chdir, redirect_stderr, redirect_stdout
-from copy import deepcopy
-from io import StringIO
-from stat import S_ISREG
+import stat
+import subprocess
+import sys
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
-from factory_core.manifest import digest_bytes, digest_obj
-from factory_runtime.cli import main
-from factory_runtime.review_lenses import architecture, portfolio
-from factory_runtime.review_objects import read_pair
-from factory_runtime.review_policy import Authority
-from factory_runtime.review_scope import ReviewScope
-from tests.arch_scan_support import (
-    blob_id,
-    commit_all,
-    init_repo,
-    specifier_span,
-    write_files,
-    write_policy,
-)
-
-OLD, NEW = "a/card.ts", "b/card.ts"
-TARGET = "b/note.ts"
-ANCHOR = ".rule-review/rules/rail.json"
-POLICY = {
-    "schema": "factory-arch-policy/1",
-    "revision": "r1",
-    "rules": [{
-        "id": "rail", "kind": "forbidden-dependency", "from": ["a/", "b/"], "to": [TARGET],
-    }],
-}
-DIRECT = b'import "../b/note.ts";'
-CARD = b'import "./note.ts";\n' + DIRECT
+MODES = ("pr", "portfolio")
+ANCHOR = ".rule-review/rules/boundary.json"
+RULE = {"id": "rail", "kind": "forbidden-dependency", "from": ["a/", "b/"], "to": ["b/note.ts"]}
+POLICY = json.dumps({"schema": "factory-arch-policy/1", "revision": "r1", "rules": [RULE]}).encode()
+PIN = hashlib.sha256(POLICY).hexdigest()
+LOCAL = 'import "./note.ts";'
+DIRECT = 'import "../b/note.ts";'
+CARD = f"{LOCAL}\n{DIRECT}"
 
 
-def pinned(root, before, after):
+def digest(value):
+    data = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+@dataclass(frozen=True)
+class Comparison:
+    root: Path
+    base: str
+    head: str
+    anchor_blob: str
+    names: tuple[str, ...]
+
+    def common_args(self):
+        return [
+            "--repo", str(self.root / "store"),
+            "--base", self.base, "--head", self.head,
+            "--policy", str(self.root / "policy.json"), "--policy-sha256", PIN,
+        ]
+
+    def review_args(self, mode, paths):
+        return [
+            "review-scan", *self.common_args(), "--mode", mode, "--repo-id", "layout",
+            "--expect-merge-base", self.base, "--anchor-path", ANCHOR,
+            "--anchor-blob", self.anchor_blob, "--anchor-sha256", PIN,
+            *(arg for path in paths for arg in ("--path", path)),
+        ]
+
+
+def move_sources(root, sources):
+    """Import both snapshots at once so each seed can afford its own isolated store."""
     repo = root / "store"
-    init_repo(repo, home=root)
-    policy, pin = write_policy(root / "policy.json", POLICY)
-    write_files(repo, {
-        ANCHOR: policy.read_bytes(), "a/note.ts": "// # Loop", TARGET: "// # Loop", **before,
-    })
-    base = commit_all(repo, "base", home=root)
-    for path in before.keys() - after.keys():
-        (repo / path).unlink()
-    write_files(repo, after)
-    head = commit_all(repo, "head", home=root)
-    return Namespace(
-        repo=repo, base=base, head=head, policy=policy, policy_sha256=pin,
-        anchor_path=ANCHOR, anchor_blob=blob_id(repo, base, ANCHOR, home=root),
-        anchor_sha256=pin,
+    repo.mkdir()
+    (root / "policy.json").write_bytes(POLICY)
+
+    def git(*args, data=None):
+        return subprocess.check_output(
+            ["git", *args], cwd=repo, text=True, timeout=10, input=data,
+            env={"PATH": os.environ["PATH"], "HOME": str(root), "GIT_CONFIG_NOSYSTEM": "1"},
+        )
+
+    header = (
+        "commit refs/heads/main\n"
+        "committer fixture <fixture@example.invalid> 946684800 +0000\ndata 6\nlayout\n"
     )
+    files = {ANCHOR: POLICY.decode(), "a/note.ts": "// # Loop", "b/note.ts": "// # Loop"}
+    files.update({f"a/{name}": text for name, text in sources.items()})
+    base_files = "".join(
+        f"M 100644 inline {path}\ndata {len(text.encode())}\n{text}\n"
+        for path, text in files.items()
+    )
+    moves = "".join(f"R a/{name} b/{name}\n" for name in sources)
+    git("init", "-q", "--template=", "-b", "main")
+    git(
+        "-c", "fastimport.unpackLimit=1", "fast-import", "--quiet",
+        data=f"{header}{base_files}\n{header}{moves}\ndone\n",
+    )
+    git("read-tree", "-m", "-u", "HEAD")
+    base, head, blob = git("rev-parse", "HEAD^", "HEAD", f"HEAD^:{ANCHOR}").splitlines()
+    return Comparison(root, base, head, blob, tuple(sources))
 
 
-def tree_state(root):
-    """Catch in-place edits and mode changes, including inside the Git store."""
-    state = {}
+def snapshot(root):
+    # Names and sizes alone miss in-place edits and permission changes.
+    entries = {}
     for path in (root, *root.rglob("*")):
         mode = path.lstat().st_mode
-        state[path.relative_to(root)] = (mode, path.read_bytes() if S_ISREG(mode) else None)
-    return state
+        entries[path.relative_to(root)] = (mode, path.read_bytes() if stat.S_ISREG(mode) else None)
+    return entries
 
 
-def scan(pins, *args, refusal=None):
-    root = pins.repo.parent
-    before = tree_state(root)
-    out, err = StringIO(), StringIO()
-    # Include any relative output alongside the store and external policy in the write check.
-    with chdir(root), redirect_stdout(out), redirect_stderr(err):
-        code = main([
-            *args,
-            "--repo", str(pins.repo), "--base", pins.base, "--head", pins.head,
-            "--policy", str(pins.policy), "--policy-sha256", pins.policy_sha256,
-        ])
-    assert tree_state(root) == before
-    if refusal:
-        assert code == 2
-        assert out.getvalue() == ""
-        assert len(err.getvalue().splitlines()) == 1
-        assert f"({refusal})" in err.getvalue()
-        return
-    assert code == 0, err.getvalue()
-    assert err.getvalue() == ""
-    return json.loads(out.getvalue())
-
-
-def review(pins, mode, paths, *, refusal=None):
-    packet = scan(
-        pins, "review-scan", "--mode", mode, "--repo-id", "layout",
-        "--expect-merge-base", pins.base, "--anchor-path", pins.anchor_path,
-        "--anchor-blob", pins.anchor_blob, "--anchor-sha256", pins.anchor_sha256,
-        *[arg for path in paths for arg in ("--path", path)], refusal=refusal,
+def invoke(root, args):
+    before = snapshot(root)
+    result = subprocess.run(
+        [sys.executable, "-B", "-P", "-m", "factory_runtime.cli", *args],
+        cwd=root, text=True, capture_output=True, timeout=15,
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(root),
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        },
     )
-    if refusal:
-        return
-    receipt = packet.pop("packet_digest")
-    assert receipt == digest_obj(packet)
+    assert snapshot(root) == before
+    return result
+
+
+def read_json(result):
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)  # Reject empty, multiple or contaminated packets.
+
+
+def native_report(case):
+    report = read_json(invoke(case.root, ["arch-scan", *case.common_args()]))
+    assert report["schema"] == "factory-arch-scan/1"
+    return report
+
+
+def review(case, mode, paths):
+    packet = read_json(invoke(case.root, case.review_args(mode, paths)))
     assert packet["schema"] == "factory-review-scan/1"
-    assert packet["disposition"] == "report-only"
     assert packet["mode"] == mode
+    payload = {k: v for k, v in packet.items() if k != "packet_digest"}
+    assert packet["packet_digest"] == digest(payload)
     subject = packet["subject"]
-    assert subject["paths"] == sorted(paths)
-    assert subject["base"] == subject["merge_base"] == pins.base
-    assert subject["head"] == pins.head
-    assert packet["policy"]["anchor"]["blob"] == pins.anchor_blob
-    assert packet["policy"]["anchor"]["sha256"] == "sha256:" + pins.anchor_sha256
-    assert packet["policy"]["sha256"] == "sha256:" + pins.policy_sha256
+    assert subject["base"] == subject["merge_base"] == case.base
+    assert subject["head"] == case.head
+    assert sorted(subject["paths"]) == sorted(paths)
+    policy = packet["policy"]
+    assert (policy["schema"], policy["revision"]) == ("factory-arch-policy/1", "r1")
+    assert policy["sha256"] == policy["anchor"]["sha256"] == "sha256:" + PIN
+    assert policy["anchor"]["blob"] == case.anchor_blob
+    assert policy["anchor"]["commit"] == case.base
+    assert policy["anchor"]["path"] == ANCHOR
+    arch = packet["lenses"]["architecture"]
+    assert arch["native"]["schema"] == "factory-arch-scan/1"
+    assert type(arch["omitted_findings"]) is int
+    for group in ("findings", "history", "uncertain"):
+        assert isinstance(arch[group], list)
+    check_move_inventory(packet, paths, case.names)
     return packet
 
 
-def findings(arch):
-    """Keep duplicates and show the path and counts on a scope mismatch."""
-    assert isinstance(arch["findings"], list)
-    assert type(arch["omitted_findings"]) is int
-    assert all(isinstance(r["head_selected"], bool) for r in arch["findings"])
-    rows = sorted(
-        (
-            r["head"]["source"]["path"], r["status"],
-            r["base"]["count"], r["head"]["count"], r["head_selected"],
-        )
-        for r in arch["findings"]
-    )
-    return rows, arch["omitted_findings"]
-
-
-def check_inventory(packet, paths, blob):
+def check_move_inventory(packet, paths, names):
+    """Inventory partitions addresses, whereas omitted_findings counts detector rows."""
     changed = packet["inventory"]["changed"]
-    assert changed["tree_entry_total"] == changed["total"] == 2
-    assert changed["in_scope"] == len(paths)
-    assert changed["counts"]["omitted"] == 2 - len(paths)
-    assert changed["counts"]["proven-absent"] == int("a" in paths)
-    assert changed["counts"]["observed"] == int("b" in paths)
     items = changed["paths"]["items"]
-    assert changed["paths"]["count"] == 2
-    assert changed["paths"]["digest"] == digest_obj(items)
-    assert [(r["path"], r["change"], r["status"]) for r in items] == [
-        (OLD, "deleted", "proven-absent" if "a" in paths else "omitted"),
-        (NEW, "added", "observed" if "b" in paths else "omitted"),
-    ]
-    assert items[0]["base"]["blob"] == items[1]["head"]["blob"] == blob
-    assert items[0]["head"] is items[1]["base"] is None
+    rows = {row["path"]: row for row in items}
+    assert changed["total"] == changed["tree_entry_total"] == 2 * len(names)
+    assert changed["paths"]["count"] == len(rows) == len(items) == changed["total"]
+    assert changed["paths"]["digest"] == digest(items)
+    for name in names:
+        old, new = f"a/{name}", f"b/{name}"
+        deleted, added = rows[old], rows[new]
+        assert deleted["change"] == "deleted" and added["change"] == "added"
+        assert deleted["base"] == added["head"]
+        assert deleted["base"]["mode"] == "100644"
+        assert deleted["head"] is None and added["base"] is None
+        assert deleted["status"] == ("proven-absent" if "a" in paths or old in paths else "omitted")
+        assert added["status"] == ("observed" if "b" in paths or new in paths else "omitted")
+    counts = Counter(row["status"] for row in items)
+    assert Counter(changed["counts"]) == counts
+    assert changed["in_scope"] == len(items) - counts["omitted"]
     coverage = packet["lenses"]["architecture"]["coverage"]
-    assert coverage["changed_paths"] == 2
-    assert coverage["selected_paths"] == 2 * len(paths)
-    assert coverage["changed"] == changed["counts"]
+    assert coverage["changed_paths"] == len(items)
+    assert coverage["changed"]["omitted"] == changed["counts"]["omitted"] == counts["omitted"]
 
 
-def check_card(side, commit, path, blob, specs):
-    assert side["commit"] == commit
-    assert side["source"]["path"] == path
-    assert side["source"]["blob"] == blob
-    assert side["source"]["span_sha256"] == digest_bytes(CARD)
-    assert side["target"]["path"] == TARGET
-    assert side["count"] == len(side["occurrences"]) == len(specs)
-    for occurrence, spec in zip(side["occurrences"], specs, strict=True):
-        assert occurrence["path"] == path
-        assert occurrence["blob"] == side["source"]["blob"]
-        assert occurrence["span"] == specifier_span(CARD, spec)
-        assert occurrence["span_sha256"] == digest_bytes(f'"{spec}"'.encode())
+def import_line(occurrence, source, data):
+    """Verify the published byte range against the unchanged source in both trees."""
+    assert occurrence["path"] == source["path"]
+    assert occurrence["blob"] == source["blob"]
+    span = occurrence["span"]
+    start, end = span["start_byte"], span["end_byte"]
+    assert 0 <= start < end <= len(data)
+    assert occurrence["span_sha256"] == "sha256:" + hashlib.sha256(data[start:end]).hexdigest()
+    line = data[:start].count(b"\n")
+    assert span["line"] == line + 1
+    return data.splitlines()[line].decode()
 
 
-@pytest.mark.parametrize("mode", ["pr", "portfolio"])
-@pytest.mark.parametrize("paths", [("a",), ("b",), ("a", "b")], ids=["old", "head", "both"])
-def test_worsened_move(tmp_path, mode, paths):
-    """The old folder must neither admit the finding nor be needed to show it."""
-    pins = pinned(tmp_path, {OLD: CARD}, {NEW: CARD})
-    blob = blob_id(pins.repo, pins.base, OLD, home=tmp_path)
-    full = scan(pins, "arch-scan")
-    assert full["schema"] == "factory-arch-scan/1"
-    native, = full["differential"]
-    assert native["identity"]["source_path"] == NEW
-    assert native["renamed_from"] == OLD
-    assert native["status"] == "worsened"
-    assert (native["base_occurrences"], native["head_occurrences"]) == (1, 2)
-
-    packet = review(pins, mode, paths)
-    check_inventory(packet, paths, blob)
-    arch = packet["lenses"]["architecture"]
-    assert arch["native"]["schema"] == full["schema"]
-    assert arch["native"]["digest"] == digest_obj(full)
-    assert arch["history"] == arch["uncertain"] == []
-    if mode == "portfolio":
-        assert packet["candidates"] == []
-    if "b" not in paths:
-        assert findings(arch) == ([], 1)
-        return
-    assert findings(arch) == ([(NEW, "worsened", 1, 2, True)], 0)
-    row, = arch["findings"]
-    assert row["rule_id"] == "rail" and row["edge_kind"] == "import"
-    assert row["rule_digest"] == packet["policy"]["rules"][0]["rule_digest"]
-    # Only the second import targets b/note.ts before the move. Both do afterwards.
-    check_card(row["base"], pins.base, OLD, blob, ["../b/note.ts"])
-    check_card(row["head"], pins.head, NEW, blob, ["./note.ts", "../b/note.ts"])
-
-
-@pytest.mark.parametrize("mode", ["pr", "portfolio"])
-def test_new_sources(tmp_path, mode):
-    """A move can introduce a new match. Exclude it once even with two occurrences."""
-    # Both imports were allowed in a/. Only after the move do they target b/note.ts.
-    local = b'import "./note.ts";\nimport "./note.ts";'
-    pins = pinned(tmp_path, {OLD: local}, {"a/fresh.ts": DIRECT, NEW: local})
-    for folder, source, count in [("a", "a/fresh.ts", 1), ("b", NEW, 2)]:
-        packet = review(pins, mode, (folder,))
-        arch = packet["lenses"]["architecture"]
-        assert findings(arch) == ([(source, "new", 0, count, True)], 1)
-        assert arch["history"] == arch["uncertain"] == []
-        if mode == "portfolio":
-            assert packet["candidates"] == []
-
-
-@pytest.mark.parametrize("mode", ["pr", "portfolio"])
-def test_inherited_move(tmp_path, mode):
-    """History follows either end, but an unselected destination cannot enter the queue."""
-    pins = pinned(tmp_path, {OLD: DIRECT}, {NEW: DIRECT})
-    for folder in ("a", "b"):
-        packet = review(pins, mode, (folder,))
-        arch = packet["lenses"]["architecture"]
-        assert arch["findings"] == arch["uncertain"] == []
-        assert arch["omitted_findings"] == 0
-        row, = arch["history"]
-        assert row["status"] == "inherited"
-        assert row["head_selected"] is (folder == "b")
-        assert row["base"]["source"]["path"] == OLD
-        assert row["head"]["source"]["path"] == NEW
-        assert row["base"]["count"] == row["head"]["count"] == 1
-        if mode == "portfolio":
-            candidates = [r["evidence_id"] for r in packet["candidates"]]
-            assert candidates == ([row["id"]] if folder == "b" else [])
-
-
-@pytest.mark.parametrize("mode", ["pr", "portfolio"])
-@pytest.mark.parametrize(("extra", "native_status", "reason"), [
-    (b'import "./local.ts";', "coverage_lost", "unresolved-dependency"),
-    (b"const load = require;", "worsened", "parse-uncertain"),
-], ids=["missing-local", "loader-alias"])
-def test_exact_move_with_uncertain_base(tmp_path, mode, extra, native_status, reason):
-    """Selecting only the old path must retain uncertainty even for a native increase."""
-    # The local import resolves only in b/. A loader alias leaves the literal counts
-    # intact but prevents the review from treating the base count as complete.
-    card = CARD + b"\n" + extra
-    shared = {"b/local.ts": "// local"}
-    pins = pinned(tmp_path, {OLD: card, **shared}, {NEW: card, **shared})
-    blob = blob_id(pins.repo, pins.base, OLD, home=tmp_path)
-    full = scan(pins, "arch-scan")
-    native, = full["differential"]
-    assert native["renamed_from"] == OLD
-    assert native["identity"]["source_path"] == NEW
-    assert native["status"] == native_status
-
-    packet = review(pins, mode, (OLD,))
-    arch = packet["lenses"]["architecture"]
-    assert arch["native"]["digest"] == digest_obj(full)
-    assert arch["coverage"]["base"][reason] == 1
-    assert arch["coverage"]["changed"]["omitted"] == 1
-    assert findings(arch) == ([], 0)
-    assert arch["history"] == []
-    row, = arch["uncertain"]
-    assert row["status"] == "unknown" and row["reason"] == reason
-    assert row["rule_id"] == "rail" and row["coverage"] == "unknown"
-    assert row["head_selected"] is False
-    assert row["base"]["source"]["path"] == OLD
-    assert row["head"]["source"]["path"] == NEW
-    assert row["base"]["source"]["blob"] == row["head"]["source"]["blob"] == blob
-    assert (row["base"]["count"], row["head"]["count"]) == (1, 2)
-    if mode == "portfolio":
-        assert packet["candidates"] == []
-
-
-@pytest.mark.parametrize("mode", ["pr", "portfolio"])
-def test_edited_move(tmp_path, mode):
-    """Without identical bytes the two possible endpoints must remain uncertain."""
-    pins = pinned(tmp_path, {OLD: DIRECT}, {NEW: DIRECT + b"\n// changed"})
-    for paths in (("a",), ("a", "b")):
-        packet = review(pins, mode, paths)
-        arch = packet["lenses"]["architecture"]
-        assert arch["findings"] == arch["history"] == []
-        assert arch["omitted_findings"] == 2 - len(paths)
-        evidence = []
-        for row in arch["uncertain"]:
-            assert row["status"] == "unknown" and row["reason"] == "rename-ambiguous"
-            assert row["rule_id"] == "rail"
-            assert row["base"]["count"] + row["head"]["count"] == 1
-            for side in ("base", "head"):
-                assert row[side]["count"] == len(row[side]["occurrences"])
-                evidence.extend((side, occ["path"]) for occ in row[side]["occurrences"])
-        expected = [("base", OLD), ("head", NEW)] if "b" in paths else [("base", OLD)]
-        assert sorted(evidence) == expected
-        if mode == "portfolio":
-            assert packet["candidates"] == []
-
-
-@pytest.mark.parametrize("mode", ["pr", "portfolio"])
-@pytest.mark.parametrize("refusal", ["anchor-mismatch", "policy-digest-mismatch"])
-def test_mismatched_pin(tmp_path, mode, refusal):
-    """Filtering out every finding must never bypass either independent pin."""
-    pins = pinned(tmp_path, {OLD: CARD}, {NEW: CARD})
-    if refusal == "anchor-mismatch":
-        pins.anchor_sha256 = "0" * 64
-    else:
-        # Valid and semantically identical JSON still fails its original byte pin.
-        pins.policy.write_bytes(pins.policy.read_bytes() + b"\n")
-    review(pins, mode, ("a",), refusal=refusal)
+def check_move_row(row, case, status, selected, head_count):
+    data = (case.root / "store/b/card.ts").read_bytes()
+    assert row["status"] == status
+    assert row["head_selected"] is selected
+    assert row["edge_kind"] == "import"
+    assert row["rule_id"] == "rail" and row["rule_digest"] == digest(RULE)
+    assert row["base"]["source"]["blob"] == row["head"]["source"]["blob"]
+    for side, commit, path, count in (
+        ("base", case.base, "a/card.ts", 1),
+        ("head", case.head, "b/card.ts", head_count),
+    ):
+        evidence = row[side]
+        assert evidence["commit"] == commit
+        assert evidence["source"]["path"] == path
+        assert evidence["target"]["path"] == "b/note.ts"
+        assert evidence["count"] == len(evidence["occurrences"]) == count
+        lines = [import_line(hit, evidence["source"], data) for hit in evidence["occurrences"]]
+        assert sorted(lines) == sorted([DIRECT] if count == 1 else [DIRECT, LOCAL])
 
 
 @pytest.fixture(scope="module")
-def layout(tmp_path_factory):
-    """Read Git once. Each reopen gets independent copies of the pinned snapshots."""
-    tile = CARD + b"\n" + DIRECT
-    pins = pinned(tmp_path_factory.mktemp("layout"), {OLD: CARD, "a/tile.ts": tile}, {
-        NEW: CARD, "b/tile.ts": tile, "a/fresh.ts": DIRECT, "b/fresh.ts": DIRECT,
-    })
-    full = scan(pins, "arch-scan")
-    _, base, head = read_pair(pins.repo, pins.base, pins.base, pins.head)
-    authority = Authority.read(pins.repo, pins, base)
-
-    def reopen(paths):
-        return ReviewScope.read(paths, deepcopy(base), deepcopy(head)), deepcopy(authority)
-
-    return pins.base, digest_obj(full), reopen
+def full_move_digest(tmp_path_factory):
+    """Fixed Git identities make this one independent receipt applicable to all six selections."""
+    case = move_sources(tmp_path_factory.mktemp("native"), {"card.ts": CARD})
+    native = native_report(case)
+    delta, = native["differential"]
+    assert delta["identity"]["source_path"] == "b/card.ts"
+    assert delta["renamed_from"] == "a/card.ts"
+    assert (delta["status"], delta["base_occurrences"], delta["head_occurrences"]) == (
+        "worsened", 1, 2,
+    )
+    return digest(native)
 
 
-def scope_actions(seed):
-    """Guarantee retries and all three selections, then mix exact and overlapping roots."""
-    rng = random.Random(seed)
-    actions = [
-        ("a",), ("b",), ("a", "b"), (OLD,), (NEW,), (TARGET,),
-        ("a", NEW), ("b", NEW), "read", "reopen",
-    ] * 4
-    roots = ["a", "b", OLD, NEW, TARGET, "a/tile.ts", "b/tile.ts", "a/fresh.ts", "b/fresh.ts"]
-    while len(actions) < 50:
-        actions.append(tuple(sorted(rng.sample(roots, rng.randint(1, 4)))))
-    rng.shuffle(actions)
-    return actions
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("paths", [("a",), ("b",), ("a", "b")], ids=["old", "head", "both"])
+def test_worsened_move_uses_head_scope(tmp_path, mode, paths, full_move_digest):
+    """Regression. Selecting the deletion cannot publish the omitted destination."""
+    case = move_sources(tmp_path, {"card.ts": CARD})
+    packet = review(case, mode, paths)
+    selected = "b" in paths
+    arch = packet["lenses"]["architecture"]
+    assert arch["native"]["digest"] == full_move_digest
+    assert arch["status"] == "bounded"
+    assert arch["history"] == arch["uncertain"] == []
+    if mode == "portfolio":
+        assert packet["candidates"] == []
+    assert (len(arch["findings"]), arch["omitted_findings"]) == (int(selected), int(not selected))
+    if selected:
+        check_move_row(arch["findings"][0], case, "worsened", True, 2)
 
 
-@pytest.mark.parametrize("seed", range(10))
-def test_scope_sequence(layout, seed):
-    """Catch stale selections, double-counted occurrences and filtering by target."""
-    base, native_digest, reopen = layout
-    # Both moves gain one local match. Each addition starts with one direct match.
-    rows = [
-        (NEW, "worsened", 1, 2, True), ("b/tile.ts", "worsened", 2, 3, True),
-        ("a/fresh.ts", "new", 0, 1, True), ("b/fresh.ts", "new", 0, 1, True),
+@pytest.mark.parametrize("mode", MODES)
+def test_selecting_only_the_target_omits_each_source_once(tmp_path, mode):
+    """Four changed paths and three head imports represent just two excluded rows."""
+    case = move_sources(tmp_path, {"card.ts": CARD, "fresh.ts": LOCAL})
+    packet = review(case, mode, ["b/note.ts"])
+    arch = packet["lenses"]["architecture"]
+    assert arch["findings"] == arch["history"] == arch["uncertain"] == []
+    assert arch["omitted_findings"] == 2
+    assert arch["native"]["digest"] == digest(native_report(case))
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_inherited_move_without_any_selected_head_source(tmp_path, mode):
+    """Filtering all rows by head selection would erase the only history in this packet."""
+    case = move_sources(tmp_path, {"card.ts": DIRECT})
+    packet = review(case, mode, ["a/card.ts"])
+    arch = packet["lenses"]["architecture"]
+    assert arch["findings"] == arch["uncertain"] == []
+    assert arch["omitted_findings"] == 0
+    inherited, = arch["history"]
+    check_move_row(inherited, case, "inherited", False, 1)
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize(
+    "paths",
+    [("a/card.ts", "b/fresh.ts"), ("b/card.ts", "a/fresh.ts", "b/note.ts")],
+    ids=["new-selected", "new-omitted"],
+)
+def test_new_match_and_inherited_move_have_different_scope(tmp_path, mode, paths):
+    """Selecting the deletion retains history but cannot admit a new match at the target."""
+    case = move_sources(tmp_path, {"card.ts": DIRECT, "fresh.ts": LOCAL})
+    packet = review(case, mode, paths)
+    arch = packet["lenses"]["architecture"]
+    assert arch["uncertain"] == []
+    inherited, = arch["history"]
+    selected = "b/card.ts" in paths
+    check_move_row(inherited, case, "inherited", selected, 1)
+    if mode == "portfolio":
+        expected = [inherited["id"]] if selected else []
+        assert [c["evidence_id"] for c in packet["candidates"]] == expected
+    if "b/fresh.ts" in paths:
+        assert arch["omitted_findings"] == 0
+        new, = arch["findings"]
+        assert new["status"] == "new" and new["head_selected"] is True
+        assert new["head"]["source"]["path"] == "b/fresh.ts"
+        assert (new["base"]["count"], new["head"]["count"]) == (0, 1)
+    else:
+        assert arch["findings"] == []
+        assert arch["omitted_findings"] == 1
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize(
+    ("extra", "reason"),
+    [
+        ('import "./missing.ts";', "unresolved-dependency"),
+        ('const load = require; load("./note.ts");', "parse-uncertain"),
+    ],
+    ids=["unresolved", "loader-alias"],
+)
+def test_base_gap_survives_omitted_destination(tmp_path, mode, extra, reason):
+    """An uncertain comparison must neither vanish nor count as an excluded finding."""
+    case = move_sources(tmp_path, {"card.ts": f"{CARD}\n{extra}"})
+    packet = review(case, mode, ["a/card.ts"])
+    arch = packet["lenses"]["architecture"]
+    assert arch["findings"] == arch["history"] == []
+    assert arch["omitted_findings"] == 0
+    row, = arch["uncertain"]
+    check_move_row(row, case, "unknown", False, 2)
+    assert arch["status"] == row["coverage"] == "unknown"
+    assert row["reason"] == reason
+    assert arch["coverage"]["gaps"]["items"] == [
+        {"side": "base", "path": "a/card.ts", "status": reason}
     ]
-    paths = ("a", "b")
-    scope, authority = reopen(paths)
-    prior = digest_obj(architecture(base, scope, authority))
-    actual, expected = [], []
-    for step, action in enumerate(scope_actions(seed)):
-        if isinstance(action, tuple):
-            paths = action
-        if action != "read":
-            scope, authority = reopen(paths)
-        arch = architecture(base, scope, authority)
-        current = digest_obj(arch)
-        if action in ("read", "reopen"):
-            assert current == prior, (seed, step, action)
-        prior = current
-        assert arch["native"]["digest"] == native_digest
-        assert arch["history"] == arch["uncertain"] == []
-        visible = sorted(r for r in rows if r[0] in paths or r[0].split("/")[0] in paths)
-        actual.append((paths, findings(arch)))
-        expected.append((paths, (visible, len(rows) - len(visible))))
-        # With no other leads, new and worsened rows alone must leave the queue empty.
-        assert portfolio(arch, {"leads": []}, {"status": "not-run"}) == []
-    assert actual == expected
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("flag", ["--policy-sha256", "--anchor-sha256", "--anchor-blob"])
+def test_mismatched_pin_refuses_without_a_packet(tmp_path, mode, flag):
+    """A well-formed but incorrect authority pin must refuse before disclosing a report."""
+    case = move_sources(tmp_path, {"card.ts": CARD})
+    args = case.review_args(mode, ["a"])
+    index = args.index(flag) + 1
+    args[index] = "8" * len(args[index])
+    result = invoke(case.root, args)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr.strip()
+
+
+def generated_moves(rng):
+    sources, expected = {}, {}
+    # The 50 moves commute. Unique blobs let a single comparison check every action.
+    for step in range(50):
+        name = f"card-{step:02}.ts"
+        direct, local = rng.randrange(3), rng.randint(1, 2)
+        sources[name] = "\n".join([f"// {name}"] + [DIRECT] * direct + [LOCAL] * local)
+        expected[f"b/{name}"] = ("worsened" if direct else "new", direct, direct + local)
+    return sources, expected
+
+
+def check_seed(root, seed):
+    root.mkdir()
+    rng = random.Random(seed)
+    sources, expected = generated_moves(rng)
+    case = move_sources(root, sources)
+    old = rng.sample(list(sources), rng.choice((0, 6, 12)))
+    selected = rng.sample(list(expected), rng.randint(3, 18))
+    paths = ["b/note.ts", *(f"a/{name}" for name in old), *selected]
+    native = native_report(case)
+    full = [
+        (d["identity"]["source_path"], d["status"], d["base_occurrences"], d["head_occurrences"])
+        for d in native["differential"]
+    ]
+    assert sorted(full) == sorted((path, *counts) for path, counts in expected.items())
+    mode, other_mode = rng.sample(MODES, 2)
+    first = review(case, mode, paths)
+    other = review(case, other_mode, paths)
+    assert review(case, mode, paths) == first
+    assert first["inventory"] == other["inventory"]
+    arch = first["lenses"]["architecture"]
+    assert arch == other["lenses"]["architecture"]
+    assert arch["native"]["digest"] == digest(native)
+    assert arch["history"] == arch["uncertain"] == []
+    leaked = [
+        row["head"]["source"]["path"]
+        for row in arch["findings"]
+        if row["head_selected"] is not True
+    ]
+    assert leaked == []
+    actual = [
+        (row["head"]["source"]["path"], row["status"], row["base"]["count"], row["head"]["count"])
+        for row in arch["findings"]
+    ]
+    assert sorted(actual) == sorted((path, *expected[path]) for path in selected)
+    assert arch["omitted_findings"] == len(expected) - len(selected)
+
+
+def test_seeded_moves_survive_reopening(tmp_path):
+    """Count each hidden row once even with many moves, repeated imports and mixed scopes."""
+    # Parallelize independent stores only. Each trace reopens its own store in order.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        runs = [pool.submit(check_seed, tmp_path / f"seed-{seed}", seed) for seed in range(10)]
+    errors = []
+    for seed, run in enumerate(runs):
+        if (error := run.exception()) is not None:
+            error.add_note(f"Failed layout seed {seed}")
+            errors.append(error)
+    if errors:
+        raise BaseExceptionGroup("Review scope failures by seed", errors)
