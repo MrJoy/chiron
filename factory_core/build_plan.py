@@ -26,6 +26,7 @@ from factory_core.provenance import (
     PhaseArtifact,
     ProvenanceBundle,
     ProvenanceClaim,
+    ResolvedClaim,
     verify_intent_provenance,
 )
 
@@ -151,7 +152,7 @@ class BuildStep:
 
     ``configuration`` supplies the per-run values a qualified pattern needs. It is derived IR,
     not a new statement of intent: every step still points at the exact phase items that
-    authorize it, and the plan is discarded whenever any of those artifacts changes.
+    authorize it. A declared renewal preserves a citation only while its intent is unchanged.
     """
 
     step_id: str
@@ -178,11 +179,7 @@ class BuildStep:
             "intent_backreferences": [item.to_dict() for item in self.intent_backreferences],
             "depends_on": list(self.depends_on),
             **({"delivers_verbs": sorted(self.delivers_verbs)} if self.delivers_verbs else {}),
-            **(
-                {"promises_probes": sorted(self.promises_probes)}
-                if self.promises_probes
-                else {}
-            ),
+            **({"promises_probes": sorted(self.promises_probes)} if self.promises_probes else {}),
         }
 
     @classmethod
@@ -373,21 +370,35 @@ def _cycle_nodes(dependencies: Mapping[str, tuple[str, ...]]) -> tuple[str, ...]
     return tuple(sorted(cycles))
 
 
-def _claims(plan: BuildPlan) -> tuple[ProvenanceClaim, ...]:
+def _step_claims(plan: BuildPlan) -> tuple[ProvenanceClaim, ...]:
+    return tuple(
+        ProvenanceClaim(f"build-step:{step_index}:{index}", CLAIM_TASK, reference)
+        for step_index, step in enumerate(plan.steps)
+        for index, reference in enumerate(step.intent_backreferences)
+    )
+
+
+def _oracle_claim_ids(index: int) -> tuple[str, str]:
+    return f"oracle-expectation:{index}", f"oracle-evidence:{index}"
+
+
+def _oracle_claims(plan: BuildPlan) -> tuple[ProvenanceClaim, ...]:
     claims: list[ProvenanceClaim] = []
-    for step_index, step in enumerate(plan.steps):
-        claims.extend(
-            ProvenanceClaim(f"build-step:{step_index}:{index}", CLAIM_TASK, reference)
-            for index, reference in enumerate(step.intent_backreferences)
-        )
     for index, link in enumerate(plan.oracle_links):
-        claims.extend(
-            (
-                ProvenanceClaim(f"oracle-expectation:{index}", CLAIM_TASK, link.expectation),
-                ProvenanceClaim(f"oracle-evidence:{index}", CLAIM_TEST_ASSERTION, link.oracle),
-            )
-        )
+        expectation_id, oracle_id = _oracle_claim_ids(index)
+        claims.append(ProvenanceClaim(expectation_id, CLAIM_TASK, link.expectation))
+        claims.append(ProvenanceClaim(oracle_id, CLAIM_TEST_ASSERTION, link.oracle))
     return tuple(claims)
+
+
+def _canonicalize(reference: IntentBackreference | ResolvedClaim) -> IntentBackreference:
+    """Only the four signed fields participate in coverage, even for citation subclasses."""
+    return IntentBackreference(
+        artifact_id=reference.artifact_id,
+        artifact_digest=reference.artifact_digest,
+        item_id=reference.item_id,
+        intent_digest=reference.intent_digest,
+    )
 
 
 def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
@@ -451,15 +462,14 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
         if artifact.phase in REQUIRED_PHASES and artifact.phase not in artifacts:
             artifacts[artifact.phase] = artifact
             current_phase_digests[artifact.phase] = artifact.content_digest
-    # Phase 3 change 4: the blanket phase-map equality is replaced by per-edge
-    # supersedes resolution (verify_intent_provenance + _canonicalize below) —
-    # a re-signed artifact whose items declare their unchanged predecessors keeps
-    # derived work alive per edge; nothing here compares whole maps any more.
+    # The verifier checks each citation because an amendment may preserve only
+    # some of the items in an earlier artifact.
     if set(plan.phase_artifact_digests) != set(REQUIRED_PHASES):
         issues.append("build-plan-phase-set-incomplete")
+    step_claims = _step_claims(plan)
     provenance_report = verify_intent_provenance(
         bundle.provenance.artifacts,
-        _claims(plan),
+        step_claims + _oracle_claims(plan),
         bundle.provenance.trusted_artifact_digests,
     )
     issues.extend(f"build-plan-provenance:{item}" for item in provenance_report.issues)
@@ -495,7 +505,8 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
             issues.append(f"build-step-intent-empty:{step_id}")
         if not step.configuration:
             issues.append(f"build-step-configuration-empty:{step_id}")
-        if len(step.intent_backreferences) != len(set(step.intent_backreferences)):
+        step_references = {_canonicalize(ref) for ref in step.intent_backreferences}
+        if len(step.intent_backreferences) != len(step_references):
             issues.append(f"build-step-intent-duplicate:{step_id}")
         targets = tuple(item.strip() for item in step.depends_on)
         dependencies[step_id] = tuple(item for item in targets if item in declared_ids)
@@ -514,7 +525,7 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
     required_expectations: set[IntentBackreference] = set()
     operational: set[IntentBackreference] = set()
     for phase, artifact in artifacts.items():
-        references = {artifact.backreference(item) for item in artifact.items}
+        references = {_canonicalize(artifact.backreference(item)) for item in artifact.items}
         if phase == PHASE_PRODUCT_SPECIFICATION:
             upstream.update(references)
             required_expectations.update(references)
@@ -522,41 +533,13 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
             upstream.update(references)
         elif phase == PHASE_OPERATIONAL_MATURITY:
             operational.update(references)
-    # Per-edge supersedes canonicalization (Phase 3 change 4, new host code):
-    # a stale reference maps to its current item ONLY via the exact declared
-    # prior-authority quadruple in the current item's signed supersedes set.
-    current_items: dict[tuple[str, str], tuple[Any, Any]] = {}
-    for phase_artifact in artifacts.values():
-        for item in phase_artifact.items:
-            current_items[(phase_artifact.artifact_id, item.item_id)] = (
-                phase_artifact,
-                item,
-            )
 
-    def _canonicalize(reference: IntentBackreference) -> IntentBackreference:
-        located = current_items.get((reference.artifact_id, reference.item_id))
-        if located is None:
-            return reference
-        phase_artifact, item = located
-        if reference.artifact_digest == phase_artifact.content_digest:
-            return reference
-        for superseded in item.supersedes:
-            if (
-                superseded.artifact_id == reference.artifact_id
-                and superseded.artifact_digest == reference.artifact_digest
-                and superseded.item_id == reference.item_id
-                and superseded.intent_digest == reference.intent_digest
-            ):
-                return phase_artifact.backreference(item)
-        return reference
-
+    # Resolution belongs to the individual claim. A step cannot vouch for an oracle link.
+    resolved = {claim.claim_id: claim for claim in provenance_report.resolved_claims}
     implemented = {
-        canonical
-        for step in plan.steps
-        for canonical in (
-            _canonicalize(reference) for reference in step.intent_backreferences
-        )
-        if canonical in upstream
+        _canonicalize(resolved[claim.claim_id])
+        for claim in step_claims
+        if claim.claim_id in resolved
     }
     for missing in sorted(upstream - implemented, key=lambda row: (row.artifact_id, row.item_id)):
         issues.append(
@@ -569,18 +552,23 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
     verified_links = 0
     if not plan.oracle_links:
         issues.append("build-plan-oracle-links-empty")
-    for link in plan.oracle_links:
-        pair = (_canonicalize(link.expectation), _canonicalize(link.oracle))
+    for index, link in enumerate(plan.oracle_links):
+        expectation_id, oracle_id = _oracle_claim_ids(index)
+        # Unresolved citations retain their signed identity for duplicate detection only.
+        pair = (
+            _canonicalize(resolved.get(expectation_id, link.expectation)),
+            _canonicalize(resolved.get(oracle_id, link.oracle)),
+        )
         if pair in pairs:
             issues.append("build-plan-oracle-link-duplicate")
             continue
         pairs.add(pair)
         canonical_expectation, canonical_oracle = pair
         valid = True
-        if canonical_expectation not in upstream:
+        if expectation_id not in resolved or canonical_expectation not in upstream:
             issues.append("build-plan-oracle-expectation-not-upstream")
             valid = False
-        if canonical_oracle not in operational:
+        if oracle_id not in resolved or canonical_oracle not in operational:
             issues.append("build-plan-oracle-not-operational")
             valid = False
         if valid:
