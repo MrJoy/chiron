@@ -69,11 +69,19 @@ class Lease:
         self.check()
 
 
-def test_note_at_deadline(stem):
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"waiting": True}, {"keep": "garden-1"}],
+    ids=["note", "waiting", "keep"],
+)
+def test_note_at_deadline(stem, options):
     """Catch a retained worker name being treated as permission to renew."""
     stem.claim("worker-a")
     stem.advance(60)
-    stem.note("worker-a")
+    with pytest.raises(Refused) as refused:
+        stem.source.beat("stem", "worker-a", note="stems counted", **options)
+    assert refused.value.reason == "not-holder"
+    stem.check()
 
 
 def test_last_second_renewal(stem):

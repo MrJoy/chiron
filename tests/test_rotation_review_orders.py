@@ -38,7 +38,7 @@ def replace_cursor(root: Path, cursor: object) -> None:
 
 
 @pytest.mark.parametrize("handoff", ["pre_dispatch", "pre_verdict"])
-@pytest.mark.parametrize("cursor", [True, False, "1", 1.0, 1.5, None, 0, -1])
+@pytest.mark.parametrize("cursor", [True, False, "1", "unknown", 1.0, 1.5, None, 0, -1])
 def test_malformed_cursor_cannot_clear_handoff(
     tmp_path: Path, handoff: str, cursor: object
 ) -> None:
@@ -59,6 +59,20 @@ def test_malformed_cursor_cannot_clear_handoff(
 
 
 @pytest.mark.parametrize("handoff", ["pre_dispatch", "pre_verdict"])
+def test_future_cursor_cannot_clear_handoff(tmp_path: Path, handoff: str) -> None:
+    """A stored integer beyond the journal must not count as review coverage."""
+    root = progress_root(tmp_path, every=2)
+    emit(root, handoff, 1)
+    record_assessment(root, progress_assessment(1))
+    emit(root, "pane_delta", 2)
+    replace_cursor(root, 3)
+
+    with pytest.raises(OrchestratorChannelError):
+        require_through(root, 1)
+    assert progress_review_due_now(root, 2) is True
+
+
+@pytest.mark.parametrize("handoff", ["pre_dispatch", "pre_verdict"])
 def test_integer_one_clears_only_the_first_handoff(tmp_path: Path, handoff: str) -> None:
     """Rejecting integer one along with true would leave a spurious notice."""
     root = progress_root(tmp_path, every=2)
@@ -70,6 +84,15 @@ def test_integer_one_clears_only_the_first_handoff(tmp_path: Path, handoff: str)
     assert progress_review_due_now(root, 2) is False
     emit(root, handoff, 3)
     assert progress_review_due_now(root, 3) is True
+
+
+@pytest.mark.parametrize("every", [2, 3])
+def test_cadence_alone_triggers_review_at_threshold(tmp_path: Path, every: int) -> None:
+    """No handoff can mask a missed or premature cadence review."""
+    root = progress_root(tmp_path, every=every)
+    for cursor in range(1, every + 1):
+        emit(root, "cadence", cursor)
+        assert progress_review_due_now(root, cursor) is (cursor == every)
 
 
 @pytest.mark.parametrize("seed", range(10))

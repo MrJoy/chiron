@@ -8,6 +8,8 @@ from hashlib import sha1
 
 import pytest
 
+from factory_core.manifest import digest_obj
+from factory_runtime.arch_scan import comparison
 from factory_runtime.refactor_graph import Graph
 from factory_runtime.review_lenses import architecture
 from factory_runtime.review_objects import Catalog
@@ -50,9 +52,22 @@ def review(lines, *, sibling=False):
         },
         {},
     )
-    native = Graph.read(scope.snapshots["head"].project(set()), authority.arch)
+    graphs = {
+        side: Graph.read(scope.snapshots[side].project(set()), authority.arch)
+        for side in ("base", "head")
+    }
+    native = graphs["head"]
     reasons = {i["reason"] for i in native.scan["scope"]["partial"] if i["path"] == PATH}
     report = architecture(scope.snapshots["base"].commit, scope, authority)
+    # Bind the receipt to both full scans before the lens collapses per-path gaps.
+    full = comparison(
+        graphs["base"].objects.commit,
+        native.objects.commit,
+        {side: graph.scan for side, graph in graphs.items()},
+        {side: graph.objects.objects for side, graph in graphs.items()},
+        authority.arch["rules"],
+    )
+    assert report["native"]["digest"] == digest_obj(full)
     return reasons, report["reasons"], report["coverage"]
 
 
