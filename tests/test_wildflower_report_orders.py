@@ -79,6 +79,12 @@ def report(home, capture=None):
         pytest.param(FENCED, id="backticks"),
         pytest.param(INLINE, id="inline"),
         pytest.param(TILDE, id="tilde"),
+        # W5: only an ASCII letter after <! can start a declaration.
+        pytest.param("<!\n" + FENCED, id="literal-bang-before-fence"),
+        pytest.param("<!7\n" + FENCED, id="digit-after-bang"),
+        pytest.param("<!É\n" + FENCED, id="non-ascii-letter-after-bang"),
+        pytest.param("<!DOCTYPE\n# Plot\n>\n# Ridge", id="declaration"),
+        pytest.param("<!\n# Ridge", id="literal-bang-before-heading"),
         # W5 regression: a plain-text placeholder must leave the opening fence active.
         pytest.param(PLACEHOLDER + FENCED, id="todo-before-fence"),
         pytest.param("<RUN_ID>\n# Ridge", id="placeholder-before-heading"),
