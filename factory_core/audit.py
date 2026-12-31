@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from factory_core.criticality import normalize_label
-from factory_core.handover import DoneComposition, Handover
+from factory_core.handover import DoneComposition, Handover, _effective_handovers
 from factory_core.verdict import (
     TERRITORY_COVERED,
     TERRITORY_KIND_SCENARIO,
@@ -179,7 +179,7 @@ def _verdict_overclaim(verdict: Verdict) -> bool:
 
 
 def _scope_union_gap(composition: DoneComposition, handovers: Sequence[Handover]) -> bool:
-    """A verb nobody delivered that at least one seat believed someone else owned.
+    """A missing verb that a current handover assumes someone else owns.
 
     The code names the *shared silent omission*, not incompleteness in general. A verb
     simply left undone is an ordinary gap and gets no code — conflating the two would fire
@@ -189,12 +189,19 @@ def _scope_union_gap(composition: DoneComposition, handovers: Sequence[Handover]
     missing = _labels(composition.missing_verbs)
     if not missing:
         return False
-    assumed: set[str] = set()
-    for record in handovers:
-        if record.retracts:
-            continue
-        assumed |= _labels(record.scope.assumed_in_scope_by_others)
-    return bool(missing & assumed)
+
+    # compose_done records a reason for every missing verb. Direct callers can
+    # also supply a snapshot of current scopes without reasons or evidence.
+    if composition.reasons or any(record.evidence is not None for record in handovers):
+        effective = _effective_handovers(tuple(handovers), reports=[], hard_reasons=[])
+    else:
+        effective = [record for record in handovers if not record.retracts]
+
+    return any(
+        normalize_label(verb) in missing
+        for record in effective
+        for verb in record.scope.assumed_in_scope_by_others
+    )
 
 
 def _oracle_frame_untested(coverage: CoverageMap) -> bool:
