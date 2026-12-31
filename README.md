@@ -125,6 +125,14 @@ do not silently grant profile access. The default is false. Only the bounded HTT
 sources `~/.profile`; keys never reach coordinator, author or candidate environments.
 
 
+A machine can also hold its runs to rules: which models may start, and who may use Fast
+mode. Name the rules file in the same configuration, and see [Run rules](docs/RUN-RULES.md):
+
+```toml
+[run_rules]
+file = "/path/to/runs.yaml"
+```
+
 If a provider reports a model retired, the Validator checks that provider's current replacement guidance and asks whether to use the suggested replacement. It does not silently migrate models. Unknown names, authentication failures and exhausted quota are not proof of retirement. No static model allowlist or background availability polling is needed.
 
 | Role | Agents it can run | Naming a model (optional) |
@@ -447,7 +455,7 @@ extended attributes and ACLs included, when Git can no longer reproduce them, or
 holds `.git`, `.kindex` or `preserved-kindex`. Apparent bytes are not filesystem free space.
 
 Without `--apply`, cleanup/restore only report their plan. Archival currently supports
-ordinary `factory-harness/3` directories, not arbitrary folders or historical signed
+ordinary `factory-harness/3` and `/4` directories, not arbitrary folders or historical signed
 runs. `--completed` is an explicit declaration that work is finished and all writers
 are stopped; recorded live worker/wrapper processes and exact tmux sessions still
 refuse archival. Startup and archival are serialized. It never stops agents.

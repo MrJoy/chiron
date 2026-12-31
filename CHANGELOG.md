@@ -7,6 +7,12 @@ public API is still pre-1.0.
 
 ### Added
 
+- `[run_rules]` in the operator's configuration holds runs to rules they keep elsewhere: which
+  models may start, for which project, person, run or machine, and who may use Fast mode.
+  Factory asks a rules engine (`signet-eval judge`) before each new start, and records the
+  version and digest it was judged by. A refusal names its rule and the way on; a session that
+  already started is never refused a restart. With rules in place Fast is off unless a rule
+  allows it. Without the section nothing changes. See [Run rules](docs/RUN-RULES.md).
 - Grok runs through `cursor-agent` again, and setup's default Tester is `grok-4.7-high` on
   it, so a plain setup no longer needs `--tester`. Every other hosted model family still
   runs only on its own vendor's CLI, and the `grok` agent is still refused.

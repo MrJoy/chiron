@@ -396,7 +396,8 @@ def repository(root: Path) -> str:
     """The name of the checkout this run was started for, wherever its folder is kept."""
 
     def checkout(row: Row) -> Path:
-        need(row["schema_version"] == "factory-harness/3" and row["run_id"] == root.name)
+        need(row["schema_version"] in ("factory-harness/3", "factory-harness/4")
+             and row["run_id"] == root.name)
         return Path(text(row["repository"]))
 
     def source(row: Row) -> str:
