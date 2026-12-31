@@ -482,6 +482,9 @@ def record(root, seat, state, summary="", *, delivered, reason=None, source="age
         assert saved is not None
         return saved
     with _ledger(Path(root) / "dash-status", seat, write=True) as stream:
+        # A receipt must remain readable through show, even after an interrupted write.
+        for line in stream:
+            _parse(line, run, seat)
         return _append(stream, row)
 
 
