@@ -14,12 +14,23 @@ import pytest
 
 from factory_runtime.prepared_request import prepare_queue_handoff, receipt_document
 
+IDENTITY_FIELDS = ("spec_identity_sha256", "source_ref", "source_evidence_sha256")
 REWORDED_TASK_SHA256 = sha256(b"Arrange all labels in ascending order.\n").hexdigest()
 
 
 def _git(repository: Path, *args: str) -> str:
+    # Detached Git maintenance can remove its lock between the two file snapshots.
     return subprocess.check_output(
-        ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", *args],
+        [
+            "git",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            *args,
+        ],
         cwd=repository,
         env={
             "PATH": os.environ["PATH"],
@@ -111,7 +122,7 @@ def test_receipt_document_returns_exact_pinned_blob(documented_receipt):
     assert result == blob
 
 
-@pytest.mark.parametrize("field", ["spec_identity_sha256", "source_ref", "source_evidence_sha256"])
+@pytest.mark.parametrize("field", IDENTITY_FIELDS)
 def test_receipt_document_rejects_changed_identity(documented_receipt, field):
     repository, receipt, _ = documented_receipt
     # Keep the length and syntax valid so only disagreement with the blob can cause refusal.
@@ -120,6 +131,27 @@ def test_receipt_document_rejects_changed_identity(documented_receipt, field):
     changed = {**receipt, field: replacement}
     with pytest.raises(ValueError):
         receipt_document(repository=repository, receipt=changed)
+
+
+@pytest.mark.parametrize("field", IDENTITY_FIELDS)
+def test_receipt_document_requires_each_identity_field(documented_receipt, field):
+    """A partial copy must not silently inherit an omitted identity from the document."""
+    repository, receipt, _ = documented_receipt
+    partial = receipt.copy()
+    del partial[field]
+    with pytest.raises(ValueError):
+        receipt_document(repository=repository, receipt=partial)
+
+
+def test_receipt_document_rejects_transposed_digests(documented_receipt):
+    """Both original hashes are present, but each must describe its own field."""
+    repository, receipt, _ = documented_receipt
+    evidence = receipt["source_evidence_sha256"]
+    spec = receipt["spec_identity_sha256"]
+    assert evidence != spec
+    swapped = {**receipt, "source_evidence_sha256": spec, "spec_identity_sha256": evidence}
+    with pytest.raises(ValueError):
+        receipt_document(repository=repository, receipt=swapped)
 
 
 def test_receipt_document_allows_changed_task_digest(documented_receipt):
