@@ -368,7 +368,7 @@ def _html_end(line: str, in_paragraph: bool) -> re.Pattern[str] | None:
         return re.compile(r"\?>")
     if tag.startswith("<![CDATA["):
         return re.compile(r"\]\]>")
-    if tag.startswith("<!"):
+    if re.match(r"<![A-Za-z]", tag):
         return re.compile(">")
     if raw := re.match(r"<(pre|script|style|textarea)(?=[ >]|$)", tag, re.I):
         return re.compile(rf"</{raw[1]}>", re.I)
