@@ -173,7 +173,7 @@ class Lab:
         patch.setattr(host_git, "run_host_git", lambda path, args:
                       str(path).encode() if "--show-toplevel" in args else b"1" * 40)
         patch.setattr(version, "build_identity", lambda: {
-            "name": "Factory", "version": "1", "run_rules_schema": "factory-run-rules/1"})
+            "name": "Factory", "version": "1", "harness_schema": run_record.SCHEMA})
         patch.setattr(lane_watchdog, "process_snapshot", lambda: {})
         patch.setattr(shutil, "which", self.which)
         patch.setattr(subprocess, "run", self.tmux)

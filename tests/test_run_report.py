@@ -447,7 +447,7 @@ def test_the_repo_is_the_checkout_and_not_where_the_run_is_kept(tmp_path):
 def test_a_keepers_run_names_the_checkout_that_was_cloned(tmp_path):
     run = Run(tmp_path, launched=())
     home = tmp_path / "keeper"
-    run.write("harness.json", line(schema_version="factory-harness/3", run_id="labels",
+    run.write("harness.json", line(schema_version="factory-harness/4", run_id="labels",
                                    repository=str(home / "repos" / "labels")))
     assert run.told()["repo"] == "labels"
     (home / "clones").mkdir(parents=True)

@@ -62,7 +62,8 @@ def rules(tmp_path):
     return answer
 
 
-OLDER = {"name": "Factory", "version": "0.8.31", "harness_schema": "factory-harness/3"}
+OLDER = {"run_id": "r1", "schema_version": "factory-harness/3", "factory_version": {
+    "name": "Factory", "version": "0.8.31", "harness_schema": "factory-harness/3"}}
 
 
 def keep(root, named):
@@ -70,7 +71,8 @@ def keep(root, named):
     content, digest = run_policy.retained(root.name, named)
     (root / "run-rules.json").write_bytes(content)
     (root / "harness.json").write_text(json.dumps(
-        {"run_id": root.name, "factory_version": build_identity(), "run_rules": digest}))
+        {"run_id": root.name, "schema_version": run_record.SCHEMA,
+         "factory_version": build_identity(), "run_rules": digest}))
 
 
 def lose_both(root, **changes):
@@ -192,6 +194,10 @@ def test_a_run_answers_to_the_rules_it_was_created_with(tmp_path, rules, monkeyp
     lambda root: (root / "harness.json").write_text('{"run_id": "r1"}'),
     lose_both,
     lambda root: lose_both(root, factory_version=None),
+    lambda root: lose_both(root, schema_version=None),
+    lambda root: lose_both(root, schema_version="factory-harness/3"),  # Its build says 4.
+    lambda root: lose_both(root, schema_version="factory-harness/5"),
+    lambda root: lose_both(root, factory_version=OLDER["factory_version"]),
     lambda root: [path.unlink() for path in root.iterdir()],
     lambda root: (root / "harness.json").write_text(json.dumps(
         {**json.loads((root / "harness.json").read_text()), "run_id": "r2"})),
@@ -219,8 +225,9 @@ def test_a_run_that_lost_part_of_its_rules_starts_nothing_new(
     assert capsys.readouterr().out.startswith("off\n")
 
 
+@pytest.mark.parametrize("named", [True, False])
 def test_a_run_from_before_rules_were_kept_answers_to_what_is_configured_now(
-        tmp_path, rules, monkeypatch):
+        tmp_path, rules, monkeypatch, named):
     env = rules(**REFUSE)
     root = tmp_path / "runs" / "r1"
     root.mkdir(parents=True)
@@ -228,7 +235,9 @@ def test_a_run_from_before_rules_were_kept_answers_to_what_is_configured_now(
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("FACTORY_CONFIG", raising=False)
     record = root / "harness.json"
-    record.write_text(json.dumps({"run_id": "r1", "factory_version": OLDER}))
+    # Its first runs are from before the build that made a run was named in it.
+    record.write_text(json.dumps(
+        {key: OLDER[key] for key in OLDER if named or key != "factory_version"}))
     assert run_policy.main(ask) == 0
     monkeypatch.setenv("FACTORY_CONFIG", env["FACTORY_CONFIG"])
     assert run_policy.main(ask) == run_policy.REFUSED
@@ -535,6 +544,8 @@ def test_a_spoiled_record_is_never_permission(seat, spoil):
 
 
 def test_a_run_from_before_these_records_keeps_the_selection_its_launcher_names(seat):
+    current = (seat.root / "harness.json").read_text()
+    (seat.root / "harness.json").write_text(json.dumps(OLDER))
     launcher = seat.root / "validator" / "launch-0001.sh"
     launcher.write_text("#!/bin/sh\nexec env -i FACTORY_VALIDATOR_AGENT=codex "
                         "FACTORY_VALIDATOR_MODEL= FACTORY_VALIDATOR_EFFORT= codex\n")
@@ -550,6 +561,11 @@ def test_a_run_from_before_these_records_keeps_the_selection_its_launcher_names(
     registered = (seat.root / "validator-process.json").stat().st_mtime
     os.utime(later, (registered + 5, registered + 5))
     assert not seat.is_new(SAME) and seat.is_new(OTHER)
+    # A run that records its starts and has none has lost them. Its launcher proves nothing.
+    (seat.root / "harness.json").write_text(current)
+    assert seat.is_new(SAME)
+    (seat.root / "harness.json").unlink()
+    assert seat.is_new(SAME)
 
 
 def test_a_started_run_comes_back_without_a_readable_configuration(seat, rules):

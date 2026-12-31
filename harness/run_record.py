@@ -40,7 +40,7 @@ if not __package__:
 dash_status = (importlib.import_module("harness.dash_status") if __package__
                else importlib.import_module("dash_status"))
 
-SCHEMA = "factory-harness/3"
+LEGACY_SCHEMA, SCHEMA = SCHEMAS = ("factory-harness/3", "factory-harness/4")
 START_LOG = "coordinator-starts.jsonl"
 START_SCHEMA = "factory-coordinator-start/1"
 
@@ -293,7 +293,7 @@ def load(runs: Path, run: str, *, bounded: bool = False) -> tuple[Path, dict]:
         doc = read_bounded_json(root / "harness.json")
     else:
         doc = read_json(root / "harness.json")
-    if doc.get("schema_version") != SCHEMA or doc.get("run_id") != run:
+    if doc.get("schema_version") not in SCHEMAS or doc.get("run_id") != run:
         raise ValueError(
             "this command requires a local task record; "
             "historical signed runs are preserved, not adopted"
@@ -325,7 +325,7 @@ def builder_attribution(doc: dict) -> dict:
     """Render only the retained builder identity; never consult the current installation."""
     identity = doc.get("factory_version")
     identity = dict(identity) if isinstance(identity, dict) else {}
-    if doc.get("schema_version") == SCHEMA and identity:
+    if doc.get("schema_version") in SCHEMAS and identity:
         identity.setdefault("name", "Factory")  # Name implicit in older Factory run records.
     name, version = identity.get("name"), identity.get("version")
     known = all(isinstance(value, str)
@@ -1521,7 +1521,9 @@ def _started_selection(root: Path, role: str, bind: bool = False) -> dict[str, s
     try:
         rows = [row for row in _coordinator_starts(root) if row["role"] == role]
         if not rows:
-            return _legacy_selection(root, role)
+            # Only a run from before starts were recorded may go by its launcher instead.
+            legacy = _run_policy().generation(root)["schema_version"] == LEGACY_SCHEMA
+            return _legacy_selection(root, role) if legacy else None
         start = _confirmed_start(rows)
         session = _coordinator_session(root, role)
         if start is None:

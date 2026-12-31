@@ -455,7 +455,7 @@ extended attributes and ACLs included, when Git can no longer reproduce them, or
 holds `.git`, `.kindex` or `preserved-kindex`. Apparent bytes are not filesystem free space.
 
 Without `--apply`, cleanup/restore only report their plan. Archival currently supports
-ordinary `factory-harness/3` directories, not arbitrary folders or historical signed
+ordinary `factory-harness/3` and `/4` directories, not arbitrary folders or historical signed
 runs. `--completed` is an explicit declaration that work is finished and all writers
 are stopped; recorded live worker/wrapper processes and exact tmux sessions still
 refuse archival. Startup and archival are serialized. It never stops agents.

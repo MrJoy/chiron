@@ -58,6 +58,7 @@ START, FAST = "factory.run.start", "factory.run.fast"
 REFUSED = 77
 TIMEOUT = 10
 KEPT, KEPT_SCHEMA = "run-rules.json", "factory-run-rules/1"
+LEGACY_RUN, RUN = "factory-harness/3", "factory-harness/4"
 ENGINE, RULES_ENV = "signet-eval", "FACTORY_RUN_RULES"
 # What a start is known by. Launchers pass a function that finds it, called only when rules
 # are configured: a machine without them runs nothing extra.
@@ -164,40 +165,41 @@ def retained(run: str, named: Mapping[str, str] | None) -> tuple[bytes, str]:
     return content, _digest(content)
 
 
-def _document(root: Path) -> dict[str, Any] | None:
-    """The run's own record, or None where there is none."""
+def generation(root: Path) -> dict[str, Any]:
+    """The run's own record, once it says which generation of run it describes.
 
-    try:
-        document = json.loads((root / "harness.json").read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    if not isinstance(document, dict):
-        raise ValueError("the run's record is not an object")
+    ``schema_version`` says so, and the Factory build that made the run has to say the same.
+    Generation 4 is created with its rules and start records, so one without them lost them.
+    Generation 3 is from before either, and its first runs from before builds were named.
+    Anything else is unknown: an error."""
+
+    record = root / "harness.json"
+    document = json.loads(record.read_text(encoding="utf-8"))
+    if not isinstance(document, dict) or document.get("run_id") != root.name:
+        raise ValueError(f"{record} does not name this run")
+    build, schema = document.get("factory_version"), document.get("schema_version")
+    named = isinstance(build, dict) and build.get("harness_schema") == schema
+    if not (schema in (LEGACY_RUN, RUN) and named
+            or schema == LEGACY_RUN and "factory_version" not in document):
+        raise ValueError(f"{record} does not say which generation of Factory made this run")
     return document
 
 
 def held_to(root: Path, environ: Mapping[str, str] | None = None) -> dict[str, str] | None:
     """The rules the run at ``root`` was created with, or None where it was created with none.
 
-    What tells a run that lost its rules from one that never kept any is the build that created
-    it, which the run's record identifies apart from the rules. A build that keeps rules left
-    the file and its digest, and both must be there and agree. A build from before that left
-    neither, and its runs are held to what is configured now. A run whose record is gone, or
-    does not say which build made it, could be either, so its rules are unknown: an error."""
+    A run that keeps its rules has the file and its digest, and both must be there and agree.
+    One from before has neither, and is held to what is configured now. Any other state means
+    its rules are not known: an error."""
 
-    document = _document(root)
-    if document is None or document.get("run_id") != root.name:
-        raise ValueError(f"{root / 'harness.json'} is missing or does not name this run")
-    build = document.get("factory_version")
-    if not isinstance(build, dict) or not isinstance(build.get("version"), str):
-        raise ValueError(f"{root / 'harness.json'} does not say which Factory made this run")
+    document = generation(root)
     try:
         content = (root / KEPT).read_bytes()
     except FileNotFoundError:
         content = None
-    if "run_rules_schema" not in build and "run_rules" not in document and content is None:
+    if document["schema_version"] == LEGACY_RUN and "run_rules" not in document and content is None:
         return configured(environ)
-    if (build.get("run_rules_schema") != KEPT_SCHEMA or content is None
+    if (document["schema_version"] != RUN or content is None
             or document.get("run_rules") != _digest(content)):
         raise ValueError(f"the run's own record of its rules, {root / KEPT}, is incomplete")
     kept = json.loads(content)
@@ -320,7 +322,7 @@ def claude_environment(fast: str) -> dict[str, str]:
 
 
 def _repository(root: Path) -> Path | None:
-    named = (_document(root) or {}).get("repository")
+    named = generation(root).get("repository")
     return Path(named) if isinstance(named, str) and named else None
 
 
