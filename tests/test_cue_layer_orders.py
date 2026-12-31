@@ -4,13 +4,19 @@ Each sheet importer contributes one lexical occurrence. Only the presence
 of the stage file decides whether that occurrence resolves exactly.
 """
 
+import cProfile
+import json
 import random
+import shutil
+from collections import Counter
 
 import pytest
 
+from factory_core.arch_layers import compare_layers
 from factory_core.arch_lexer import edges, literal_edges_complete
-from tests.arch_scan_support import specifier_span
-from tests.test_independent_arch_layers import comparison, compiled, oid, snapshot
+from tests.arch_scan_support import commit_all, init_repo, specifier_span, write_files
+from tests.test_independent_arch_layer_cli import cli, declaration_file, refusal
+from tests.test_independent_arch_layers import blobs, comparison, compiled, oid, snapshot
 
 LIGHT = "stage/light.ts"
 RISE = "sheet/rise.ts"
@@ -170,3 +176,180 @@ def test_staging_order_cannot_drop_or_duplicate_a_parent(seed, policy):
     assert staged == batch
     assert check_report(staged, policy) == check_report(batch, policy)
     check_inherited(batch, staged, policy)
+
+
+DECLARATION = {
+    "schema": "factory-layer-direction/1",
+    "revision": "r1",
+    "layers": [{"id": name, "paths": [name + "/"]} for name in ("stage", "cues")],
+}
+SOURCES = ("cues/left.ts", "cues/right.ts")
+RULE = "layer-direction:cues:stage"
+
+
+def score(leaf, counts):
+    statement = f'import "../{leaf}";\n'.encode()
+    return {
+        leaf: b"export const bell = 1;\n",
+        "cues/rest.ts": b"export {};\n",
+        **{path: statement * count for path, count in counts.items()},
+    }
+
+
+def check_evidence(report, leaf, counts):
+    findings = report["scanner_snapshot"]["findings"]
+    assert len(findings) == sum(n > 0 for n in counts.values())
+    observed = Counter()
+    for finding in findings:
+        source = finding["identity"]["source_path"]
+        assert finding["identity"] == {
+            "source_path": source, "target": "path:" + leaf,
+            "rule_id": RULE, "edge_kind": "import",
+        }
+        for occurrence in finding["occurrences"]:
+            observed[source, occurrence["specifier"], occurrence["span"]["line"]] += 1
+    assert observed == Counter(
+        (source, "../" + leaf, line)
+        for source, n in counts.items() for line in range(1, n + 1)
+    )
+
+
+def check_snapshot(report, leaf, counts):
+    check_evidence(report, leaf, counts)
+    cov = report["layer_coverage"]
+    unsupported = leaf.endswith(".js")
+    members = {path: "cues" for path in (*counts, "cues/rest.ts")}
+    if not unsupported:
+        members[leaf] = "stage"
+    rows = cov["files"]
+    assert Counter((r["path"], r["layer"]) for r in rows) == Counter(members.items())
+    partial = {path for path, n in counts.items() if unsupported and n}
+    assert cov["status"] == ("partial" if partial else "static-only")
+    assert cov["outside_typescript_files"] == int(unsupported)
+    assert cov["file_counts"] == {
+        "declared": len(members), "undeclared": 0,
+        "partial": len(partial), "static_only": len(members) - len(partial),
+    }
+    assert {item["path"] for item in cov["partial"]} == partial
+    check_edges(cov, leaf, counts, partial)
+
+
+def check_edges(cov, leaf, counts, partial):
+    unsupported = leaf.endswith(".js")
+    status = "unknown_target_role" if unsupported else "outward_exact_rule_match"
+    assert Counter(cov["edge_counts"]) == Counter({status: sum(counts.values())})
+    for row in cov["files"]:
+        assert row["status"] == ("partial" if row["path"] in partial else "static-only")
+        assert len(row["edges"]) == counts.get(row["path"], 0)
+        for edge in row["edges"]:
+            assert edge["target"] == "path:" + leaf
+            assert edge["status"] == status
+            assert edge["target_layer"] == (None if unsupported else "stage")
+
+
+def check_transition(report, leaf):
+    changes = report["differential"]
+    assert Counter(report["summary"]) == Counter(row["status"] for row in changes)
+    expected = Counter()
+    for source in SOURCES:
+        if leaf.endswith(".js"):
+            expected[source, "path:stage/bell.ts", "coverage_lost", 1, 0] += 1
+            expected[source, "path:stage/bell.js", "new", 0, 1] += 1
+        else:
+            expected[source, "path:stage/bell.ts", "inherited", 1, 1] += 1
+    assert Counter(
+        (r["identity"]["source_path"], r["identity"]["target"], r["status"],
+         r["base_occurrences"], r["head_occurrences"]) for r in changes
+    ) == expected
+    assert Counter(
+        (r["identity"]["source_path"], r["identity"]["target"], r["classification"])
+        for r in report["layer_review"]
+    ) == Counter(
+        (source, target, "candidate_only" if status == "new" else "not_new")
+        for source, target, status, _, _ in expected
+    )
+
+
+@pytest.mark.parametrize("leaf", ["stage/bell.ts", "stage/bell.js"])
+def test_pinned_history_replays_across_copies(tmp_path, leaf):
+    repo = tmp_path / "original"
+    init_repo(repo, home=tmp_path)
+    counts = dict.fromkeys(SOURCES, 1)
+    write_files(repo, score("stage/bell.ts", counts))
+    base = commit_all(repo, "first", home=tmp_path)
+    (repo / "stage/bell.ts").unlink()
+    write_files(repo, score(leaf, counts))
+    head = commit_all(repo, "second", home=tmp_path)
+    fresh = shutil.copytree(repo, tmp_path / "fresh")
+    decl, pin = declaration_file(tmp_path / "layers.json", DECLARATION)
+    refusal(cli(repo, tmp_path, base, head, decl, "0" * 64))
+    outputs = []
+    for path in (repo, repo, fresh):
+        result = cli(path, tmp_path, base, head, decl, pin)
+        assert result.returncode == 0, result.stderr
+        outputs.append(result.stdout)
+    assert outputs[0] == outputs[1] == outputs[2]
+    report = json.loads(outputs[0])
+    assert report["requested"] == {"base": base, "head": head}
+    assert report["head"]["layer_coverage"]["declaration_sha256"] == pin
+    check_transition(report, leaf)
+    check_snapshot(report["base"], "stage/bell.ts", counts)
+    check_snapshot(report["head"], leaf, counts)
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_cue_edits_preserve_membership_and_occurrences(seed):
+    rng = random.Random(seed)
+    policy = compiled(DECLARATION)
+    counts = dict.fromkeys(SOURCES, 1)
+    leaf = "stage/bell.ts"
+    before = score(leaf, counts)
+    for _ in range(50):
+        source = rng.choice((*SOURCES, None))
+        if source is None:
+            leaf = "stage/bell.js" if leaf.endswith(".ts") else "stage/bell.ts"
+        else:
+            counts[source] = (counts[source] + rng.randint(1, 3)) % 4
+        after = score(leaf, counts)
+        report = comparison(before, after, policy)
+        check_snapshot(report["head"], leaf, counts)
+        assert Counter(report["summary"]) == Counter(r["status"] for r in report["differential"])
+        before = after
+
+
+def test_same_layer_javascript_survives_snapshot_validation():
+    files = {"cues/bell.js": b"", "cues/left.ts": b'import "./bell.js";\n'}
+    head = comparison(files, files, compiled(DECLARATION))["head"]
+    assert head["scanner_snapshot"]["findings"] == []
+    (row,) = head["layer_coverage"]["files"]
+    assert row["status"] == "partial"
+    (edge,) = row["edges"]
+    assert edge["status"] == "unknown_target_role"
+    assert edge["target_layer"] is None
+
+
+def comparison_calls(extra_layers, occurrences):
+    # Extra inner layers cannot change which rules apply to cues.
+    layers = DECLARATION["layers"] + [
+        {"id": f"band{i}", "paths": [f"band{i}/"]} for i in range(extra_layers)
+    ]
+    policy = compiled({**DECLARATION, "layers": layers})
+    files = {f"stage/n{i}.js": b"" for i in range(64)}
+    files[SOURCES[0]] = "".join(
+        f'import "../stage/n{i}.js";\n' for i in range(occurrences)
+    ).encode()
+    base = snapshot("base", files, policy)
+    head = snapshot("head", files, policy)
+    ids = {path: entry[0] for path, entry in blobs(files)[0].items()}
+    with cProfile.Profile() as profile:
+        report = compare_layers(base, head, {"base": ids, "head": ids}, policy)
+    assert len(report["head"]["scanner_snapshot"]["findings"]) == occurrences
+    return sum(stat.callcount for stat in profile.getstats())
+
+
+def test_policy_traversals_do_not_scale_with_unsupported_imports():
+    # Subtract fixed policy work. Allow small bookkeeping differences, but
+    # rescanning 120 rules per occurrence would dwarf the two-layer increment.
+    small = comparison_calls(0, 64) - comparison_calls(0, 1)
+    large = comparison_calls(14, 64) - comparison_calls(14, 1)
+    assert 0 < large <= small * 1.1
