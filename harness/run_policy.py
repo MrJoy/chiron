@@ -332,18 +332,22 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="run_policy.py", description=__doc__.splitlines()[0])
     parser.add_argument("--runs", required=True)
     parser.add_argument("--run", required=True)
-    for field in ("role", "agent", "model", "effort"):
+    for field in ("role", "agent", "model"):
         parser.add_argument(f"--{field}", default="")
+    parser.add_argument("--effort", help="empty for the agent's own default; a restart leaves "
+                        "it out when no record says, and then has no Fast")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args(argv)
     root = Path(args.runs) / args.run
+
+    def find() -> Facts:
+        if args.resume and args.effort is None:
+            raise ValueError("no record says which effort this lane runs on")
+        return facts(run=args.run, repository=_repository(root), role=args.role,
+                     agent=args.agent, model=args.model, effort=args.effort or "")
+
     try:
-        decision = decide(
-            lambda: facts(run=args.run, repository=_repository(root),
-                          role=args.role, agent=args.agent, model=args.model,
-                          effort=args.effort),
-            resume=args.resume, rules=lambda: held_to(root),
-        )
+        decision = decide(find, resume=args.resume, rules=lambda: held_to(root))
     except PolicyRefusal as refusal:
         print("\n".join(" ".join(part.split()) for part in (refusal.args[0], refusal.remediation)))
         return REFUSED
