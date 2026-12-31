@@ -283,7 +283,11 @@ def _shifts(
             if head.nested:
                 delta["total"] = len(new) - len(old)
                 delta["non-violations"] = delta["total"] - delta["violations"]
-        # Equal counts can hide exchanged calls even when the file blobs differ.
+            else:
+                # Flat counts cover only violations. An exchange of compliant calls
+                # cannot explain a separate violation added in the same file.
+                old = [call for call in old if call["violation"]]
+                new = [call for call in new if call["violation"]]
         # Unpaired HTTP callers still contribute their observed call identities.
         changed, uncertain = _identity_delta(delta, base, old, head, new)
         if changed:
