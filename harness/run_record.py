@@ -246,12 +246,13 @@ def create(
     # Freeze the namespace before starting a server so cleanup can prove absence
     # even if the caller later changes TMUX_TMPDIR.
     socket_dir = Path(os.environ.get("TMUX_TMPDIR") or "/tmp").resolve()
+    kept_rules, rules_digest = _run_policy().retained(run, _run_policy().configured())
     record = dict(
         dash_instruction=dash_status.SCHEMA,
         dash_reporting_instance=secrets.token_hex(24),
         factory_version=build_identity(),
         system_one_profile=settings.system_one_profile(),
-        run_rules=_run_policy().configured(),
+        run_rules=rules_digest,
         schema_version=SCHEMA,
         run_id=run,
         repository=str(repository),
@@ -279,6 +280,7 @@ def create(
     write_new(root / "TASK.md", task)
     if owner is not None:
         importlib.import_module("harness.dash_admission").initialize(root, record, owner)
+    write_new(root / _run_policy().KEPT, kept_rules)
     write_new(root / "harness.json", (json.dumps(record, indent=2) + "\n").encode())
     return root
 
@@ -1544,7 +1546,7 @@ def _coordinator_policy(root: Path, doc: dict, role: str, chosen: dict[str, str]
         lambda: policy.facts(run=root.name, repository=Path(doc["repository"]), role=role,
                              **chosen),
         resume=_started_selection(root, role) == chosen,
-        rules=lambda: policy.held_to(doc),
+        rules=lambda: policy.held_to(root),
     )
 
 

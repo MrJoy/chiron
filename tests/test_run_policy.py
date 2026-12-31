@@ -60,6 +60,13 @@ def rules(tmp_path):
     return answer
 
 
+def keep(root, named):
+    """What a new run records about its rules, in both places."""
+    content, digest = run_policy.retained(root.name, named)
+    (root / "run-rules.json").write_bytes(content)
+    (root / "harness.json").write_text(json.dumps({"run_id": root.name, "run_rules": digest}))
+
+
 def known(**changes):
     return lambda: {"project": "acme/web", "run": "r1", "role": "coder", "model": "big",
                     **changes}
@@ -150,24 +157,70 @@ def test_a_run_answers_to_the_rules_it_was_created_with(tmp_path, rules, monkeyp
     env = rules(**REFUSE)
     runs = tmp_path / "runs"
     (runs / "r1").mkdir(parents=True)
-    record = runs / "r1" / "harness.json"
     ask = ["--runs", str(runs), "--run", "r1", "--role", "coder", "--agent", "codex"]
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("FACTORY_CONFIG", raising=False)
-    record.write_text(json.dumps({"run_rules": run_policy.configured(env)}))
+    keep(runs / "r1", run_policy.configured(env))
     assert run_policy.main(ask) == run_policy.REFUSED
-    record.write_text(json.dumps({"run_rules": None}))
-    assert run_policy.main(ask) == 0
-    for damaged in ("[]", '{"run_rules": {}}', '{"run_rules": "none"}', "{"):
-        record.write_text(damaged)
-        assert run_policy.main(ask) == run_policy.REFUSED
-        assert run_policy.main([*ask, "--resume"]) == 0
-    # Rules added later do not reach a run that began without any; one with no record of it
-    # is held to what is configured now.
+    # Rules added later do not reach a run that began without any.
     monkeypatch.setenv("FACTORY_CONFIG", env["FACTORY_CONFIG"])
-    record.write_text(json.dumps({"run_rules": None}))
+    keep(runs / "r1", None)
     assert run_policy.main(ask) == 0
-    record.write_text("{}")
+
+
+@pytest.mark.parametrize("lose", [
+    lambda root: (root / "run-rules.json").unlink(),
+    lambda root: (root / "run-rules.json").write_text("{}"),
+    lambda root: (root / "run-rules.json").write_text(
+        (root / "run-rules.json").read_text().replace("rules/1", "rules/2")),
+    lambda root: (root / "harness.json").unlink(),
+    lambda root: (root / "harness.json").write_text("{"),
+    lambda root: (root / "harness.json").write_text("[]"),
+    lambda root: (root / "harness.json").write_text('{"run_id": "r1"}'),
+    lambda root: (root / "harness.json").write_text(json.dumps(
+        {**json.loads((root / "harness.json").read_text()), "run_id": "r2"})),
+    lambda root: keep(root, {"file": "f"}),
+    lambda root: keep(root, "none"),
+])
+@pytest.mark.parametrize("ruled", [True, False])
+def test_a_run_that_lost_part_of_its_rules_starts_nothing_new(
+        tmp_path, rules, monkeypatch, capsys, lose, ruled):
+    """No rules are configured here, so taking the loss for "none" would let it start."""
+    env = rules()
+    root = tmp_path / "runs" / "r1"
+    root.mkdir(parents=True)
+    ask = ["--runs", str(root.parent), "--run", "r1", "--role", "coder", "--agent", "codex"]
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("FACTORY_CONFIG", raising=False)
+    keep(root, run_policy.configured(env) if ruled else None)
+    assert run_policy.main(ask) == 0
+    lose(root)
+    capsys.readouterr()
+    assert run_policy.main(ask) == run_policy.REFUSED
+    assert "which run rules apply cannot be read" in capsys.readouterr().out
+    # What already started comes back, without Fast.
+    assert run_policy.main([*ask, "--resume"]) == 0
+    assert capsys.readouterr().out.startswith("off\n")
+
+
+def test_a_run_from_before_rules_were_kept_answers_to_what_is_configured_now(
+        tmp_path, rules, monkeypatch):
+    env = rules(**REFUSE)
+    root = tmp_path / "runs" / "r1"
+    root.mkdir(parents=True)
+    ask = ["--runs", str(root.parent), "--run", "r1", "--role", "coder", "--agent", "codex"]
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("FACTORY_CONFIG", raising=False)
+    for record in ({"run_id": "r1"}, None):  # Such a run, and a lane outside any run.
+        (root / "harness.json").unlink(missing_ok=True)
+        if record:
+            (root / "harness.json").write_text(json.dumps(record))
+        assert run_policy.main(ask) == 0
+        monkeypatch.setenv("FACTORY_CONFIG", env["FACTORY_CONFIG"])
+        assert run_policy.main(ask) == run_policy.REFUSED
+        monkeypatch.delenv("FACTORY_CONFIG")
+    # A record that does not name the run proves nothing about when it was written.
+    (root / "harness.json").write_text("{}")
     assert run_policy.main(ask) == run_policy.REFUSED
 
 
@@ -359,6 +412,17 @@ def test_a_newer_start_that_was_never_confirmed_does_not_inherit(seat, later):
     assert "bound" not in (seat.root / run_record.START_LOG).read_text()
 
 
+def test_a_newer_unconfirmed_start_does_not_change_what_a_known_conversation_began_with(seat):
+    seat.session(1)
+    seat.register()
+    seat.record("started", SAME)
+    seat.record("planned", OTHER)
+    seat.register(pid=5000)  # The newer window registered; its start was never confirmed.
+    assert not seat.is_new(SAME) and seat.is_new(OTHER)
+    seat.session(2)
+    assert seat.is_new(SAME) and seat.is_new(OTHER)
+
+
 @pytest.mark.parametrize("forge", [
     lambda row: {**row, "worker": {"pid": 5000, "started": "another"}},
     lambda row: {**row, "session": None},
@@ -457,7 +521,7 @@ def test_a_coordinator_starts_on_what_the_rules_settle_and_is_recorded(tmp_path,
     # An earlier Factory's launcher is read by these three names, so they must stay in it.
     assert all(f"FACTORY_VALIDATOR_{field}=" in text
                for text in launchers for field in ("AGENT", "MODEL", "EFFORT"))
-    assert json.loads((root / "harness.json").read_text())["run_rules"] == {
+    assert run_policy.held_to(root, {}) == {
         "file": str(rules.folder / "answers.json"), "engine": str(rules.folder / "engine")}
     rows = [json.loads(line) for line in (root / run_record.START_LOG).read_text().splitlines()]
     assert {(row["state"], row["role"], row["policy"]["version"], row["policy"]["fast"])

@@ -9,8 +9,9 @@ operator's configuration names both:
     engine = "signet-eval"        # the default: found on PATH
 
 ``FACTORY_RUN_RULES`` and ``FACTORY_RUN_RULES_ENGINE`` name them instead, and outrank the file,
-for whoever packages Factory for others. A run keeps the names it was created with, so all its
-seats and lanes answer to one file and none depends on the environment that starts it.
+for whoever packages Factory for others. A run keeps the names it was created with, in
+``run-rules.json``, whose digest its ``harness.json`` holds. So all its seats and lanes answer
+to one file, none depends on the environment that starts it, and losing either part is seen.
 
 The engine is run as ``ENGINE judge --rules FILE`` with two questions on stdin, in the
 signet-judge/1 protocol: ``factory.run.start`` and ``factory.run.fast``. Both answers come
@@ -33,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import importlib
 import json
 import os
@@ -55,6 +57,7 @@ PROTOCOL = "signet-judge/1"
 START, FAST = "factory.run.start", "factory.run.fast"
 REFUSED = 77
 TIMEOUT = 10
+KEPT, KEPT_SCHEMA = "run-rules.json", "factory-run-rules/1"
 ENGINE, RULES_ENV = "signet-eval", "FACTORY_RUN_RULES"
 # What a start is known by. Launchers pass a function that finds it, called only when rules
 # are configured: a machine without them runs nothing extra.
@@ -149,18 +152,59 @@ def configured(environ: Mapping[str, str] | None = None) -> dict[str, str] | Non
             "engine": shutil.which(engine, path=env.get("PATH")) or engine}
 
 
-def held_to(document: Mapping[str, Any], environ: Mapping[str, str] | None = None,
-            ) -> dict[str, str] | None:
-    """The rules a run's own record names. A run from before that was kept has none there, and
-    is held to what is configured now."""
+def _digest(content: bytes) -> str:
+    return "sha256:" + hashlib.sha256(content).hexdigest()
 
-    if "run_rules" not in document:
+
+def retained(run: str, named: Mapping[str, str] | None) -> tuple[bytes, str]:
+    """What a new run keeps of the rules it is held to, None included, and its digest."""
+
+    content = (json.dumps({"schema_version": KEPT_SCHEMA, "run_id": run, "rules": named},
+                          indent=2) + "\n").encode()
+    return content, _digest(content)
+
+
+def _document(root: Path) -> dict[str, Any] | None:
+    """The run's own record, or None where there is none."""
+
+    try:
+        document = json.loads((root / "harness.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    if not isinstance(document, dict):
+        raise ValueError("the run's record is not an object")
+    return document
+
+
+def held_to(root: Path, environ: Mapping[str, str] | None = None) -> dict[str, str] | None:
+    """The rules the run at ``root`` was created with, or None where it was created with none.
+
+    Three things are told apart. A run that kept its rules has the file and its digest, and
+    either one alone means that the other was lost. A run from before they were kept has
+    neither, in a record that still names the run; it is held to what is configured now, and so
+    is a lane outside any run. Anything else is unknown, and unknown is an error."""
+
+    document = _document(root)
+    try:
+        content = (root / KEPT).read_bytes()
+    except FileNotFoundError:
+        content = None
+    if content is None and (document is None or "run_rules" not in document):
+        if document is not None and document.get("run_id") != root.name:
+            raise ValueError("the run's own record does not name this run")
         return configured(environ)
-    named = document["run_rules"]
-    if named is not None and not (
+    if (content is None or document is None or document.get("run_id") != root.name
+            or document.get("run_rules") != _digest(content)):
+        raise ValueError(f"the run's own record of its rules, {root / KEPT}, is incomplete")
+    kept = json.loads(content)
+    named = kept["rules"] if isinstance(kept, dict) and kept.keys() == {
+        "schema_version", "run_id", "rules"} else {}
+    if (named is not None and not (
             isinstance(named, dict) and named.keys() == {"file", "engine"}
-            and all(isinstance(value, str) and value.strip() for value in named.values())):
-        raise ValueError("the run's own record of its rules is damaged")
+            and all(isinstance(value, str) and value.strip() for value in named.values()))
+            or (kept["schema_version"], kept["run_id"]) != (KEPT_SCHEMA, root.name)):
+        raise ValueError(f"the run's own record of its rules, {root / KEPT}, is not one "
+                         "this Factory knows")
     return named
 
 
@@ -269,20 +313,8 @@ def claude_environment(fast: str) -> dict[str, str]:
     return {"CLAUDE_CODE_DISABLE_FAST_MODE": "1"} if fast == "off" else {}
 
 
-def _document(runs: str, run: str) -> dict[str, Any]:
-    """The run's own record, or nothing for a run that has none."""
-
-    try:
-        document = json.loads((Path(runs) / run / "harness.json").read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    if not isinstance(document, dict):
-        raise ValueError("the run's record is not an object")
-    return document
-
-
-def _repository(document: Mapping[str, Any]) -> Path | None:
-    named = document.get("repository")
+def _repository(root: Path) -> Path | None:
+    named = (_document(root) or {}).get("repository")
     return Path(named) if isinstance(named, str) and named else None
 
 
@@ -296,12 +328,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument(f"--{field}", default="")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args(argv)
+    root = Path(args.runs) / args.run
     try:
         decision = decide(
-            lambda: facts(run=args.run, repository=_repository(_document(args.runs, args.run)),
+            lambda: facts(run=args.run, repository=_repository(root),
                           role=args.role, agent=args.agent, model=args.model,
                           effort=args.effort),
-            resume=args.resume, rules=lambda: held_to(_document(args.runs, args.run)),
+            resume=args.resume, rules=lambda: held_to(root),
         )
     except PolicyRefusal as refusal:
         print("\n".join(" ".join(part.split()) for part in (refusal.args[0], refusal.remediation)))
