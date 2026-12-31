@@ -1,7 +1,7 @@
 """U-chiron-2781-1 regression. Only a current assumption explains unfinished work.
 
-Every live claim cuts a rib and none balances it. The sequence oracle tracks
-issued changes per ID, independently of the order in which the audit sees them.
+In the seeded histories every live claim cuts a rib and none balances it.
+The oracle tracks issued changes per ID independently of delivery order.
 """
 
 import json
@@ -27,12 +27,13 @@ GAP = "scope-union-gap"
 
 def signed(key: str, position: int, action: str, *, assumed_verb: str = "balance") -> Handover:
     withdrawn = action == "withdraw"
+    completed_verb = "cut" if action == "assume" else action
     record = Handover(
         handover_id=key,
         from_seat="coder",
-        claim="reopen" if withdrawn else "cut",
+        claim="reopen" if withdrawn else completed_verb,
         scope=HandoverScope(
-            completed=() if withdrawn else ("cut",),
+            completed=() if withdrawn else (completed_verb,),
             assumed_in_scope_by_others=(assumed_verb,) if action == "assume" else (),
         ),
         ledger_position=position,
@@ -84,8 +85,8 @@ def assert_unfinished(summary: DoneComposition, *, cut: bool) -> None:
     assert summary.token == ""
 
 
-def expected_row(code: str) -> dict[str, object]:
-    return {"run_id": "kite", "code": code, "count": 1, "vocab_digest": vocabulary_digest()}
+def expected_row(code: str, run_id: str = "kite") -> dict[str, object]:
+    return {"run_id": run_id, "code": code, "count": 1, "vocab_digest": vocabulary_digest()}
 
 
 def single_code(report: AuditReport) -> str:
@@ -159,7 +160,49 @@ def test_each_delivery_tracks_live_assumptions(coverage, seed):
     assert observed == expected
 
 
-def test_distinct_id_keeps_its_assumption_and_retries_count_once(coverage):
+@pytest.mark.parametrize("other_id", ["spar", "spar:left"])
+@pytest.mark.parametrize(("update", "code"), [(None, GAP), ("cut", PLAIN), ("withdraw", PLAIN)])
+def test_typed_assumption_ignores_punctuation_in_another_id(coverage, other_id, update, code):
+    """W5/C1 regression. An unrelated ID cannot hide a current Balance or revive an old one."""
+    rib = signed("rib", 1, "assume", assumed_verb="Balance")
+    assert rib.scope.assumed_in_scope_by_others == ("Balance",)
+    history = (rib, signed(other_id, 2, "cut"))
+    if update is not None:
+        history += (signed("rib", 3, update),)
+    for records in (history, history[::-1]):
+        summary, report = audit(coverage, records)
+        assert_unfinished(summary, cut=True)
+        assert single_code(report) == code
+
+
+@pytest.mark.parametrize(("other_action", "code"), [("cut", PLAIN), ("assume", GAP)])
+def test_disputed_position_cannot_supply_an_assumption_or_cancel_another(
+    coverage, other_action, code
+):
+    """A tie disqualifies rib alone. Neither an older claim nor a retry breaks it."""
+    old = signed("rib", 1, "assume")
+    disputed = signed("rib", 2, "assume")
+    contrary = signed("rib", 2, "cut")
+    other = signed("spar", 3, other_action)
+    history = (old, disputed, disputed, contrary, other)
+    for records in (history, history[::-1]):
+        summary, report = audit(coverage, records)
+        assert_unfinished(summary, cut=True)
+        assert "handover-position-conflict:rib:2" in summary.reasons
+        assert single_code(report) == code
+
+
+def test_higher_verified_assumption_supersedes_a_dispute(coverage):
+    """A conflict below the current position must not silence a genuine gap."""
+    latest = signed("rib", 3, "assume")
+    records = (latest, signed("rib", 2, "cut"), signed("rib", 2, "withdraw"), latest)
+    summary, report = audit(coverage, records)
+    assert_unfinished(summary, cut=True)
+    assert "handover-position-conflict:rib:2" not in summary.reasons
+    assert single_code(report) == GAP
+
+
+def test_distinct_id_keeps_its_assumption_and_retries_count_once(coverage, tmp_path):
     """A later claim for spar cannot supersede rib or add another observed run."""
     rib = signed("rib", 1, "assume")
     spar = signed("spar", 2, "cut")
@@ -171,11 +214,18 @@ def test_distinct_id_keeps_its_assumption_and_retries_count_once(coverage):
     assert retry.rows() == gap.rows()
     _, plain = audit(coverage, (spar,), run_id="glider")
     _, other = audit(coverage, (rib,), run_id="sail")
-    table = frequency_table(gap.rows() + retry.rows() + plain.rows() + other.rows())
-    assert sorted((r["code"], r["firings"], r["runs_observed"]) for r in table) == [
-        (GAP, 2, 3),
-        (PLAIN, 1, 3),
-    ]
+    assert plain.rows() == (expected_row(PLAIN, "glider"),)
+    assert other.rows() == (expected_row(GAP, "sail"),)
+    rows = gap.rows() + retry.rows() + plain.rows() + other.rows()
+    result = run_command(tmp_path, ["audit-table"], {"rows": rows})
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    for table in (frequency_table(rows), json.loads(result.stdout)["table"]):
+        assert sorted((r["code"], r["firings"], r["runs_observed"]) for r in table) == [
+            (GAP, 2, 3),
+            (PLAIN, 1, 3),
+        ]
+        assert {r["vocab_digest"] for r in table} == {vocabulary_digest()}
 
 
 def test_live_assumption_must_name_the_missing_verb(coverage):
@@ -188,19 +238,54 @@ def test_live_assumption_must_name_the_missing_verb(coverage):
     assert single_code(report) == PLAIN
 
 
+@pytest.mark.parametrize("remaining", [(), ("trim",)], ids=["complete", "other-verb-missing"])
+def test_completed_assumed_verb_is_no_longer_a_gap(coverage, remaining):
+    """Once balance is covered, only the remaining work can prevent completion."""
+    coverage = replace(coverage, verb_ids=(*coverage.verb_ids, *remaining))
+    summary, report = audit(coverage, (signed("rib", 1, "assume"), signed("spar", 2, "balance")))
+    assert summary.verdict_disposition == "pass"
+    assert summary.covered_verbs == ("balance", "cut")
+    assert summary.missing_verbs == remaining
+    assert summary.reachable is (not remaining)
+    assert summary.token == ("" if remaining else "__DONE__")
+    assert single_code(report) == PLAIN
+
+
+@pytest.mark.parametrize("fault", ["edited", "wrong-digest", "missing"])
 @pytest.mark.parametrize(
     ("first", "later", "code"), [("assume", "withdraw", GAP), ("cut", "assume", PLAIN)]
 )
-def test_invalid_higher_evidence_cannot_change_an_assumption(coverage, first, later, code):
-    """An edit made after binding the evidence must neither erase nor add a gap."""
-    altered = replace(signed("rib", 2, later), claim="edited")
-    summary, report = audit(coverage, (signed("rib", 1, first), altered))
-    assert_unfinished(summary, cut=True)
+def test_invalid_higher_evidence_cannot_change_an_assumption(coverage, first, later, code, fault):
+    """An unverified update cannot erase or add a gap in an evidence-bound history."""
+    update = signed("rib", 2, later)
+    assert update.evidence is not None
+    if fault == "edited":
+        altered = replace(update, claim="edited")
+    elif fault == "wrong-digest":
+        altered = replace(update, evidence=replace(update.evidence, claimed_digest=digest_obj("x")))
+    else:
+        altered = replace(update, evidence=None)
+    original = signed("rib", 1, first)
+    reason = "missing" if fault == "missing" else "invalid"
+    for records in ((original, altered), (altered, original)):
+        summary, report = audit(coverage, records)
+        assert_unfinished(summary, cut=True)
+        assert f"handover-evidence-{reason}:rib" in summary.reasons
+        assert single_code(report) == code
+
+
+def test_rejected_evidence_alone_is_not_a_bare_scope_snapshot(coverage):
+    """Having no verified claims cannot turn a rejected assumption into a current one."""
+    rejected = replace(signed("rib", 1, "assume"), claim="edited")
+    summary, report = audit(coverage, (rejected,))
+    assert_unfinished(summary, cut=False)
     assert "handover-evidence-invalid:rib" in summary.reasons
-    assert single_code(report) == code
+    assert single_code(report) == PLAIN
 
 
-@pytest.mark.parametrize(("assumed", "code"), [(("balance",), GAP), ((), PLAIN)])
+@pytest.mark.parametrize(
+    ("assumed", "code"), [(("balance",), GAP), (("trim",), PLAIN), ((), PLAIN)]
+)
 def test_bare_scope_snapshot_still_reports_current_assumption(coverage, assumed, code):
     """Older callers can supply the scope without evidence or composition diagnostics."""
     summary = composition(covered=("cut",), missing=("balance",))
@@ -225,7 +310,13 @@ def test_other_pass_codes_survive_supersession(coverage, key, extra):
     _, report = audit(uncovered, records, decision=partial)
     expected = ["oracle-frame-untested", "uncovered-mass-shipped", "verdict-overclaim", *extra]
     assert sorted(report.codes) == sorted(expected)
-    assert sorted(row["code"] for row in report.rows()) == sorted(expected)
+    assert sorted(report.rows(), key=lambda row: row["code"]) == [
+        expected_row(code) for code in sorted(expected)
+    ]
+    table = frequency_table(report.rows())
+    assert sorted((r["code"], r["firings"], r["runs_observed"]) for r in table) == [
+        (code, 1, 1) for code in sorted(expected)
+    ]
 
 
 def test_non_pass_stays_silent_even_with_a_live_assumption(coverage):
@@ -268,12 +359,21 @@ def cli_inputs(candidate, coverage, handovers):
     }
 
 
-def run_cli(directory: Path, coverage: CoverageMap, handovers) -> subprocess.CompletedProcess[str]:
+def run_audit_cli(
+    directory: Path, coverage: CoverageMap, handovers
+) -> subprocess.CompletedProcess[str]:
     candidate = digest_obj("kite")
     inputs = cli_inputs(candidate, coverage, handovers)
-    argv = [sys.executable, "-B", "-P", "-s", "-m", "factory_runtime.cli", "audit"]
-    argv.extend(["--run-id", "kite", "--candidate", candidate])
-    argv.extend(["--evaluated-position", "100", "--validator", "validator"])
+    args = ["audit", "--run-id", "kite", "--candidate", candidate]
+    args.extend(["--evaluated-position", "100", "--validator", "validator"])
+    return run_command(directory, args, inputs)
+
+
+def run_command(
+    directory: Path, args: list[str], inputs: dict[str, object]
+) -> subprocess.CompletedProcess[str]:
+    """Run from the fixture alone and check that only the original inputs remain."""
+    argv = [sys.executable, "-B", "-P", "-s", "-m", "factory_runtime.cli", *args]
     originals = {}
     for name, data in inputs.items():
         path = directory / f"{name}.json"
@@ -303,23 +403,30 @@ def run_cli(directory: Path, coverage: CoverageMap, handovers) -> subprocess.Com
 def test_cli_reports_only_current_assumptions(tmp_path, coverage, key, action, code, order):
     """Replaying an earlier delivery through --handovers cannot revive its assumption."""
     pair = (wire(signed("rib", 1, "assume")), wire(signed(key, 2, action)))
-    result = run_cli(tmp_path, coverage, [pair[i] for i in order])
+    result = run_audit_cli(tmp_path, coverage, [pair[i] for i in order])
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
     payload = json.loads(result.stdout)
     assert payload["run_id"] == "kite"
+    # Even a real gap exits successfully. The explanatory wording can vary.
+    assert "gating" in payload
     assert payload["vocab_digest"] == vocabulary_digest()
     assert payload["codes"] == [code]
     assert payload["rows"] == [expected_row(code)]
 
 
-def test_cli_refuses_malformed_handover_without_partial_report(tmp_path, coverage):
-    """A claim cannot both complete and explicitly exclude cut."""
-    body = signed("rib", 2, "cut").authority_body()
+@pytest.mark.parametrize(("good_pos", "bad_pos"), [(1, 2), (2, 1)], ids=["current", "obsolete"])
+def test_cli_refuses_malformed_handover_without_partial_report(
+    tmp_path, coverage, good_pos, bad_pos
+):
+    """Even an obsolete claim cannot both complete and explicitly exclude cut."""
+    body = signed("rib", bad_pos, "cut").authority_body()
     body["scope"]["explicitly_excluded"] = ["cut"]
     bad = {**body, "evidence": {"body": body, "claimed_digest": digest_obj(body)}}
-    result = run_cli(tmp_path, coverage, [wire(signed("rib", 1, "assume")), bad])
+    result = run_audit_cli(tmp_path, coverage, [wire(signed("rib", good_pos, "assume")), bad])
     assert result.returncode == 2, result
     assert result.stdout == ""
     assert "handover" in result.stderr.lower()
+    assert '"rows"' not in result.stderr
+    assert '"codes"' not in result.stderr
     assert "Traceback" not in result.stderr
