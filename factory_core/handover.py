@@ -323,7 +323,7 @@ def compose_done(
     reasons.extend(f"verb-uncovered-by-handover:{verb}" for verb in missing)
 
     for handover in effective:
-        for assumed in handover.scope.assumed_in_scope_by_others:
+        for assumed in sorted(handover.scope.assumed_in_scope_by_others):
             if assumed not in completed_union:
                 reasons.append(
                     "assumed-but-unclaimed:"
