@@ -266,7 +266,7 @@ def _identity_delta(
 
 
 def _shifts(
-    pairs: dict[Caller, tuple[Row, Row]], base: _Scan, head: _Scan, *, http: bool,
+    pairs: dict[Caller, tuple[Row, Row]], base: _Scan, head: _Scan, *, http: bool, rule_kind: str,
 ) -> set[Caller]:
     """Withhold comparisons when opposing deltas could reflect a move between callers."""
     changes: dict[str, dict[Caller, int]] = {}
@@ -283,9 +283,10 @@ def _shifts(
             if head.nested:
                 delta["total"] = len(new) - len(old)
                 delta["non-violations"] = delta["total"] - delta["violations"]
-            else:
-                # Flat counts cover only violations. An exchange of compliant calls
-                # cannot explain a separate violation added in the same file.
+            elif rule_kind == "required-atomic-argument":
+                # A compliant argument stays compliant across paths, so its move
+                # cannot explain a separate violation. An in-owner call can become
+                # foreign when it moves and must participate in the comparison.
                 old = [call for call in old if call["violation"]]
                 new = [call for call in new if call["violation"]]
         # Unpaired HTTP callers still contribute their observed call identities.
@@ -343,7 +344,7 @@ def mutations(scope: ReviewScope, authority: MutationPolicy) -> Row:
             key: (base.side((rule_id, *key), http=http), head.side((rule_id, *key), http=http))
             for key in sorted(callers)
         }
-        shifted = _shifts(pairs, base, head, http=http)
+        shifted = _shifts(pairs, base, head, http=http, rule_kind=rule["kind"])
         # A disappearing or newly introduced declaration can exchange calls with an
         # existing caller. Its null count must never shield the other end of a move.
         unpaired = http and any(
