@@ -54,6 +54,8 @@ PROTECTED = (
     "Makefile", "GNUmakefile", "*.mk", "justfile", "Taskfile.*", "Rakefile", ".rspec",
     "phpunit.xml*", "pom.xml", "build.gradle*", "Cargo.toml", ".cargo/*", "*/.cargo/*",
 )
+# Only built-in folder names apply at every depth. Configured prefixes stay rooted.
+PROTECTED_FOLDERS = {p.casefold().removesuffix("/") for p in PROTECTED if p.endswith("/")}
 # Files that are tests by their name. A new one is fine. One that was there has to stay as it is.
 TESTS = ("test_*", "*_test.*", "*.test.*", "*.spec.*", "*_spec.*", "*Test.java", "*Test.kt",
          "*Tests.cs", "*Tests.swift")
@@ -90,11 +92,13 @@ class Repository:
     tests: tuple[str, ...] = TESTS
 
 
-def _matches(path: str, patterns: tuple[str, ...]) -> bool:
+def _matches(path: str, patterns: tuple[str, ...], folders: set[str] | None = None) -> bool:
     """Case never counts, because some file systems take both spellings for one file."""
     path = path.casefold()
-    name = path.rpartition("/")[2]
     # A folder that is a link or another repository is listed as one file.
+    if folders and folders.intersection(path.split("/")):
+        return True
+    name = path.rpartition("/")[2]
     return any(f"{path}/".startswith(start := pattern.casefold().lstrip("/"))
                or fnmatch.fnmatchcase(path if "/" in pattern else name, start)
                for pattern in patterns)
@@ -106,8 +110,7 @@ def _older_test(row: Mapping[str, Any], tests: tuple[str, ...]) -> bool:
     by_name = tuple(pattern for pattern in tests if not pattern.endswith("/"))
     if row["status"] == "added" and _matches(row["filename"], by_name):
         return False
-    return any(_matches(name, tests) or TEST_FOLDERS & {*name.casefold().split("/")}
-               for name in names)
+    return any(_matches(name, tests, TEST_FOLDERS) for name in names)
 
 
 def _not_shown(_builder: str | None = None) -> None:
@@ -303,7 +306,8 @@ class Receipts:
             raise Held("too-many-files")
         names = {row[key] for row in files for key in ("filename", "previous_filename")
                  if row.get(key)}
-        if changed := sorted(name for name in names if _matches(name, repo.protected)):
+        if changed := sorted(name for name in names
+                             if _matches(name, repo.protected, PROTECTED_FOLDERS)):
             raise Held("changes-its-own-checks", files=changed)
         if older := sorted(row["filename"] for row in files if _older_test(row, repo.tests)):
             raise Held("changes-existing-tests", files=older)
