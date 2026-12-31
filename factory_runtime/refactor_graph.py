@@ -22,10 +22,15 @@ class Graph:
 
     @classmethod
     def read(cls, obj: ObjectSnapshot, arch: dict[str, Any]) -> "Graph":
+        """Keep parse diagnostics in scan coverage, outside the dependency budget.
+
+        Refactor plans bind the graph through their reachability evidence. Older
+        plans that counted a diagnostic as an edge can fail verification with
+        ``stale-plan`` and must be regenerated.
+        """
         edges: list[Edge] = []
 
         def collect(edge: Edge) -> None:
-            # The scanner retains parse diagnostics in scope.partial outside the edge budget.
             if edge.kind == "unparseable":
                 return
             if len(edges) >= 256:
