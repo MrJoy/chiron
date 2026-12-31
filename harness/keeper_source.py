@@ -413,6 +413,8 @@ class FileSource:
         keep: str | None = None,
     ) -> None:
         with self._owned(task_id, worker) as (record, time):
+            if not self._leased(record, time):
+                raise Refused("not-holder")
             if keep and record.get("keep"):
                 self._verified(record, keep)
             record.update(note=note, waiting=waiting, until=time + record["lease"])
