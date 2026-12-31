@@ -228,25 +228,55 @@ def announce(root: Path, limit: int | None = None) -> subprocess.CompletedProces
 
 def assert_refused(result: subprocess.CompletedProcess[str]) -> None:
     assert result.returncode == 70, (result.stdout, result.stderr)
-    assert not result.stdout.strip()
+    assert result.stdout == ""
     assert result.stderr.strip()
-    assert "proceeded" not in result.stderr
+    # T4/T35: a directory named "proceeded" is not a routing decision.
+    assert not re.search(r'"disposition"\s*:\s*"proceeded"', result.stderr)
+
+
+def assert_register_named(result: subprocess.CompletedProcess[str], path: Path) -> None:
+    root = path.parent.parent
+    assert str(path.relative_to(root)) in result.stderr
+    assert str(root) not in result.stderr
 
 
 def assert_repair_required(result: subprocess.CompletedProcess[str], path: Path) -> None:
     """F-chiron-259-1 / W8: an unnamed error or an unconditional retry risks further damage."""
     assert_refused(result)
-    assert path.name in result.stderr
-    message = result.stderr.replace(str(path), path.name).casefold()
+    assert_register_named(result, path)
     repair = r"\b(?:repair|fix|restor)\w*\b"
-    retry = r"\b(?:retry\w*|try again)\b"
+    assert_required_before_retry(result.stderr, repair)
+
+
+def assert_required_before_retry(diagnostic: str, step: str) -> None:
+    message = diagnostic.casefold()
+    retry = r"\b(?:retr(?:y|ies)\w*|try again)\b"
     assert re.search(
-        rf"{repair}.*?\b(?:before|first|then)\b.*?{retry}|"
-        rf"{retry}.*?\b(?:after|until|once|when)\b.*?{repair}|"
-        rf"\b(?:after|once|when)\b.*?{repair}.*?{retry}",
+        rf"{step}.*?\b(?:before|first|then)\b.*?{retry}|"
+        rf"{retry}.*?\b(?:after|until|once|when)\b.*?{step}|"
+        rf"\b(?:after|once|when)\b.*?{step}.*?{retry}",
         message,
         re.DOTALL,
     ), message
+
+
+def test_interrupted_append_identifies_error_and_requires_inspection(tmp_path: Path) -> None:
+    """W8: a bare OS error gives no way to assess a partial write before retry."""
+    parent = tmp_path / "proceeded"
+    parent.mkdir()
+    root = run_root(parent, "interactive")
+    path = root / "registers" / "side-effects.jsonl"
+    path.parent.mkdir()
+    path.write_bytes(HISTORY)
+
+    result = announce(root, limit=len(HISTORY) + 12)
+
+    assert_refused(result)
+    assert path.read_bytes() == HISTORY + b'{"action":"p'
+    assert os.strerror(errno.EFBIG) in result.stderr
+    assert_register_named(result, path)
+    inspect = r"\b(?:inspect|check|examine|review|verify|look at)\w*\b"
+    assert_required_before_retry(result.stderr, inspect)
 
 
 @pytest.mark.parametrize("prior", [b"", HISTORY], ids=["first-entry", "after-history"])
@@ -289,9 +319,9 @@ def test_announcement_requires_exclusive_access(tmp_path: Path, prior: bytes, lo
         assert_refused(result)
     assert path.read_bytes() == prior
     # W8: a bare OS error leaves the caller guessing which register and when to retry.
-    assert path.name in result.stderr
+    assert_register_named(result, path)
     assert os.strerror(errno.EWOULDBLOCK) in result.stderr
-    message = result.stderr.replace(str(path), path.name).casefold()
+    message = result.stderr.casefold()
     assert "lock" in message
     assert re.search(r"\b(retry\w*|try again)\b", message), message
     assert re.search(r"\b(available|released?|free|clears?|unlocked|lifted)\b", message), message
