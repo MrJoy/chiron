@@ -17,7 +17,6 @@ from harness.model_settings import (
     resolve,
     selection_with_origin,
 )
-from harness.run_record import resident_command
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -46,7 +45,23 @@ def assert_selection(env, explicit, model, origin):
 def test_documented_model_reaches_the_validator_command(validator_env, tmp_path):
     chosen = assert_selection(validator_env, {}, "fixture:small", "environment")
     assert resident_program(chosen["agent"], chosen["model"]) == "ollama"
-    argv = resident_command(chosen["agent"], chosen["model"], chosen["effort"], "task", tmp_path)
+    # The command builder reads FACTORY_LANE_SANDBOX from the process. Give it
+    # the same synthetic environment as the resolver, even on a configured host.
+    result = run_cli(
+        tmp_path,
+        validator_env,
+        "-c",
+        """
+import json
+from pathlib import Path
+from harness.model_settings import resolve
+from harness.run_record import resident_command
+
+print(json.dumps(resident_command(**resolve("validator"), prompt="task", root=Path.cwd())))
+""",
+    )
+    assert result.returncode == 0, result.stderr
+    argv = json.loads(result.stdout)
     assert argv[0] == "ollama"
     assert argv[argv.index("--model") + 1] == "fixture:small"
 
@@ -71,14 +86,32 @@ def test_dedicated_model_cannot_replace_a_choice_or_clear(
         assert refusal.value.code == "invalid-selection"
 
 
-def test_environment_choice_beats_a_local_ollama_default(validator_env, tmp_path):
+@pytest.mark.parametrize(
+    "agent_in_env, dedicated",
+    [(True, "namespace/fixture.v2:tiny-1"), (False, "fixture:small"), (False, "")],
+    ids=["env-agent", "configured-agent", "clear-configured-model"],
+)
+def test_environment_choice_beats_a_local_ollama_default(
+    validator_env, tmp_path, agent_in_env, dedicated
+):
+    # README.md:101 gives environment values precedence over local defaults.
+    # An empty choice must not resurrect a model from the configuration file.
     config = tmp_path / "config.toml"
     config.write_text('[roles.validator]\nagent = "ollama"\nmodel = "local:default"\n')
     validator_env["FACTORY_CONFIG"] = str(config)
+    if not agent_in_env:
+        del validator_env["FACTORY_VALIDATOR_AGENT"]
     del validator_env["FACTORY_VALIDATOR_OLLAMA_MODEL"]
     assert_selection(validator_env, {}, "local:default", "local-config")
-    validator_env["FACTORY_VALIDATOR_OLLAMA_MODEL"] = "namespace/fixture.v2:tiny-1"
-    assert_selection(validator_env, {}, "namespace/fixture.v2:tiny-1", "environment")
+    validator_env["FACTORY_VALIDATOR_OLLAMA_MODEL"] = dedicated
+    assert_selection(validator_env, {}, dedicated, "environment")
+
+
+def test_explicit_switch_to_ollama_keeps_its_model_and_drops_codex_effort(validator_env):
+    # README.md:111,132. Only the effort belongs to the previous adapter.
+    validator_env.update(FACTORY_VALIDATOR_AGENT="codex", FACTORY_VALIDATOR_EFFORT="high")
+    chosen = assert_selection(validator_env, {"agent": "ollama"}, "fixture:small", "environment")
+    assert chosen["effort"] == ""
 
 
 @pytest.mark.parametrize(
