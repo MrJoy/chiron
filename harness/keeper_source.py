@@ -436,6 +436,8 @@ class FileSource:
         self, task_id: str, worker: str, *, evidence: str, stopped: str | None = None,
         commit: str | None = None,
     ) -> None:
-        with self._owned(task_id, worker) as (record, _):
+        with self._owned(task_id, worker) as (record, time):
             self._verified(record, stopped)
+            if not self._leased(record, time):
+                raise Refused("not-holder")
             record.update(evidence=evidence)
