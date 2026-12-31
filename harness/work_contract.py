@@ -193,8 +193,9 @@ def gaps(contract: dict[str, Any]) -> list[str]:
 
     owners: dict[str, list[str]] = {}
     for row in components:
-        for fact in row["owns"]:
-            owners.setdefault(_same(fact), []).append(row["name"])
+        # Count each fact once per component, keeping diagnostics in contract order.
+        for fact in dict.fromkeys(map(_same, row["owns"])):
+            owners.setdefault(fact, []).append(row["name"])
     found += [f"{fact!r} is owned by {' and '.join(who)}; one fact has one owner (A1)"
               for fact, who in owners.items() if len(who) > 1]
 
