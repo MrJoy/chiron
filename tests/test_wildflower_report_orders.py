@@ -78,6 +78,9 @@ def report(home, capture=None):
         pytest.param(FENCED, id="backticks"),
         pytest.param(INLINE, id="inline"),
         pytest.param(TILDE, id="tilde"),
+        pytest.param("<RUN_ID>\n# Ridge", id="placeholder-before-heading"),
+        pytest.param("<RUN_ID>\n" + FENCED, id="placeholder-before-fence"),
+        pytest.param("<RUN_ID>\n```\n\n# Plot\n```\n# Ridge", id="placeholder-fence-blank"),
         pytest.param("Meadow\n<span>\n# Ridge\n</span>", id="span-after-prose"),
         pytest.param("Meadow\n<span>\n" + FENCED, id="span-before-fence"),
         pytest.param("Meadow\n<span>\n</span>\n# Ridge", id="closed-span"),
@@ -105,9 +108,14 @@ def test_cli_reopens_first_real_heading(tmp_path, task):
         ("Meadow\nBrook", "Meadow"),
         ("Meadow\n```\n# Plot\n```", "Meadow"),
         ("# " + "草" * 201, "草" * 200),
+        ("草" * 200 + "x\nBrook", "草" * 200),
         ("Intro\n## Summit\n# Brook", "Summit"),
+        ("````md\n```\n# Plot\n````\n## Summit\n# Brook", "Summit"),
     ],
-    ids=["blank", "plain", "only-fenced-heading", "limit", "first-heading"],
+    ids=[
+        "blank", "plain", "only-fenced-heading", "limit", "fallback-limit",
+        "first-heading", "shorter-fence-inside-example",
+    ],
 )
 def test_cli_task_controls(tmp_path, task, title):
     """A blank task must be diagnosed locally and readable titles must retain their limits."""
