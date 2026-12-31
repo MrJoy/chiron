@@ -789,8 +789,13 @@ def _verify_change_set(
     changes = change.get("changes")
     if not isinstance(changes, list):
         raise CandidateDiffError("candidate change set has no change rows")
-    paths = [str(row.get("path", "")) for row in changes if isinstance(row, Mapping)]
-    if len(paths) != len(changes) or paths != sorted(paths) or len(paths) != len(set(paths)):
+    paths = []
+    for row in changes:
+        path = row.get("path") if isinstance(row, Mapping) else None
+        if not isinstance(path, str) or not path:
+            raise CandidateDiffError("candidate change path must be a nonempty string")
+        paths.append(path)
+    if paths != sorted(paths) or len(paths) != len(set(paths)):
         raise CandidateDiffError("candidate change-set paths are not canonical and unique")
     if digest_obj(paths) != change.get("changed_path_digest"):
         raise CandidateDiffError("candidate changed-path digest does not re-derive")
@@ -798,7 +803,7 @@ def _verify_change_set(
     resulting = dict(baseline)
     for raw in changes:
         assert isinstance(raw, Mapping)
-        path = _canonical_path(str(raw["path"]).encode())
+        path = _canonical_path(raw["path"].encode())
         old = resulting.get(path)
         row_old = _change_side(raw, "old", path=path)
         row_new = _change_side(raw, "new", path=path)
