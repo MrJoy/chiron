@@ -128,8 +128,10 @@ class InventoryRow:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> InventoryRow:
+        row_id = raw.get("id", "")
+        # Opaque IDs use the stored text even when a string subclass overrides __str__.
         return cls(
-            id=str(raw.get("id", "")).strip(),
+            id=str.__str__(row_id) if isinstance(row_id, str) else str(row_id).strip(),
             dimension=str(raw.get("dimension", "")).strip(),
             status=str(raw.get("status", STATUS_GAP)),
             source=str(raw.get("source", "")),
