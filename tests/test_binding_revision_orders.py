@@ -6,9 +6,12 @@ Build plans vary step and oracle citations separately to check each kind of cove
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Iterator
+from contextlib import chdir
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 from random import Random
 
 import pytest
@@ -24,7 +27,6 @@ from factory_core.build_plan import (
     PatternDefinition,
     verify_build_plan,
 )
-from factory_core.manifest import digest_obj
 from factory_core.provenance import (
     CLAIM_TASK,
     PHASE_ARCHITECTURE,
@@ -45,9 +47,11 @@ def _digest(text: str) -> str:
     return "sha256:" + sha256(text.encode()).hexdigest()
 
 
-def _artifact(phase: str, *items: IntentItem, version: int = 0) -> PhaseArtifact:
+def _artifact(
+    phase: str, *items: IntentItem, version: int = 0, artifact_id: str | None = None
+) -> PhaseArtifact:
     return PhaseArtifact(
-        artifact_id=f"sheet-{phase}",
+        artifact_id=f"sheet-{phase}" if artifact_id is None else artifact_id,
         phase=phase,
         version=str(version),
         source_digest=_digest(f"{phase}-{version}"),
@@ -77,40 +81,92 @@ def _reference(artifact: PhaseArtifact) -> IntentBackreference:
     return artifact.backreference(artifact.items[0])
 
 
+def _change_first_item(artifact: PhaseArtifact, statement: str) -> PhaseArtifact:
+    # A single replacement can contain both a changed item and a genuine renewal.
+    renewed = tuple(
+        replace(item, supersedes=(artifact.backreference(item),)) for item in artifact.items
+    )
+    changed = replace(renewed[0], canonical_statement=statement)
+    return replace(artifact, version="1", items=(changed, *renewed[1:]))
+
+
 def _trust(artifacts: tuple[PhaseArtifact, ...]) -> dict[str, str]:
     return {artifact.artifact_id: artifact.content_digest for artifact in artifacts}
 
 
+def _assert_issues(
+    issues: tuple[str, ...],
+    stale: dict[str, IntentBackreference],
+    repeated: bool,
+) -> None:
+    # The two checks can reject different claims in the same report. Match one
+    # complete message per claim, retaining duplicates even when the IDs collide.
+    alternatives = [
+        (
+            f"intent-digest-mismatch:{task}:{ref.artifact_id}:{ref.item_id}",
+            f"backreference-artifact-digest-mismatch:{task}:{ref.artifact_id}",
+        )
+        for task, ref in stale.items()
+    ]
+    phase_issues = [f"phase-duplicate:{PHASE_ARCHITECTURE}:2"] if repeated else []
+    assert len(issues) == len(stale) + len(phase_issues), issues
+    assert any(
+        sorted(issues) == sorted([*phase_issues, *messages])
+        for messages in itertools.product(*alternatives)
+    ), (issues, alternatives, phase_issues)
+
+
 def _assert_report(
     report: ProvenanceReport,
-    product: PhaseArtifact,
+    artifacts: tuple[PhaseArtifact, ...],
     citations: dict[str, IntentBackreference],
     rejected: set[str],
     repeated: bool,
 ) -> None:
-    item = product.items[0]
     expected = citations.keys() - rejected
     assert report.satisfied is (not rejected and not repeated), report
     assert len(report.resolved_claims) == len(expected)
     assert {claim.claim_id for claim in report.resolved_claims} == expected
+    sources = {artifact.artifact_id: artifact for artifact in artifacts}
     for claim in report.resolved_claims:
+        cited = citations[claim.claim_id]
+        source = sources[cited.artifact_id]
+        item = next(item for item in source.items if item.item_id == cited.item_id)
         assert claim.kind == CLAIM_TASK
-        assert claim.artifact_id == product.artifact_id
-        assert claim.artifact_digest == product.content_digest
+        assert claim.artifact_id == cited.artifact_id
+        assert claim.artifact_digest == source.content_digest
         assert claim.item_id == item.item_id
-        assert claim.intent_digest == citations[claim.claim_id].intent_digest == item.intent_digest
+        assert claim.intent_digest == cited.intent_digest == item.intent_digest
         assert claim.canonical_statement == item.canonical_statement
+    _assert_issues(report.issues, {task: citations[task] for task in sorted(rejected)}, repeated)
 
-    assert len(report.issues) == len(rejected) + int(repeated), report.issues
-    if repeated:
-        assert report.issues.count(f"phase-duplicate:{PHASE_ARCHITECTURE}:2") == 1
-    for task in rejected:
-        # Either digest check may refuse the claim. Match the complete ID exactly once.
-        allowed = {
-            f"intent-digest-mismatch:{task}:{product.artifact_id}:{item.item_id}",
-            f"backreference-artifact-digest-mismatch:{task}:{product.artifact_id}",
-        }
-        assert sum(issue in allowed for issue in report.issues) == 1, report.issues
+    output = report.to_dict()
+    assert output["satisfied"] is report.satisfied
+    assert sorted(output["issues"]) == sorted(report.issues)
+    assert sorted(
+        (row["claim_id"], row["intent_digest"], row["canonical_statement"])
+        for row in output["resolved_claims"]
+    ) == sorted(
+        (claim.claim_id, claim.intent_digest, claim.canonical_statement)
+        for claim in report.resolved_claims
+    )
+
+
+def _check_claims(
+    artifacts: tuple[PhaseArtifact, ...],
+    citations: dict[str, IntentBackreference],
+    rejected: set[str],
+    repeated: bool = False,
+) -> None:
+    trusted = _trust(artifacts)
+    claims = tuple(ProvenanceClaim(task, CLAIM_TASK, ref) for task, ref in citations.items())
+    bundle = ProvenanceBundle(artifacts, claims, trusted)
+    for report in (
+        verify_intent_provenance(artifacts, claims, trusted),
+        bundle.verify(),
+        ProvenanceBundle.from_dict(bundle.to_dict()).verify(),
+    ):
+        _assert_report(report, artifacts, citations, rejected, repeated)
 
 
 def _check(
@@ -122,16 +178,10 @@ def _check(
     artifacts = _phases(product)
     if repeated:
         artifacts += (replace(artifacts[1], artifact_id="second-jig-sheet"),)
-    trusted = _trust(artifacts)
-    groups = [citations]
+    _check_claims(artifacts, citations, rejected, repeated)
     if len(citations) > 1:
-        groups.extend({task: ref} for task, ref in citations.items())
-    for group in groups:
-        claims = tuple(ProvenanceClaim(task, CLAIM_TASK, ref) for task, ref in group.items())
-        direct = verify_intent_provenance(artifacts, claims, trusted)
-        bundled = ProvenanceBundle(artifacts, claims, trusted).verify()
-        for report in (direct, bundled):
-            _assert_report(report, product, group, rejected.intersection(group), repeated)
+        for task, ref in citations.items():
+            _check_claims(artifacts, {task: ref}, rejected & {task}, repeated)
 
 
 @pytest.mark.parametrize("repeated", [False, True])
@@ -162,71 +212,93 @@ def test_rejections_cannot_be_attributed_to_a_similarly_named_task() -> None:
     _check(current, citations, {"task-1", "task-100"})
 
 
-def _sheet(phase: str, name: str, *items: IntentItem) -> PhaseArtifact:
-    return PhaseArtifact(
-        artifact_id=name,
-        phase=phase,
-        version="0",
-        source_digest=digest_obj(name),
-        human_ratifier="reviewer-1",
-        validator_ratifier="reviewer-2",
-        items=items,
+def _check_collision(
+    before: tuple[PhaseArtifact, ...],
+    after: tuple[PhaseArtifact, ...],
+    first: IntentBackreference,
+    second: IntentBackreference,
+    *,
+    refresh_artifact: bool = False,
+) -> None:
+    for artifact in (*before, *after):
+        validate_document("phase-artifact", artifact.body())
+    _check_claims(before, {"task": first, "task:sheet": second}, set())
+
+    if refresh_artifact:
+        # Isolate lost intent diagnostics even when the artifact digest is current.
+        digests = _trust(after)
+        first = replace(first, artifact_digest=digests[first.artifact_id])
+        second = replace(second, artifact_digest=digests[second.artifact_id])
+    citations = {"task": first, "task:sheet": second}
+    # Check the real claim schema including its local references. A refusal for
+    # an invalid identifier would say nothing about distinct stale citations.
+    schema = load_schema("evidence-bundle-v2")
+    validation = Draft202012Validator({"$defs": schema["$defs"], **schema["properties"]["claims"]})
+    validation.validate(
+        [ProvenanceClaim(task, CLAIM_TASK, ref).to_dict() for task, ref in citations.items()]
     )
 
+    # Renaming a task or reversing claim order cannot lose a rejection.
+    for group in (
+        {"task": first},
+        {"task:sheet": second},
+        {"task": first, "task:other": second},
+        citations,
+        {"task:sheet": second, "task": first},
+    ):
+        _check_claims(after, group, set(group))
+    extra = _artifact(
+        PHASE_ARCHITECTURE, IntentItem("base", "Use a flat base."), artifact_id="base"
+    )
+    _check_claims((*after, extra), citations, set(citations), repeated=True)
 
-def test_colons_in_task_and_item_ids_cannot_merge_two_rejections() -> None:
+
+@pytest.mark.parametrize("refresh_artifact", [False, True])
+def test_colons_in_task_and_item_ids_cannot_merge_two_rejections(refresh_artifact: bool) -> None:
     # The task and item IDs can each contain a namespace. Joining the fields
     # with colons gives "task:sheet:sheet:fold" for both distinct claims.
-    before = _sheet(
+    before = _artifact(
         PHASE_PRODUCT_SPECIFICATION,
-        "sheet",
         IntentItem("sheet:fold", "Make two folds."),
         IntentItem("fold", "Bind with 2 cords."),
+        artifact_id="sheet",
     )
     folds, cords = (before.backreference(item) for item in before.items)
     after = replace(
         before,
         version="1",
-        source_digest=digest_obj("updated sheet"),
+        source_digest=_digest("updated sheet"),
         items=(
             IntentItem("sheet:fold", "Make three folds.", (folds,)),
             IntentItem("fold", "Bind with 3 cords.", (cords,)),
         ),
     )
-    phases = (
-        after,
-        _sheet(PHASE_ARCHITECTURE, "tools", IntentItem("jig", "Use a jig.")),
-        _sheet(PHASE_OPERATIONAL_MATURITY, "checks", IntentItem("count", "Count the cords.")),
+    _check_collision(
+        _phases(before), _phases(after), folds, cords, refresh_artifact=refresh_artifact
     )
-    first = ProvenanceClaim("task", CLAIM_TASK, folds)
-    second = ProvenanceClaim("task:sheet", CLAIM_TASK, cords)
-    for phase in (before, *phases):
-        validate_document("phase-artifact", phase.body())
-    # The current evidence bundle uses the v2 claims schema, including its local refs.
-    schema = load_schema("evidence-bundle-v2")
-    validation = Draft202012Validator({"$defs": schema["$defs"], **schema["properties"]["claims"]})
-    validation.validate([first.to_dict(), second.to_dict()])
-    original = (before, *phases[1:])
-    original_trust = {phase.artifact_id: phase.content_digest for phase in original}
-    assert ProvenanceBundle(original, (first, second), original_trust).verify().satisfied
 
-    trust = {phase.artifact_id: phase.content_digest for phase in phases}
-    prefixes = ("intent-digest-mismatch:", "backreference-artifact-digest-mismatch:")
-    # Renaming a task must not change how many stale citations are reported.
-    control = replace(second, claim_id="task:other")
-    groups = ((first,), (second,), (first, control), (first, second), (second, first))
-    counts = []
-    for claims in groups:
-        bundle = ProvenanceBundle(phases, claims, trust)
-        direct = verify_intent_provenance(phases, claims, trust)
-        bundled = ProvenanceBundle.from_dict(bundle.to_dict()).verify()
-        for report in (direct, bundled):
-            assert not report.satisfied
-            assert report.resolved_claims == ()
-            assert all(issue.startswith(prefixes) for issue in report.issues)
-        counts.append((len(direct.issues), len(bundled.issues)))
-    # Each rejection contributes one mismatch, regardless of order or verification path.
-    assert counts == [(len(group), len(group)) for group in groups]
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_colons_in_task_and_artifact_ids_preserve_both_digest_mismatches(changed: bool) -> None:
+    # Even the shorter artifact-digest diagnostic has the same suffix for both
+    # claims ("task:sheet:part"). The item ID is identical across phases too.
+    product = replace(_fold(0, 2), artifact_id="sheet:part")
+    architecture = _artifact(
+        PHASE_ARCHITECTURE, IntentItem("fold", "Use a two-slot jig."), artifact_id="part"
+    )
+    strategy = _phases(product)[2]
+    if changed:
+        after = (
+            _change_first_item(product, "Bind with 3 cords."),
+            _change_first_item(architecture, "Use a three-slot jig."),
+            strategy,
+        )
+    else:
+        # Undeclared renewals force the artifact check with unchanged intent.
+        after = (replace(product, version="1"), replace(architecture, version="1"), strategy)
+    _check_collision(
+        (product, architecture, strategy), after, _reference(product), _reference(architecture)
+    )
 
 
 def test_return_to_two_cords_rejects_only_the_three_cord_citation() -> None:
@@ -289,7 +361,9 @@ def _links(product: PhaseArtifact, strategy: PhaseArtifact) -> tuple[OracleLink,
     )
 
 
-def _plan(artifacts: tuple[PhaseArtifact, ...]) -> BuildPlanBundle:
+def _plan(
+    artifacts: tuple[PhaseArtifact, ...], *, oracle_links: tuple[OracleLink, ...] | None = None
+) -> BuildPlanBundle:
     product, architecture, strategy = artifacts
     pattern = PatternDefinition(
         pattern_id="binding",
@@ -321,7 +395,7 @@ def _plan(artifacts: tuple[PhaseArtifact, ...]) -> BuildPlanBundle:
         pattern_catalog_digest=catalog.content_digest,
         phase_artifact_digests={artifact.phase: artifact.content_digest for artifact in artifacts},
         steps=(step,),
-        oracle_links=_links(product, strategy),
+        oracle_links=_links(product, strategy) if oracle_links is None else oracle_links,
     )
     return BuildPlanBundle(
         catalog=catalog,
@@ -334,21 +408,38 @@ def _plan(artifacts: tuple[PhaseArtifact, ...]) -> BuildPlanBundle:
     )
 
 
-def _check_coverage(bundle: BuildPlanBundle, expected: int, *, ready: bool) -> None:
+def _check_coverage(
+    bundle: BuildPlanBundle,
+    *,
+    links: int,
+    covered: int,
+    rejected: int = 0,
+    missing_implementation: IntentBackreference | None = None,
+    missing_oracle: IntentBackreference | None = None,
+) -> None:
     report = verify_build_plan(bundle)
-    # Each link in these plans covers a distinct product expectation.
-    assert report.verified_oracle_link_count == expected, report
-    assert report.covered_expectation_count == expected, report
-    assert report.ready is ready, report.issues
-    if ready:
+    assert report.verified_oracle_link_count == links, report
+    assert report.covered_expectation_count == covered, report
+    assert report.ready is (rejected == 0), report.issues
+    if not rejected:
         assert report.issues == ()
-    else:
-        assert any(
-            "intent-digest-mismatch:" in issue
-            or "backreference-artifact-digest-mismatch:" in issue
-            or issue.startswith("build-plan-oracle-coverage-missing:")
-            for issue in report.issues
-        ), report.issues
+
+    mismatches = (
+        "build-plan-provenance:intent-digest-mismatch:",
+        "build-plan-provenance:backreference-artifact-digest-mismatch:",
+    )
+    assert sum(issue.startswith(mismatches) for issue in report.issues) == rejected, report.issues
+    # Correct totals alone could still hide credit assigned to the wrong neighbor.
+    for kind, missing in (("implementation", missing_implementation), ("oracle", missing_oracle)):
+        gap = f"build-plan-{kind}-coverage-missing:"
+        expected_gaps = [] if missing is None else [f"{gap}{missing.artifact_id}:{missing.item_id}"]
+        assert [issue for issue in report.issues if issue.startswith(gap)] == expected_gaps
+
+    output = report.to_dict()
+    assert output["ready"] is report.ready
+    assert output["verified_oracle_link_count"] == links
+    assert output["covered_expectation_count"] == covered
+    assert sorted(output["issues"]) == sorted(report.issues)
 
 
 @pytest.mark.parametrize("declared", [False, True])
@@ -358,48 +449,64 @@ def test_unchanged_oracle_link_needs_a_declared_renewal(declared: bool) -> None:
     bundle = _plan(_phases(renewed))
     link = replace(bundle.plan.oracle_links[0], expectation=old)
     plan = replace(bundle.plan, oracle_links=(link,))
-    _check_coverage(replace(bundle, plan=plan), int(declared), ready=declared)
+    _check_coverage(
+        replace(bundle, plan=plan),
+        links=int(declared),
+        covered=int(declared),
+        rejected=int(not declared),
+        missing_oracle=None if declared else _reference(renewed),
+    )
 
 
-def test_rejected_step_citation_leaves_an_implementation_gap_with_a_current_oracle() -> None:
+@pytest.mark.parametrize("phase", [PHASE_PRODUCT_SPECIFICATION, PHASE_ARCHITECTURE])
+def test_rejected_step_citation_leaves_an_implementation_gap_with_a_current_oracle(
+    phase: str,
+) -> None:
     # Keep these two kinds of coverage independent. Relaxing this check would let
     # a current oracle hide a step that still implements the old requirement.
-    original = _fold(0, 2)
-    previous = _plan(_phases(original))
-    current = _fold(1, 3, _reference(original))
-    bundle = _plan(_phases(current))
-    _check_coverage(bundle, 1, ready=True)
+    product, architecture, strategy = _phases(_fold(0, 2))
+    previous = _plan((product, architecture, strategy))
+    if phase == PHASE_PRODUCT_SPECIFICATION:
+        product = _fold(1, 3, _reference(product))
+        missing = _reference(product)
+    else:
+        architecture = _change_first_item(architecture, "Use two folding jigs.")
+        missing = _reference(architecture)
+    bundle = _plan((product, architecture, strategy))
+    _check_coverage(bundle, links=1, covered=1)
 
     plan = replace(bundle.plan, steps=previous.plan.steps)
     validate_document("build-plan", plan.body())
-    report = verify_build_plan(replace(bundle, plan=plan))
-
-    assert not report.ready
-    assert report.verified_oracle_link_count == 1
-    assert report.covered_expectation_count == 1
-    gap = "build-plan-implementation-coverage-missing:"
-    assert [issue for issue in report.issues if issue.startswith(gap)] == [
-        f"{gap}{current.artifact_id}:fold"
-    ]
-    mismatches = (
-        "build-plan-provenance:intent-digest-mismatch:",
-        "build-plan-provenance:backreference-artifact-digest-mismatch:",
+    _check_coverage(
+        replace(bundle, plan=plan), links=1, covered=1, rejected=1, missing_implementation=missing
     )
-    assert sum(issue.startswith(mismatches) for issue in report.issues) == 1
 
 
-def _change_first_item(artifact: PhaseArtifact, statement: str) -> PhaseArtifact:
-    # A single replacement can contain both a changed item and a genuine renewal.
-    renewed = tuple(
-        replace(item, supersedes=(artifact.backreference(item),)) for item in artifact.items
+def test_one_stale_reference_in_a_step_and_a_link_leaves_both_gaps() -> None:
+    """Updating the phase digest alone cannot refresh either use of the old citation."""
+    original = _fold(0, 2)
+    previous = _plan(_phases(original)).plan
+    current = _fold(1, 3, _reference(original))
+    bundle = _plan(_phases(current))
+    carried = replace(previous, phase_artifact_digests=bundle.plan.phase_artifact_digests)
+    validate_document("build-plan", carried.body())
+    _check_coverage(
+        replace(bundle, plan=BuildPlan.from_dict(carried.body())),
+        links=0,
+        covered=0,
+        rejected=2,
+        missing_implementation=_reference(current),
+        missing_oracle=_reference(current),
     )
-    changed = replace(renewed[0], canonical_statement=statement)
-    return replace(artifact, version="1", items=(changed, *renewed[1:]))
 
 
 @pytest.mark.parametrize("sibling", [False, True])
-@pytest.mark.parametrize("phase", [PHASE_PRODUCT_SPECIFICATION, PHASE_OPERATIONAL_MATURITY])
-def test_rejected_oracle_link_loses_only_its_own_credit(phase: str, sibling: bool) -> None:
+@pytest.mark.parametrize(
+    ("change_expectation", "change_oracle"), [(True, False), (False, True), (True, True)]
+)
+def test_rejected_oracle_link_loses_only_its_own_credit(
+    change_expectation: bool, change_oracle: bool, sibling: bool
+) -> None:
     product, architecture, strategy = _phases(_fold(0, 2))
     if sibling:
         product = replace(product, items=(*product.items, IntentItem("loop", "Close the loop.")))
@@ -407,16 +514,82 @@ def test_rejected_oracle_link_loses_only_its_own_credit(phase: str, sibling: boo
             strategy, items=(*strategy.items, IntentItem("check", "Check the loop."))
         )
     previous = _links(product, strategy)
-    if phase == PHASE_PRODUCT_SPECIFICATION:
+    if change_expectation:
         product = _change_first_item(product, "Bind with 3 cords.")
-    else:
+    if change_oracle:
         strategy = _change_first_item(strategy, "Check for 3 cords.")
 
     bundle = _plan((product, architecture, strategy))
-    _check_coverage(bundle, 1 + int(sibling), ready=True)
+    _check_coverage(bundle, links=1 + int(sibling), covered=1 + int(sibling))
 
+    # Each stale endpoint is a rejected claim. Either one invalidates the link.
+    rejected = int(change_expectation) + int(change_oracle)
     stale = replace(bundle.plan, oracle_links=(previous[0], *bundle.plan.oracle_links[1:]))
-    _check_coverage(replace(bundle, plan=stale), int(sibling), ready=False)
+    _check_coverage(
+        replace(bundle, plan=stale),
+        links=int(sibling),
+        covered=int(sibling),
+        rejected=rejected,
+        missing_oracle=_reference(product),
+    )
     if sibling:
         both_old = replace(bundle.plan, oracle_links=previous)
-        _check_coverage(replace(bundle, plan=both_old), 1, ready=False)
+        _check_coverage(
+            replace(bundle, plan=both_old),
+            links=1,
+            covered=1,
+            rejected=rejected,
+            missing_oracle=_reference(product),
+        )
+
+
+def test_refreshing_just_one_digest_cannot_repair_a_task_or_link(tmp_path: Path) -> None:
+    """A splice of two real references is neither the current item nor its declared predecessor."""
+    old = _reference(_fold(0, 2))
+    product = _fold(1, 3, old)
+    current = _reference(product)
+    partial = {
+        "old-intent": replace(current, intent_digest=old.intent_digest),
+        "old-artifact": replace(old, intent_digest=current.intent_digest),
+    }
+    bundle = _plan(_phases(product))
+    # Success and refusal both return evidence without writing any files.
+    with chdir(tmp_path):
+        _check(product, {**partial, "current": current}, set(partial))
+        _check_coverage(bundle, links=1, covered=1)
+        for ref in partial.values():
+            link = replace(bundle.plan.oracle_links[0], expectation=ref)
+            plan = replace(bundle.plan, oracle_links=(link,))
+            _check_coverage(
+                replace(bundle, plan=plan), links=0, covered=0, rejected=1, missing_oracle=current
+            )
+    assert not list(tmp_path.iterdir())
+
+
+def test_rejected_link_cannot_erase_or_inflate_coverage_of_a_shared_expectation() -> None:
+    # At the return to two cords, the first and current citations refer to the
+    # same expectation. They still support two distinct oracle links.
+    first = _reference(_fold(0, 2))
+    middle = _reference(_fold(1, 3, first))
+    product = _fold(2, 2, middle, first)
+    current = _reference(product)
+    _, architecture, strategy = _phases(product)
+    strategy = replace(
+        strategy,
+        items=(
+            *strategy.items,
+            IntentItem("length", "Check the length of each cord."),
+            IntentItem("tension", "Check the tension of each cord."),
+        ),
+    )
+    count, length, tension = (strategy.backreference(item) for item in strategy.items)
+    links = (OracleLink(first, count), OracleLink(current, length), OracleLink(current, tension))
+    bundle = _plan((product, architecture, strategy), oracle_links=links)
+    validate_document("build-plan", bundle.plan.body())
+    _check_coverage(bundle, links=3, covered=1)
+
+    # Only the middle link goes stale. The current link follows it, so stopping
+    # at the first failure would lose valid coverage too.
+    stale = (links[0], OracleLink(middle, length), links[2])
+    plan = replace(bundle.plan, oracle_links=stale)
+    _check_coverage(replace(bundle, plan=plan), links=2, covered=1, rejected=1)
