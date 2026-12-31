@@ -304,6 +304,10 @@ def scan_layers(
     counts: Counter[str] = Counter(dict.fromkeys(_STATUSES, 0))
 
     def observe(edge: Edge) -> None:
+        # An invalid escape in a quoted import is a parse gap in scope.partial.
+        # A dynamic specifier also lacks a literal but still counts as a dependency.
+        if edge.kind == "unparseable":
+            return
         record = _observation(edge, entries, c, roles, ranks)
         row = rows[edge.source]
         row["edges"].append(record)
