@@ -356,26 +356,22 @@ def _tree_object_id(entries: Sequence[Mapping[str, Any]], algorithm: str) -> str
             node = existing
         if parts[-1] in node:
             raise CandidateDiffError("Git baseline repeats a path")
-        node[parts[-1]] = dict(entry)
+        # Only directories are dictionaries, so a file can never acquire children.
+        node[parts[-1]] = (str(entry["git_mode"]), str(entry["object_id"]))
 
     def address(node: Mapping[str, Any]) -> str:
         encoded: list[tuple[bytes, bytes]] = []
         for name, value in node.items():
             name_bytes = name.encode("utf-8")
-            # A directory may itself contain a child named "path".
-            if isinstance(value, Mapping) and not isinstance(value.get("path"), str):
+            if isinstance(value, dict):
                 child = address(value)
                 sort_key = name_bytes + b"/"
                 body = b"40000 " + name_bytes + b"\0" + bytes.fromhex(child)
             else:
-                assert isinstance(value, Mapping)
+                git_mode, object_id = value
                 sort_key = name_bytes
                 body = (
-                    str(value["git_mode"]).encode("ascii")
-                    + b" "
-                    + name_bytes
-                    + b"\0"
-                    + bytes.fromhex(str(value["object_id"]))
+                    git_mode.encode("ascii") + b" " + name_bytes + b"\0" + bytes.fromhex(object_id)
                 )
             encoded.append((sort_key, body))
         payload = b"".join(body for _key, body in sorted(encoded, key=lambda item: item[0]))
