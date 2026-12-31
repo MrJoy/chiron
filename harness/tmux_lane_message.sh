@@ -271,7 +271,7 @@ if native is not None and not (
         and (native.get("claude_launcher") is None or isinstance(native["claude_launcher"], str))):
     raise SystemExit("lane-message: retained native session fields are malformed")
 values += ((native or {}).get("dir", ""), (native or {}).get("claude_launcher") or "",
-           active[0].get("prompt_path") or "")
+           active[0].get("prompt_path") or "", active[0].get("effort") or "")
 # The Codex config overrides that selected the lane model (launches before 0.8.15 have none).
 config = active[0].get("model_config") or []
 if not isinstance(config, list):
@@ -316,6 +316,9 @@ IFS= read -r -d '' NATIVE_LAUNCHER <&3 || {
 }
 IFS= read -r -d '' LAUNCH_PROMPT <&3 || {
   echo "lane-message: retained first prompt path is missing or malformed" >&2; exit 70;
+}
+IFS= read -r -d '' LAUNCH_EFFORT <&3 || {
+  echo "lane-message: retained effort is missing or malformed" >&2; exit 70;
 }
 MODEL_CONFIG=()
 while IFS= read -r -d '' OVERRIDE <&3; do MODEL_CONFIG+=("$OVERRIDE"); done
@@ -851,9 +854,10 @@ if [ "$PANE_DEAD" = "0" ]; then
   exit 0
 elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
   # A restarted session keeps the model it began with, whatever the run rules now cap, and
-  # takes their present word on Fast. Last, so nothing before it outranks it.
+  # takes their present word on Fast, asked about that same model and effort. Last, so nothing
+  # before it outranks it.
   POLICY=$("$FACTORY_PYTHON" "$D/run_policy.py" --resume --runs "$FACTORY_RUNS_ROOT" \
-    --run "$RUN" --role "$LANE" --agent "$AGENT") || {
+    --run "$RUN" --role "$LANE" --agent "$AGENT" --model "$MODEL" --effort "$LAUNCH_EFFORT") || {
     echo "lane-message: the run rules could not be asked: ${POLICY%%$'\n'*}" >&2; exit 70;
   }
   POLICY_FAST="${POLICY%%$'\n'*}"

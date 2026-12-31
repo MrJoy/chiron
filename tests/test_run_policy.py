@@ -15,7 +15,13 @@ import pytest
 
 from factory_runtime.version import build_identity
 from harness import model_settings, run_policy, run_record
-from tests.test_harness_scripts import _ignite_and_launcher, read_chain
+from tests.test_harness_scripts import (
+    _ignite_and_launcher,
+    hosted_codex_restart_fields,
+    ordinary_message_fixture,
+    read_chain,
+    run,
+)
 
 HARNESS = Path(run_policy.__file__).parent
 ENGINE = """#!{python}
@@ -362,9 +368,11 @@ def test_a_lane_is_refused_before_it_starts_and_an_allowed_one_records_its_rules
     assert "-n coder" not in tmux_log.read_text()
 
     rules()
-    assert launch("coder", "--model", "small").returncode == 0
+    assert launch("coder", "--model", "small", "--effort", "high").returncode == 0
     assert NO_FAST in _window(tmux_log, "coder")
-    row = read_chain(root / "tmux-lanes" / "coder-launch.jsonl")[-1]["run_policy"]
+    started = read_chain(root / "tmux-lanes" / "coder-launch.jsonl")[-1]
+    assert (started["model"], started["effort"]) == ("small", "high")
+    row = started["run_policy"]
     assert (row["version"], row["digest"], row["fast"]) == (7, "sha256:" + "ab" * 32, "off")
     asked = rules.asked()[-1]
     assert [call["tool_name"] for call in asked] == [run_policy.START, run_policy.FAST]
@@ -375,6 +383,37 @@ def test_a_lane_is_refused_before_it_starts_and_an_allowed_one_records_its_rules
     rules(**FAST_RULE)
     assert launch("tester").returncode == 0
     assert FAST in _window(tmux_log, "tester")
+
+
+def test_a_restarted_lane_is_asked_about_on_the_model_and_effort_it_runs_on(tmp_path, rules):
+    """Without the model, a rule that allows Fast on every model but this one would allow it."""
+    operator, root, env, tmux_log = ordinary_message_fixture(tmp_path)
+    env["FACTORY_CONFIG"] = rules(**FAST_RULE)["FACTORY_CONFIG"]
+    made = json.loads((root / "harness.json").read_text())
+    keep(root, run_policy.configured(env))
+    (root / "harness.json").write_text(json.dumps(
+        {**made, **json.loads((root / "harness.json").read_text())}))
+    lane = tmp_path / "standalone-coder"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(lane)], check=True)
+    launches = root / "tmux-lanes"
+    launches.mkdir()
+    (launches / "coder-thread-id").write_text(SESSION % 1 + "\n")
+    (launches / "coder-turn.json").write_text(json.dumps({
+        "schema_version": "factory-lane-turn/1", "agent": "codex-interactive",
+        "model": "big", "effort": "high", "extra": [], "persistent": True}))
+    (launches / "coder-launch.jsonl").write_text(json.dumps({
+        "schema_version": "factory-tmux-lane-launch/1", "status": "active", "run_id": "r1",
+        "role": "coder", "agent": "codex-interactive", "mode": "launch", "persistent": True,
+        "model": "big", "effort": "high", "repository": str(lane),
+        **hosted_codex_restart_fields(launches)}) + "\n")
+
+    run(["bash", str(HARNESS / "tmux_lane_message.sh"), "r1", "validator", "coder", "status",
+         "--runs", str(root.parent)], operator, env)
+
+    restart = next(line for line in tmux_log.read_text().splitlines() if "codex resume" in line)
+    assert "-m big" in restart and FAST in restart
+    asked = [call["tool_input"] for call in rules.asked()[-1]]
+    assert [(facts["model"], facts["effort"]) for facts in asked] == [("big", "high")] * 2
 
 
 SAME = {"agent": "codex", "model": "", "effort": ""}
