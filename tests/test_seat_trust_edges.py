@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import stat
 import sys
@@ -43,21 +44,27 @@ def test_nested_config_refused_before_server_start(lane: Path) -> None:
     config.parent.mkdir()
     config.write_text('model = "example"\n')
     server = _server(lane)
+    started = lane.parent / "started"
 
-    with pytest.raises(ValueError, match=r"config\.toml"):
+    with pytest.raises(ValueError):
         seat_trust.codex_launch_args(*server)
-    assert not (lane.parent / "started").exists()
+    assert not started.exists()
+
+    # Isolate the cause of the refusal without depending on the diagnostic's wording.
+    config.unlink()
+    seat_trust.codex_launch_args(*server)
+    assert started.exists()
 
 
 def test_persistent_trust_writes_only_new_project_hooks_and_returns_sorted_keys(lane: Path) -> None:
-    """Path alone admits a user hook, and server order puts the last key first."""
+    """Path alone admits a user hook. Both server order and hash order put the last key first."""
     own = str(lane / ".codex/hooks.json")
     first, last = own + ":stop:0:0", own + ":stop:3:0"
     hooks = [
-        _hook(own, last, "d"),
+        _hook(own, last, "a"),
         _hook(own, own + ":stop:2:0", "c", status="trusted"),
         _hook(own, own + ":stop:1:0", "b", source="user"),
-        _hook(own, first, "a"),
+        _hook(own, first, "d"),
     ]
 
     keys = seat_trust.codex(*_server(lane, hooks))
@@ -71,8 +78,8 @@ def test_persistent_trust_writes_only_new_project_hooks_and_returns_sorted_keys(
         "keyPath": "hooks",
         "mergeStrategy": "upsert",
         "value": {"state": {
-            first: {"trusted_hash": "sha256:" + "a" * 64},
-            last: {"trusted_hash": "sha256:" + "d" * 64},
+            first: {"trusted_hash": "sha256:" + "d" * 64},
+            last: {"trusted_hash": "sha256:" + "a" * 64},
         }},
     }
 
@@ -90,6 +97,8 @@ def test_launch_options_exclude_user_hook_at_project_path(lane: Path) -> None:
     assert options["projects"] == {str(lane): {"trust_level": "trusted"}}
     assert options["hooks"]["state"] == {project: {"trusted_hash": "sha256:" + "a" * 64}}
     assert not (lane.parent / "writes.jsonl").exists()
+    assert not (lane.parent / ".codex/config.toml").exists()
+    assert not (lane / ".codex/config.toml").exists()
 
 
 @pytest.mark.parametrize(("method", "destination"), [
@@ -102,12 +111,23 @@ def test_server_refusal_identifies_failed_method(
     """An ignored error or a generic failure would hide which operation was refused."""
     own = str(lane / ".codex/hooks.json")
     server = _server(lane, [_hook(own, own + ":stop:0:0", "a")], refuse=(method, destination))
-    with pytest.raises(ValueError, match=f"refused {method}"):
+    with pytest.raises(ValueError) as failure:
         seat_trust.codex(*server)
     assert json.loads((lane.parent / "refused").read_text()) == [method, destination]
+    _assert_refusal(failure.value, method)
     if destination == "hooks":
         accepted = json.loads((lane.parent / "writes.jsonl").read_text())
         assert accepted["keyPath"] == "projects"
+
+
+def _assert_refusal(error: ValueError, method: str) -> None:
+    """A timeout for the right method and a refusal for another method both mislead callers."""
+    message = str(error)
+    # Keep RPC paths whole so a longer method such as hooks/listing cannot match hooks/list.
+    words = re.findall(r"[\w/-]+", message)
+    assert method in words, message
+    refusals = {"refused", "refusal", "denied", "denial", "rejected", "rejection", "declined"}
+    assert refusals.intersection(word.casefold() for word in words), message
 
 
 def _hook(path: str, key: str, digit: str, *, source: str = "project",
