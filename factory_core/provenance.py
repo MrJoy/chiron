@@ -504,6 +504,9 @@ def verify_intent_provenance(
     if not claims:
         issues.append("claims-empty")
 
+    # Deduplicate structural issues before processing claims. IDs can contain
+    # colons, so distinct rejected claims can produce identical issue strings.
+    issues = list(dict.fromkeys(issues))
     resolved: list[ResolvedClaim] = []
     seen_claim_ids: set[str] = set()
     for claim in claims:
@@ -567,9 +570,8 @@ def verify_intent_provenance(
             )
         )
 
-    unique_issues = tuple(dict.fromkeys(issues))
     return ProvenanceReport(
-        satisfied=not unique_issues,
-        issues=unique_issues,
+        satisfied=not issues,
+        issues=tuple(issues),
         resolved_claims=tuple(resolved),
     )
