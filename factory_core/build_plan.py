@@ -9,7 +9,7 @@ it does not pretend hashes can judge semantic sufficiency.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
@@ -347,13 +347,8 @@ class BuildPlanReport:
         }
 
 
-def _cycle_nodes(steps: Sequence[BuildStep], known: set[str]) -> tuple[str, ...]:
+def _cycle_nodes(dependencies: Mapping[str, tuple[str, ...]]) -> tuple[str, ...]:
     """Report both ends of each DFS back edge without consuming Python call frames."""
-    dependencies = {
-        step.step_id: tuple(item for item in step.depends_on if item in known)
-        for step in steps
-        if step.step_id in known
-    }
     visiting: set[str] = set()
     visited: set[str] = set()
     cycles: set[str] = set()
@@ -471,18 +466,17 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
 
     if not plan.steps:
         issues.append("build-plan-steps-empty")
-    declared_ids = {step.step_id for step in plan.steps}
-    step_index: dict[str, BuildStep] = {}
+    declared_ids = {step.step_id.strip() for step in plan.steps} - {""}
+    dependencies: dict[str, tuple[str, ...]] = {}
     verified_steps: list[str] = []
     for step in plan.steps:
         step_id = step.step_id.strip()
         if not step_id:
             issues.append("build-step-id-missing")
             continue
-        if step_id in step_index:
+        if step_id in dependencies:
             issues.append(f"build-step-id-duplicate:{step_id}")
             continue
-        step_index[step_id] = step
         selected_pattern = patterns.get(step.pattern_id)
         if selected_pattern is None:
             issues.append(f"build-step-pattern-unknown:{step_id}:{step.pattern_id}")
@@ -494,16 +488,18 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
             issues.append(f"build-step-configuration-empty:{step_id}")
         if len(step.intent_backreferences) != len(set(step.intent_backreferences)):
             issues.append(f"build-step-intent-duplicate:{step_id}")
-        if len(step.depends_on) != len(set(step.depends_on)):
+        targets = tuple(item.strip() for item in step.depends_on)
+        dependencies[step_id] = tuple(item for item in targets if item in declared_ids)
+        if len(targets) != len(set(targets)):
             issues.append(f"build-step-dependency-duplicate:{step_id}")
-        for dependency in step.depends_on:
+        for dependency in targets:
             if dependency == step_id:
                 issues.append(f"build-step-dependency-self:{step_id}")
             elif dependency not in declared_ids:
                 issues.append(f"build-step-dependency-unknown:{step_id}:{dependency}")
         if selected_pattern is not None and step.pattern_digest == selected_pattern.content_digest:
             verified_steps.append(step_id)
-    for step_id in _cycle_nodes(plan.steps, set(step_index)):
+    for step_id in _cycle_nodes(dependencies):
         issues.append(f"build-step-dependency-cycle:{step_id}")
 
     upstream: set[IntentBackreference] = set()
