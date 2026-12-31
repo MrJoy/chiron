@@ -17,7 +17,7 @@ GENERATION = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 @contextmanager
 def registry(tmp_path: Path) -> Iterator[tuple[Registry, sqlite3.Connection]]:
     # A real file supplies the bound identity. Only the in-memory handle holds policy.
-    path = tmp_path / "capacity.sqlite3"
+    path = tmp_path.resolve(strict=True) / "capacity.sqlite3"
     path.touch(mode=0o600)
     stat = path.stat()
     stamp = f"{stat.st_dev}:{stat.st_ino}"
@@ -44,14 +44,24 @@ def registry(tmp_path: Path) -> Iterator[tuple[Registry, sqlite3.Connection]]:
         yield bound, db
 
 
+class TestRegistryPlacement(unittest.TestCase):
+    def test_matching_identity_returns_policy(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        direct = root / "storage"
+        direct.mkdir(mode=0o700)
+        # Exercise a symlink even on runners where TMPDIR is already canonical.
+        alias = root / "alias"
+        alias.symlink_to(direct.name, target_is_directory=True)
+        for folder in (direct, alias):
+            with self.subTest(folder=folder.name), registry(folder) as (bound, _):
+                with bound.transaction(preview=True) as (_, policy):
+                    self.assertEqual(policy, Policy(HOST, 2, 1.0, 0.5))
+
+
 class TestRegistryIdentity(unittest.TestCase):
     def setUp(self) -> None:
         directory = self.enterContext(TemporaryDirectory())
-        self.bound, self.db = self.enterContext(registry(Path(directory).resolve()))
-
-    def test_matching_identity_returns_policy(self) -> None:
-        with self.bound.transaction(preview=True) as (_, policy):
-            self.assertEqual(policy, Policy(HOST, 2, 1.0, 0.5))
+        self.bound, self.db = self.enterContext(registry(Path(directory)))
 
     def assert_rejected(self, change: str, message: str) -> None:
         self.db.execute(change)
@@ -68,7 +78,7 @@ class TestRegistryIdentity(unittest.TestCase):
     def test_newer_schema(self) -> None:
         self.assert_rejected("PRAGMA user_version = 5", "registry requires a provisioned identity")
 
-    def test_file_stamp(self) -> None:
+    def test_lower_file_stamp(self) -> None:
         self.assert_rejected(
             "UPDATE policy SET registry_file = '0:0'", "opened registry is not the bound file"
         )
@@ -79,7 +89,7 @@ class TestRegistryIdentity(unittest.TestCase):
             "opened registry generation changed",
         )
 
-    def test_changed_generation(self) -> None:
+    def test_lower_generation(self) -> None:
         self.assert_rejected(
             "UPDATE policy SET registry_generation = '33333333-3333-4333-8333-333333333333'",
             "opened registry generation changed",
@@ -91,7 +101,7 @@ class TestRegistryIdentity(unittest.TestCase):
             "registry host or domain mismatch",
         )
 
-    def test_domain(self) -> None:
+    def test_synthetic_rejects_shadow(self) -> None:
         self.assert_rejected(
             "UPDATE policy SET domain = 'shadow'", "registry host or domain mismatch"
         )
