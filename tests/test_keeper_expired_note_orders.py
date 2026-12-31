@@ -78,9 +78,11 @@ def test_note_at_deadline(stem, options):
     """Catch a retained worker name being treated as permission to renew."""
     stem.claim("worker-a")
     stem.advance(60)
+    before = stem.records.read_bytes()
     with pytest.raises(Refused) as refused:
         stem.source.beat("stem", "worker-a", note="stems counted", **options)
     assert refused.value.reason == "not-holder"
+    assert stem.records.read_bytes() == before
     stem.check()
 
 

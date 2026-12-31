@@ -95,6 +95,26 @@ def test_cadence_alone_triggers_review_at_threshold(tmp_path: Path, every: int) 
         assert progress_review_due_now(root, cursor) is (cursor == every)
 
 
+@pytest.mark.parametrize("cursor", [True, 1.0, "1", "unknown", 3])
+def test_malformed_review_cannot_reset_cadence(tmp_path: Path, cursor: object) -> None:
+    """#386. Crediting even one tick would postpone the notice past tick two."""
+    root = progress_root(tmp_path, every=2)
+    emit(root, "cadence", 1)
+    record_assessment(root, progress_assessment(1))
+    replace_cursor(root, cursor)
+
+    assert progress_review_due_now(root, 1) is False
+    emit(root, "cadence", 2)
+    assert progress_review_due_now(root, 2) is True
+    with pytest.raises(OrchestratorChannelError):
+        require_through(root, 1)
+
+    # Restoring just the cursor gives credit for the first tick again.
+    replace_cursor(root, 1)
+    assert require_through(root, 1) == 1
+    assert progress_review_due_now(root, 2) is False
+
+
 @pytest.mark.parametrize("seed", range(10))
 @pytest.mark.parametrize("mode", ["staged", "batch"])
 def test_review_order(tmp_path: Path, seed: int, mode: str) -> None:
