@@ -395,6 +395,16 @@ class ProvenanceBundle:
         )
 
 
+def _reference_key(ref: IntentBackreference) -> tuple[str, str, str, str]:
+    """Reloading a citation can change its Python class but preserves these signed fields."""
+    return ref.artifact_id, ref.artifact_digest, ref.item_id, ref.intent_digest
+
+
+def _declares_predecessor(item: IntentItem, ref: IntentBackreference) -> bool:
+    cited = _reference_key(ref)
+    return any(_reference_key(prior) == cited for prior in item.supersedes)
+
+
 def verify_intent_provenance(
     artifacts: Sequence[PhaseArtifact],
     claims: Sequence[ProvenanceClaim],
@@ -471,12 +481,7 @@ def verify_intent_provenance(
                 continue
             seen_superseded: set[tuple[str, str, str, str]] = set()
             for superseded in item.supersedes:
-                key = (
-                    superseded.artifact_id,
-                    superseded.artifact_digest,
-                    superseded.item_id,
-                    superseded.intent_digest,
-                )
+                key = _reference_key(superseded)
                 if key in seen_superseded:
                     issues.append(f"supersedes-duplicate:{artifact_id}:{item_id}")
                     continue
@@ -547,7 +552,7 @@ def verify_intent_provenance(
         # must still match the current item's intent below.
         if not _is_digest(ref.artifact_digest) or (
             ref.artifact_digest != artifact_digest
-            and (resolved_item is None or ref not in resolved_item.supersedes)
+            and (resolved_item is None or not _declares_predecessor(resolved_item, ref))
         ):
             issues.append(f"backreference-artifact-digest-mismatch:{claim_id}:{ref.artifact_id}")
             continue
