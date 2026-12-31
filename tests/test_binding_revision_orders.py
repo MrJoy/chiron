@@ -9,7 +9,7 @@ from __future__ import annotations
 import itertools
 from collections.abc import Iterator
 from contextlib import chdir
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 from random import Random
@@ -21,6 +21,7 @@ from factory_core.build_plan import (
     CONSTRUCTION_REGENERATE,
     BuildPlan,
     BuildPlanBundle,
+    BuildPlanReport,
     BuildStep,
     OracleLink,
     PatternCatalog,
@@ -203,6 +204,44 @@ class _TypedCitation(IntentBackreference):
     """A caller can retain a typed citation while reloading a different document."""
 
 
+@dataclass(frozen=True)
+class _ItemCitation(IntentBackreference):
+    """An editor groups revisions by item, even when their signed digests differ."""
+
+    artifact_digest: str = field(compare=False)
+    intent_digest: str = field(compare=False)
+
+
+@dataclass(frozen=True)
+class _AnnotatedCitation(IntentBackreference):
+    """Local notes may distinguish identical citations or make them unhashable."""
+
+    note: str | dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, kw_only=True)
+class _AnnotatedArtifact(PhaseArtifact):
+    # Keep the artifact hashable even when the citations it issues carry dictionaries.
+    note: str | dict[str, str] = field(compare=False)
+
+    def backreference(self, item: IntentItem) -> IntentBackreference:
+        signed = super().backreference(item)
+        return _AnnotatedCitation(**signed.to_dict(), note=self.note)
+
+
+def _annotated(artifact: PhaseArtifact, note: str | dict[str, str]) -> _AnnotatedArtifact:
+    return _AnnotatedArtifact(
+        artifact_id=artifact.artifact_id,
+        phase=artifact.phase,
+        version=artifact.version,
+        source_digest=artifact.source_digest,
+        human_ratifier=artifact.human_ratifier,
+        validator_ratifier=artifact.validator_ratifier,
+        items=artifact.items,
+        note=note,
+    )
+
+
 @pytest.mark.parametrize("cords", [2, 3])
 def test_reloading_only_the_artifact_keeps_a_typed_task_bound_to_its_intent(cords: int) -> None:
     # A full bundle round trip would erase the difference in reference classes.
@@ -210,6 +249,15 @@ def test_reloading_only_the_artifact_keeps_a_typed_task_bound_to_its_intent(cord
     revised = _fold(1, cords, held)
     reloaded = PhaseArtifact.from_dict(revised.body())
     _check(reloaded, {"task": held}, set() if cords == 2 else {"task"})
+
+
+def test_task_and_predecessor_notes_can_differ_without_changing_the_signed_intent() -> None:
+    """Reloading both sides would erase the distinct dictionaries before verification."""
+    old = _reference(_fold(0, 2))
+    declared = _AnnotatedCitation(**old.to_dict(), note={"copy": "sheet"})
+    held = replace(declared, note={"copy": "task"})
+    _check(_fold(1, 2, declared), {"task": held}, set())
+    _check(_fold(1, 3, declared), {"task": held}, {"task"})
 
 
 def test_refreshed_task_resolves_the_replacement_statement() -> None:
@@ -421,6 +469,16 @@ def _plan(
     )
 
 
+def _assert_plan_counts(report: BuildPlanReport, *, links: int, covered: int) -> None:
+    assert report.verified_oracle_link_count == links, report
+    assert report.covered_expectation_count == covered, report
+    output = report.to_dict()
+    assert output["verified_oracle_link_count"] == links
+    assert output["covered_expectation_count"] == covered
+    assert output["ready"] is report.ready
+    assert sorted(output["issues"]) == sorted(report.issues)
+
+
 def _check_coverage(
     bundle: BuildPlanBundle,
     *,
@@ -431,10 +489,10 @@ def _check_coverage(
     missing_oracle: IntentBackreference | None = None,
 ) -> None:
     report = verify_build_plan(bundle)
-    assert report.verified_oracle_link_count == links, report
-    assert report.covered_expectation_count == covered, report
-    assert report.ready is (rejected == 0), report.issues
-    if not rejected:
+    _assert_plan_counts(report, links=links, covered=covered)
+    ready = rejected == 0 and missing_implementation is None and missing_oracle is None
+    assert report.ready is ready, report.issues
+    if ready:
         assert report.issues == ()
 
     mismatches = (
@@ -447,12 +505,6 @@ def _check_coverage(
         gap = f"build-plan-{kind}-coverage-missing:"
         expected_gaps = [] if missing is None else [f"{gap}{missing.artifact_id}:{missing.item_id}"]
         assert [issue for issue in report.issues if issue.startswith(gap)] == expected_gaps
-
-    output = report.to_dict()
-    assert output["ready"] is report.ready
-    assert output["verified_oracle_link_count"] == links
-    assert output["covered_expectation_count"] == covered
-    assert sorted(output["issues"]) == sorted(report.issues)
 
 
 @pytest.mark.parametrize("declared", [False, True])
@@ -507,6 +559,24 @@ def test_predecessor_fields_must_match_in_one_declaration() -> None:
     phases = _phases(product)
     bundle = _plan(phases, oracle_links=(OracleLink(held, _reference(phases[2])),))
     _check_coverage(bundle, links=0, covered=0, rejected=1, missing_oracle=_reference(product))
+
+
+def test_grouping_revisions_by_item_cannot_declare_an_omitted_predecessor() -> None:
+    """Equal local keys cannot make a renewal transitive across two revisions."""
+    first = _ItemCitation(**_reference(_fold(0, 2)).to_dict())
+    second = _ItemCitation(**_reference(_fold(1, 2, first)).to_dict())
+    current = _fold(2, 2, second)
+    _check(current, {"first": first, "second": second}, {"first"})
+
+    phases = _phases(current)
+    link = OracleLink(first, _reference(phases[2]))
+    _check_coverage(
+        _plan(phases, oracle_links=(link,)),
+        links=0,
+        covered=0,
+        rejected=1,
+        missing_oracle=_reference(current),
+    )
 
 
 @pytest.mark.parametrize("phase", [PHASE_PRODUCT_SPECIFICATION, PHASE_ARCHITECTURE])
@@ -584,14 +654,15 @@ def test_rejected_oracle_link_loses_only_its_own_credit(
         missing_oracle=_reference(product),
     )
     if sibling:
-        both_old = replace(bundle.plan, oracle_links=previous)
-        _check_coverage(
-            replace(bundle, plan=both_old),
-            links=1,
-            covered=1,
-            rejected=rejected,
-            missing_oracle=_reference(product),
-        )
+        for order in (previous, previous[::-1]):
+            both_old = replace(bundle.plan, oracle_links=order)
+            _check_coverage(
+                replace(bundle, plan=both_old),
+                links=1,
+                covered=1,
+                rejected=rejected,
+                missing_oracle=_reference(product),
+            )
 
 
 def test_refreshing_just_one_digest_cannot_repair_a_task_or_link(tmp_path: Path) -> None:
@@ -644,3 +715,118 @@ def test_rejected_link_cannot_erase_or_inflate_coverage_of_a_shared_expectation(
     stale = (links[0], OracleLink(middle, length), links[2])
     plan = replace(bundle.plan, oracle_links=stale)
     _check_coverage(replace(bundle, plan=plan), links=2, covered=1, rejected=1)
+
+
+@pytest.mark.parametrize("stale_step", [False, True])
+def test_equal_item_citations_cannot_share_step_and_link_credit(stale_step: bool) -> None:
+    """A current step cannot lend its resolution to a rejected link, or vice versa."""
+    old = _ItemCitation(**_reference(_fold(0, 2)).to_dict())
+    phases = _phases(_fold(1, 3, old))
+    product, architecture, strategy = phases
+    current = _ItemCitation(**_reference(product).to_dict())
+    step_ref, link_ref = (old, current) if stale_step else (current, old)
+    bundle = _plan(phases, oracle_links=(OracleLink(link_ref, _reference(strategy)),))
+    step = replace(bundle.plan.steps[0], intent_backreferences=(step_ref, _reference(architecture)))
+    plan = replace(bundle.plan, steps=(step,))
+
+    _check_coverage(
+        replace(bundle, plan=plan),
+        links=int(stale_step),
+        covered=int(stale_step),
+        rejected=1,
+        missing_implementation=current if stale_step else None,
+        missing_oracle=None if stale_step else current,
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("citation_type", [_ItemCitation, _AnnotatedCitation])
+def test_stale_oracle_cannot_borrow_a_neighboring_resolution_in_either_order(
+    citation_type: type[IntentBackreference], reverse: bool
+) -> None:
+    """The two links cite different revisions of one oracle for distinct expectations."""
+    product, architecture, strategy = _phases(_fold(0, 2))
+    product = replace(product, items=(*product.items, IntentItem("loop", "Close the loop.")))
+    fold, loop = (product.backreference(item) for item in product.items)
+    old = citation_type(**_reference(strategy).to_dict())
+    strategy = _change_first_item(strategy, "Count only the cords inside the loop.")
+    current = citation_type(**_reference(strategy).to_dict())
+    links = (OracleLink(fold, old), OracleLink(loop, current))
+    bundle = _plan(
+        (product, architecture, strategy), oracle_links=links[::-1] if reverse else links
+    )
+
+    _check_coverage(bundle, links=1, covered=1, rejected=1, missing_oracle=fold)
+
+
+@pytest.mark.parametrize("dictionary", [False, True])
+@pytest.mark.parametrize("cords", [2, 3])
+def test_annotated_artifacts_preserve_renewed_and_refreshed_coverage(
+    cords: int, dictionary: bool
+) -> None:
+    """Both stored and in-memory plans retain credit when artifacts annotate citations."""
+    old = _reference(_fold(0, 2))
+    annotated = tuple(
+        _annotated(phase, {"sheet": phase.phase} if dictionary else phase.phase)
+        for phase in _phases(_fold(1, cords, old))
+    )
+    expectation = old if cords == 2 else _reference(annotated[0])
+    link = OracleLink(expectation, _reference(annotated[2]))
+    bundle = _plan(annotated, oracle_links=(link,))
+
+    _check_coverage(bundle, links=1, covered=1)
+    stored = BuildPlan.from_dict(bundle.plan.body())
+    _check_coverage(replace(bundle, plan=stored), links=1, covered=1)
+
+
+@pytest.mark.parametrize("dictionary", [False, True])
+def test_duplicate_renewals_count_once_regardless_of_local_notes(dictionary: bool) -> None:
+    """Two declared predecessors renew to one expectation paired with one oracle."""
+    first = _reference(_fold(0, 2))
+    second = _reference(_fold(1, 2, first))
+    product, architecture, strategy = _phases(_fold(2, 2, first, second))
+    oracle = _reference(strategy)
+    # Two renewals must have the same disposition as repeating the current link.
+    current = OracleLink(_reference(product), oracle)
+    plain = verify_build_plan(
+        _plan((product, architecture, strategy), oracle_links=(current, current))
+    )
+    _assert_plan_counts(plain, links=1, covered=1)
+
+    def copy_of(ref: IntentBackreference, label: str) -> OracleLink:
+        note = {"copy": label} if dictionary else label
+        return OracleLink(
+            _AnnotatedCitation(**ref.to_dict(), note=note),
+            _AnnotatedCitation(**oracle.to_dict(), note=note),
+        )
+
+    copies = (copy_of(first, "left"), copy_of(second, "right"))
+    marked = _annotated(product, {"copy": "active"} if dictionary else "active")
+    for source in (product, marked):
+        bundle = _plan((source, architecture, strategy), oracle_links=copies)
+        report = verify_build_plan(bundle)
+        _assert_plan_counts(report, links=1, covered=1)
+        assert report.ready is plain.ready
+        assert sorted(report.issues) == sorted(plain.issues)
+
+
+def test_resolved_citations_in_the_wrong_phase_cannot_earn_link_credit() -> None:
+    """Even identical item IDs and statements cannot substitute for the right phase."""
+    item = IntentItem("fold", "Bind with 2 cords.")
+    phases = (
+        _artifact(PHASE_PRODUCT_SPECIFICATION, item),
+        _artifact(PHASE_ARCHITECTURE, item),
+        _artifact(PHASE_OPERATIONAL_MATURITY, item),
+    )
+    product, architecture, strategy = map(_reference, phases)
+    _check_coverage(_plan(phases), links=1, covered=1)
+
+    # Product and architecture are upstream. Only the strategy supplies oracles.
+    for link in (
+        OracleLink(strategy, strategy),
+        OracleLink(product, architecture),
+        OracleLink(product, product),
+    ):
+        _check_coverage(
+            _plan(phases, oracle_links=(link,)), links=0, covered=0, missing_oracle=product
+        )
