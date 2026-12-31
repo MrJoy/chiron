@@ -25,6 +25,9 @@ class Graph:
         edges: list[Edge] = []
 
         def collect(edge: Edge) -> None:
+            # The scanner retains parse diagnostics in scope.partial outside the edge budget.
+            if edge.kind == "unparseable":
+                return
             if len(edges) >= 256:
                 raise Refusal("incomplete-scope")
             edges.append(edge)

@@ -304,6 +304,9 @@ def scan_layers(
     counts: Counter[str] = Counter(dict.fromkeys(_STATUSES, 0))
 
     def observe(edge: Edge) -> None:
+        # Parse failures already appear in scope.partial. Dynamic specifiers still count.
+        if edge.kind == "unparseable":
+            return
         record = _observation(edge, entries, c, roles, ranks)
         row = rows[edge.source]
         row["edges"].append(record)
