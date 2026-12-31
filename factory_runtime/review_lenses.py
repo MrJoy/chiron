@@ -141,6 +141,10 @@ def architecture(requested: str, scope: ReviewScope, authority: Authority) -> di
         if reason:
             status = "unknown"
         group = "findings" if status in ("new", "worsened") else "history"
+        # A selected base path can retain move history or uncertainty, but not a head finding.
+        if group == "findings" and not head_selected:
+            omitted += 1
+            continue
         partial = (
             old.source_path in gaps["base"]
             or new.source_path in gaps["head"]
