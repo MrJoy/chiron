@@ -19,6 +19,13 @@ Without this section nothing applies and nothing extra runs. The engine is
 mode reads only the named file, so a Signet policy already on the machine is neither used nor
 changed.
 
+A run keeps the file and the engine it was created with, so its seats and every lane it starts
+later answer to the same rules, and a run created without rules stays without them. The file is
+read again at each start.
+
+Whoever packages Factory for others can name both in the environment instead, as
+`FACTORY_RUN_RULES` and `FACTORY_RUN_RULES_ENGINE`. Those outrank the operator's file.
+
 ## Write the rules
 
 ```yaml

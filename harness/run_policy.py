@@ -8,13 +8,17 @@ operator's configuration names both:
     file = "/path/to/runs.yaml"
     engine = "signet-eval"        # the default: found on PATH
 
+``FACTORY_RUN_RULES`` and ``FACTORY_RUN_RULES_ENGINE`` name them instead, and outrank the file,
+for whoever packages Factory for others. A run keeps the names it was created with, so all its
+seats and lanes answer to one file and none depends on the environment that starts it.
+
 The engine is run as ``ENGINE judge --rules FILE`` with two questions on stdin, in the
 signet-judge/1 protocol: ``factory.run.start`` and ``factory.run.fast``. Both answers come
 from the same bytes, whose version and digest go into the start's record.
 
 The invariants:
 
-* Without ``[run_rules]`` nothing here applies, and nothing extra runs.
+* Without rules nothing here applies, and nothing extra runs.
 * With it, a start needs an explicit "allow", and Fast is on only when a rule says so.
 * No usable answer is a refusal: an engine or a file that went missing is not permission.
 * Only a start is judged. A running session is never touched, and one that ended is restarted
@@ -51,6 +55,7 @@ PROTOCOL = "signet-judge/1"
 START, FAST = "factory.run.start", "factory.run.fast"
 REFUSED = 77
 TIMEOUT = 10
+ENGINE, RULES_ENV = "signet-eval", "FACTORY_RUN_RULES"
 # What a start is known by. Launchers pass a function that finds it, called only when rules
 # are configured: a machine without them runs nothing extra.
 Facts = Mapping[str, Any]
@@ -126,16 +131,48 @@ def facts(*, run: str, repository: Path | None, role: str, agent: str, model: st
     }
 
 
-def _ask(settings: Mapping[str, str], known: Facts, environ: Mapping[str, str]) -> dict[str, Any]:
-    named = settings.get("engine", "signet-eval")
-    engine = shutil.which(os.path.expanduser(named), path=environ.get("PATH"))
+def configured(environ: Mapping[str, str] | None = None) -> dict[str, str] | None:
+    """The rules file and the engine a new run is held to, or None without rules."""
+
+    env = os.environ if environ is None else environ
+    if RULES_ENV in env:
+        named = {"file": env[RULES_ENV], "engine": env.get(f"{RULES_ENV}_ENGINE", ENGINE)}
+        if not all(value.strip() and "\0" not in value for value in named.values()):
+            raise ValueError(f"{RULES_ENV} and {RULES_ENV}_ENGINE must not be empty")
+    else:
+        section = model_settings.configuration(env).get("run_rules")
+        if section is None:
+            return None
+        named = {"engine": ENGINE, **section}
+    engine = os.path.expanduser(named["engine"])
+    return {"file": os.path.abspath(os.path.expanduser(named["file"])),
+            "engine": shutil.which(engine, path=env.get("PATH")) or engine}
+
+
+def held_to(document: Mapping[str, Any], environ: Mapping[str, str] | None = None,
+            ) -> dict[str, str] | None:
+    """The rules a run's own record names. A run from before that was kept has none there, and
+    is held to what is configured now."""
+
+    if "run_rules" not in document:
+        return configured(environ)
+    named = document["run_rules"]
+    if named is not None and not (
+            isinstance(named, dict) and named.keys() == {"file", "engine"}
+            and all(isinstance(value, str) and value.strip() for value in named.values())):
+        raise ValueError("the run's own record of its rules is damaged")
+    return named
+
+
+def _ask(named: Mapping[str, str], known: Facts, environ: Mapping[str, str]) -> dict[str, Any]:
+    engine = shutil.which(named["engine"], path=environ.get("PATH"))
     if engine is None:
-        raise NoAnswer(f"the rules engine {named!r} is not installed here")
+        raise NoAnswer(f"the rules engine {named['engine']!r} is not installed here")
     question = json.dumps({"calls": [{"tool_name": name, "tool_input": dict(known)}
                                      for name in (START, FAST)]})
     try:
         result = subprocess.run(
-            [engine, "judge", "--rules", os.path.expanduser(settings["file"])], input=question,
+            [engine, "judge", "--rules", named["file"]], input=question,
             capture_output=True, text=True, timeout=TIMEOUT, check=False)
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as error:
         raise NoAnswer(f"the rules engine did not answer ({type(error).__name__})") from error
@@ -169,18 +206,19 @@ def _read_reply(reply: Any) -> dict[str, Any]:
 
 
 def decide(find: Callable[[], Facts], *, resume: bool = False,
+           rules: Callable[[], Mapping[str, str] | None] | None = None,
            environ: Mapping[str, str] | None = None) -> Decision:
-    """Judge one start, or raise PolicyRefusal.
+    """Judge one start by ``rules``, or by what is configured, or raise PolicyRefusal.
 
     ``resume`` restarts what is known to have started before, on the selection it had. Whatever
-    cannot be read then, the operator's file, the facts or the answer, costs it Fast and no more.
-    The same failure stops a new start."""
+    cannot be read then, the names of the rules, the facts or the answer, costs it Fast and no
+    more. The same failure stops a new start."""
 
     env = os.environ if environ is None else environ
     try:
-        settings = model_settings.configuration(env).get("run_rules")
+        settings = rules() if rules else configured(env)
     except (OSError, ValueError) as error:
-        why = f"the operator's configuration cannot be read: {error}"
+        why = f"which run rules apply cannot be read: {error}"
         if resume:
             return Decision(fast="off", warning=why)
         raise PolicyRefusal(f"{why}, so nothing starts", "put it right and start again"
@@ -195,8 +233,7 @@ def decide(find: Callable[[], Facts], *, resume: bool = False,
             return Decision(fast="off", warning=str(error))
         raise PolicyRefusal(
             f"the run rules gave no answer, so nothing starts: {error}",
-            f"put {settings['file']} and its engine right, or remove [run_rules] to start "
-            "without rules",
+            f"put {settings['file']} and its engine, {settings['engine']}, right and start again",
         ) from error
     decision, rule, reason = reply["answers"][START]
     if decision != "allow" and not resume:
@@ -232,14 +269,21 @@ def claude_environment(fast: str) -> dict[str, str]:
     return {"CLAUDE_CODE_DISABLE_FAST_MODE": "1"} if fast == "off" else {}
 
 
-def repository(runs: str, run: str) -> Path | None:
-    """The repository a run's own record names."""
+def _document(runs: str, run: str) -> dict[str, Any]:
+    """The run's own record, or nothing for a run that has none."""
 
     try:
         document = json.loads((Path(runs) / run / "harness.json").read_text(encoding="utf-8"))
-        return Path(document["repository"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
+    except FileNotFoundError:
+        return {}
+    if not isinstance(document, dict):
+        raise ValueError("the run's record is not an object")
+    return document
+
+
+def _repository(document: Mapping[str, Any]) -> Path | None:
+    named = document.get("repository")
+    return Path(named) if isinstance(named, str) and named else None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -254,10 +298,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         decision = decide(
-            lambda: facts(run=args.run, repository=repository(args.runs, args.run),
+            lambda: facts(run=args.run, repository=_repository(_document(args.runs, args.run)),
                           role=args.role, agent=args.agent, model=args.model,
                           effort=args.effort),
-            resume=args.resume,
+            resume=args.resume, rules=lambda: held_to(_document(args.runs, args.run)),
         )
     except PolicyRefusal as refusal:
         print("\n".join(" ".join(part.split()) for part in (refusal.args[0], refusal.remediation)))

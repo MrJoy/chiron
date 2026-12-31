@@ -251,6 +251,7 @@ def create(
         dash_reporting_instance=secrets.token_hex(24),
         factory_version=build_identity(),
         system_one_profile=settings.system_one_profile(),
+        run_rules=_run_policy().configured(),
         schema_version=SCHEMA,
         run_id=run,
         repository=str(repository),
@@ -1512,6 +1513,7 @@ def _coordinator_policy(root: Path, doc: dict, role: str, chosen: dict[str, str]
         lambda: policy.facts(run=root.name, repository=Path(doc["repository"]), role=role,
                              **chosen),
         resume=_started_selection(root, role) == chosen,
+        rules=lambda: policy.held_to(doc),
     )
 
 

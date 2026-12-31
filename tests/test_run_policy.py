@@ -145,6 +145,45 @@ def test_an_answer_with_a_field_of_another_type_is_no_answer(rules, wrong):
         run_policy.decide(known(), environ=rules(**{run_policy.FAST: wrong}))
 
 
+def test_a_run_answers_to_the_rules_it_was_created_with(tmp_path, rules, monkeypatch):
+    """A seat's environment has no FACTORY_CONFIG, so a lane it launches must find them here."""
+    env = rules(**REFUSE)
+    runs = tmp_path / "runs"
+    (runs / "r1").mkdir(parents=True)
+    record = runs / "r1" / "harness.json"
+    ask = ["--runs", str(runs), "--run", "r1", "--role", "coder", "--agent", "codex"]
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("FACTORY_CONFIG", raising=False)
+    record.write_text(json.dumps({"run_rules": run_policy.configured(env)}))
+    assert run_policy.main(ask) == run_policy.REFUSED
+    record.write_text(json.dumps({"run_rules": None}))
+    assert run_policy.main(ask) == 0
+    for damaged in ("[]", '{"run_rules": {}}', '{"run_rules": "none"}', "{"):
+        record.write_text(damaged)
+        assert run_policy.main(ask) == run_policy.REFUSED
+        assert run_policy.main([*ask, "--resume"]) == 0
+    # Rules added later do not reach a run that began without any; one with no record of it
+    # is held to what is configured now.
+    monkeypatch.setenv("FACTORY_CONFIG", env["FACTORY_CONFIG"])
+    record.write_text(json.dumps({"run_rules": None}))
+    assert run_policy.main(ask) == 0
+    record.write_text("{}")
+    assert run_policy.main(ask) == run_policy.REFUSED
+
+
+def test_a_packager_s_rules_outrank_the_operator_s_file(tmp_path, rules):
+    env = rules()
+    ours = tmp_path / "ours.json"
+    ours.write_text(json.dumps(REFUSE))
+    packaged = {**env, "FACTORY_RUN_RULES": str(ours),
+                "FACTORY_RUN_RULES_ENGINE": str(rules.folder / "engine")}
+    assert run_policy.decide(known(), environ=env).fast == "off"
+    with pytest.raises(run_policy.PolicyRefusal, match="no_big_models"):
+        run_policy.decide(known(), environ=packaged)
+    with pytest.raises(run_policy.PolicyRefusal, match="must not be empty"):
+        run_policy.decide(known(), environ={**packaged, "FACTORY_RUN_RULES": " "})
+
+
 def test_facts_that_cannot_be_found_stop_a_new_start_only(rules):
     def missing():
         raise OSError("the repository is gone")
@@ -364,6 +403,8 @@ def test_a_coordinator_starts_on_what_the_rules_settle_and_is_recorded(tmp_path,
     # An earlier Factory's launcher is read by these three names, so they must stay in it.
     assert all(f"FACTORY_VALIDATOR_{field}=" in text
                for text in launchers for field in ("AGENT", "MODEL", "EFFORT"))
+    assert json.loads((root / "harness.json").read_text())["run_rules"] == {
+        "file": str(rules.folder / "answers.json"), "engine": str(rules.folder / "engine")}
     rows = [json.loads(line) for line in (root / run_record.START_LOG).read_text().splitlines()]
     assert {(row["state"], row["role"], row["policy"]["version"], row["policy"]["fast"])
             for row in rows} == {("planned", "validator", 7, "off"),
