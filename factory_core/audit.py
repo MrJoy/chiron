@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from factory_core.criticality import normalize_label
-from factory_core.handover import DoneComposition, Handover
+from factory_core.handover import DoneComposition, Handover, compose_done
 from factory_core.verdict import (
     TERRITORY_COVERED,
     TERRITORY_KIND_SCENARIO,
@@ -85,7 +85,7 @@ _VOCABULARY: tuple[tuple[str, str], ...] = (
     ),
     (
         CODE_SCOPE_UNION_GAP,
-        "a verb missing from the done-composition was assumed in scope by another seat",
+        "a current, undisputed handover assumes another seat owns a missing verb",
     ),
     (
         CODE_ORACLE_FRAME_UNTESTED,
@@ -178,7 +178,12 @@ def _verdict_overclaim(verdict: Verdict) -> bool:
     return verdict_rank(verdict.promotion_disposition) > verdict_rank(verdict.disposition)
 
 
-def _scope_union_gap(composition: DoneComposition, handovers: Sequence[Handover]) -> bool:
+def _scope_union_gap(
+    coverage: CoverageMap,
+    verdict: Verdict,
+    composition: DoneComposition,
+    handovers: Sequence[Handover],
+) -> bool:
     """A missing verb that a current handover assumes someone else owns.
 
     The code names the *shared silent omission*, not incompleteness in general. A verb
@@ -190,30 +195,64 @@ def _scope_union_gap(composition: DoneComposition, handovers: Sequence[Handover]
     if not missing:
         return False
 
-    # compose_done gives every missing verb a reason. Only direct callers can
-    # supply a scope snapshot without composition diagnostics or bound evidence.
+    # compose_done rejects missing evidence for a specific ID. Direct callers
+    # can also supply bare scope snapshots alongside unrelated diagnostics.
+    reasons = set(composition.reasons)
     snapshots: dict[str, list[Handover]] = {}
-    verified: dict[str, list[Handover]] = {}
+    histories: dict[str, list[Handover]] = {}
     for record in handovers:
         key = normalize_label(record.handover_id)
-        evidence = record.evidence
-        if evidence is None or not evidence.present:
-            if not composition.reasons:
-                snapshots.setdefault(key, []).append(record)
-        elif evidence.verifies_binding(record.authority_body()):
-            verified.setdefault(key, []).append(record)
+        if record.evidence is not None and record.evidence.present:
+            histories.setdefault(key, []).append(record)
+        elif f"handover-evidence-missing:{key}" not in reasons:
+            snapshots.setdefault(key, []).append(record)
 
-    # A verified history takes precedence only for its own handover ID.
-    histories = snapshots | verified
-    return any(
-        normalize_label(verb) in missing
-        for history in histories.values()
-        for verb in _current_assumptions(history)
-    )
+    for key, history in snapshots.items():
+        # Even a withdrawal or a dispute takes precedence over a bare snapshot.
+        if any(
+            record.evidence is not None
+            and record.evidence.verifies_binding(record.authority_body())
+            for record in histories.get(key, ())
+        ):
+            continue
+        if missing & _labels(_snapshot_assumptions(history)):
+            return True
+
+    return _composed_gap(coverage, verdict, composition.validator, histories, missing)
 
 
-def _current_assumptions(history: Sequence[Handover]) -> tuple[str, ...]:
-    """Only the undisputed latest claim for one ID can contribute assumptions."""
+def _composed_gap(
+    coverage: CoverageMap,
+    verdict: Verdict,
+    validator: str,
+    histories: Mapping[str, Sequence[Handover]],
+    missing: set[str],
+) -> bool:
+    """Let composition resolve verified claims, keeping the run's missing verbs."""
+
+    # Composition reports "<id>:<verb>" and either label can contain colons.
+    # IDs with the same number of colons have an unambiguous boundary, so
+    # they can share a replay without rechecking the coverage map per ID.
+    batches: dict[int, list[Handover]] = {}
+    for key, history in histories.items():
+        batches.setdefault(key.count(":"), []).extend(history)
+    for batch in batches.values():
+        candidates = {
+            f"assumed-but-unclaimed:{normalize_label(record.handover_id)}:{verb}"
+            for record in batch
+            for verb in record.scope.assumed_in_scope_by_others
+            if normalize_label(verb) in missing
+        }
+        if not candidates:
+            continue
+        resolved = compose_done(coverage, tuple(batch), verdict, validator=validator)
+        if not candidates.isdisjoint(resolved.reasons):
+            return True
+    return False
+
+
+def _snapshot_assumptions(history: Sequence[Handover]) -> tuple[str, ...]:
+    """Only the undisputed latest snapshot for one ID can contribute assumptions."""
 
     latest = max(history, key=lambda record: record.ledger_position)
     if latest.retracts:
@@ -277,7 +316,7 @@ def audit_run(
         fired.append(CODE_UNCOVERED_MASS_SHIPPED)
     if _verdict_overclaim(verdict):
         fired.append(CODE_VERDICT_OVERCLAIM)
-    if _scope_union_gap(composition, handovers):
+    if _scope_union_gap(coverage, verdict, composition, handovers):
         fired.append(CODE_SCOPE_UNION_GAP)
     if _oracle_frame_untested(coverage):
         fired.append(CODE_ORACLE_FRAME_UNTESTED)
