@@ -121,6 +121,18 @@ def selection_with_origin(
             origins.update(model=(origin, True), effort=(origin, True))
         chosen.update(layer)
         origins.update({field: (origin, False) for field in layer})
+
+    # A switch to Ollama discards the previous agent's model. A surviving
+    # --model or FACTORY_VALIDATOR_MODEL wins even when deliberately empty.
+    model_origin, reset_by_agent = origins["model"]
+    if (
+        role == "validator"
+        and chosen["agent"] == "ollama"
+        and "FACTORY_VALIDATOR_OLLAMA_MODEL" in env
+        and (reset_by_agent or model_origin in {"local-config", "shipped-default"})
+    ):
+        chosen["model"] = env["FACTORY_VALIDATOR_OLLAMA_MODEL"]
+        origins["model"] = ("environment", False)
     return chosen, origins
 
 
