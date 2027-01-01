@@ -2,7 +2,8 @@
 
 The edit history tells us which callers traded arguments. The fixture bytes,
 independently of that history, determine the inventory and occurrence witnesses.
-An optional comma changes those bytes but cannot disguise a move or cause one.
+Optional commas and quote styles change those bytes without changing values.
+The ticket's review cases also cover compliant moves and independent findings.
 """
 
 import json
@@ -29,18 +30,31 @@ from tests.arch_scan_support import (
 
 ARCH = ".rule-review/rules/arch.json"
 CALLS = ".rule-review/rules/calls.json"
+EAST = "pages/east/phase.ts"
+WEST = "pages/west/phase.ts"
 SPARE = "pages/spare/phase.ts"
+SECTIONS = ("findings", "history", "uncertain", "non_violations")
 IMPORT = b'import { mark } from "moon"'
 RULE = {
-    "id": "phase", "kind": "direct-foreign-mutation", "from": ["pages/"],
-    "module": "moon", "export": "mark", "arity": 1, "owner": "press",
+    "id": "phase",
+    "kind": "direct-foreign-mutation",
+    "from": ["pages/"],
+    "module": "moon",
+    "export": "mark",
+    "arity": 1,
+    "owner": "press",
 }
 POLICY = {
-    "schema": "factory-mutation-policy/1", "revision": "r1",
-    "owners": [{"prefix": "pages/", "owner": "dial"}], "rules": [RULE],
+    "schema": "factory-mutation-policy/1",
+    "revision": "r1",
+    "owners": [{"prefix": "pages/", "owner": "dial"}],
+    "rules": [RULE],
 }
 ATOMIC_RULE = {
-    **RULE, "kind": "required-atomic-argument", "argument": 0, "property": "onlyMissing",
+    **RULE,
+    "kind": "required-atomic-argument",
+    "argument": 0,
+    "property": "onlyMissing",
     "value": True,
 }
 ATOMIC_POLICY = {**POLICY, "rules": [ATOMIC_RULE]}
@@ -107,14 +121,37 @@ def pinned_pair(root, before, after, *, policy=POLICY):
     anchors = {ARCH: arch.read_bytes(), CALLS: calls.read_bytes()}
     base, head = editions(repo, anchors, before, after)
     args = [
-        "review-scan", "--repo", str(repo), "--repo-id", "paper", "--path", "pages",
-        "--base", base.commit, "--expect-merge-base", base.commit,
-        "--policy", str(arch), "--policy-sha256", arch_pin,
-        "--anchor-path", ARCH, "--anchor-blob", blob(anchors[ARCH]),
-        "--anchor-sha256", arch_pin,
-        "--mutation-policy", str(calls), "--mutation-policy-sha256", call_pin,
-        "--mutation-anchor-path", CALLS, "--mutation-anchor-blob", blob(anchors[CALLS]),
-        "--mutation-anchor-sha256", call_pin,
+        "review-scan",
+        "--repo",
+        str(repo),
+        "--repo-id",
+        "paper",
+        "--path",
+        "pages",
+        "--base",
+        base.commit,
+        "--expect-merge-base",
+        base.commit,
+        "--policy",
+        str(arch),
+        "--policy-sha256",
+        arch_pin,
+        "--anchor-path",
+        ARCH,
+        "--anchor-blob",
+        blob(anchors[ARCH]),
+        "--anchor-sha256",
+        arch_pin,
+        "--mutation-policy",
+        str(calls),
+        "--mutation-policy-sha256",
+        call_pin,
+        "--mutation-anchor-path",
+        CALLS,
+        "--mutation-anchor-blob",
+        blob(anchors[CALLS]),
+        "--mutation-anchor-sha256",
+        call_pin,
     ]
     return args, base, head
 
@@ -126,7 +163,11 @@ def invoke(root, args, head, mode, capfd=None):
         result = subprocess.run(
             [sys.executable, "-BPs", "-m", "factory_runtime.cli", *argv],
             env={"PATH": os.environ["PATH"], "HOME": str(root), "PYTHONPATH": str(REPO_ROOT)},
-            cwd=root, capture_output=True, text=True, timeout=10, check=False,
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
         )
         code, out, err = result.returncode, result.stdout, result.stderr
     else:
@@ -169,8 +210,11 @@ def scan(root, args, base, head, mode, capfd=None):
 
 def source(data):
     return {
-        "status": "present", "mode": "100644", "blob": blob(data),
-        "bytes": len(data), "sha256": digest(data),
+        "status": "present",
+        "mode": "100644",
+        "blob": blob(data),
+        "bytes": len(data),
+        "sha256": digest(data),
     }
 
 
@@ -188,7 +232,9 @@ def check_inventory(packet, base, head):
     assert changed["paths"]["count"] == len(modified)
     assert changed["paths"]["items"] == [
         {
-            "path": path, "change": "modified", "status": "observed",
+            "path": path,
+            "change": "modified",
+            "status": "observed",
             "base": {"mode": "100644", "blob": blob(base.files[path])},
             "head": {"mode": "100644", "blob": blob(head.files[path])},
         }
@@ -211,7 +257,10 @@ def check_witness(witness, path, data, start, token):
     line = data[:start].count(b"\n") + 1
     assert witness["path"] == path and witness["blob"] == blob(data)
     assert witness["span"] == {
-        "start_byte": start, "end_byte": start + len(token), "line": line, "end_line": line,
+        "start_byte": start,
+        "end_byte": start + len(token),
+        "line": line,
+        "end_line": line,
     }
     assert witness["span_sha256"] == digest(token)
 
@@ -225,23 +274,33 @@ def call_spans(data):
         offset += len(line)
 
 
-def check_compliant_argument(occurrence, path, data, start, call):
-    assert occurrence["violation"] is False and occurrence["reason"] == "literal-true"
+def check_atomic_argument(occurrence, path, data, start, call):
+    # Each atomic fixture either supplies the literal true flag or omits the key.
     argument = call[call.index(b"{") : call.index(b"}") + 1]
-    for key, token in (("argument", argument), ("property", b"onlyMissing"), ("literal", b"true")):
+    check_witness(occurrence["argument"], path, data, start + call.index(b"{"), argument)
+    if b"onlyMissing" not in argument:
+        assert occurrence["violation"] is True and occurrence["reason"] == "missing-property"
+        assert occurrence.get("property") is None and occurrence.get("literal") is None
+        check_witness(occurrence["missing_at"], path, data, start + call.index(b"}"), b"}")
+        return
+    assert occurrence["violation"] is False and occurrence["reason"] == "literal-true"
+    assert occurrence.get("missing_at") is None
+    for key, token in (("property", b"onlyMissing"), ("literal", b"true")):
         check_witness(occurrence[key], path, data, start + call.index(token), token)
 
 
-def check_side(side, edition, path, compliant_atomic):
+def check_side(side, edition, path, atomic):
     data = edition.files[path]
     assert side["commit"] == edition.commit and side["tree"] == edition.tree
     assert side["source"] == {"path": path, **source(data)}
     calls = list(call_spans(data))
-    assert type(side["count"]) is int and side["count"] == (0 if compliant_atomic else len(calls))
+    compliant = sum(b"onlyMissing: true" in call for _, call in calls) if atomic else 0
+    assert type(side["count"]) is int and side["count"] == len(calls) - compliant
+    assert isinstance(side["occurrences"], list)
     occurrences = sorted(side["occurrences"], key=lambda o: o["call"]["span"]["start_byte"])
     for occurrence, (start, call) in zip(occurrences, calls, strict=True):
-        if compliant_atomic:
-            check_compliant_argument(occurrence, path, data, start, call)
+        if atomic:
+            check_atomic_argument(occurrence, path, data, start, call)
         else:
             assert occurrence["violation"] is True and occurrence["reason"] == "foreign-owner"
         check_witness(occurrence["declaration"], path, data, 0, IMPORT)
@@ -249,10 +308,10 @@ def check_side(side, edition, path, compliant_atomic):
         check_witness(occurrence["call"], path, data, start, call)
 
 
-def check_evidence(packet, base, head, *, compliant_atomic=False):
+def check_evidence(packet, base, head, *, expected_policy=POLICY):
     check_inventory(packet, base, head)
-    expected_policy = ATOMIC_POLICY if compliant_atomic else POLICY
-    rule, = expected_policy["rules"]
+    (rule,) = expected_policy["rules"]
+    atomic = rule["kind"] == "required-atomic-argument"
     lens = packet["lenses"]["runtime_write_authority"]
     assert lens["schema"] == "factory-mutation-scan/1"
     policy = lens["policy"]
@@ -261,9 +320,9 @@ def check_evidence(packet, base, head, *, compliant_atomic=False):
     assert policy["projection_digest"] == object_digest(expected_policy)
     assert policy["scope_digest"] == object_digest({"repo_id": "paper", "paths": ["pages"]})
     assert lens["runtime_behavior"] == "not-run"
-    assert lens["findings"] == []
     callers = base.files.keys() - {SPARE}
-    rows = lens["history"] + lens["uncertain"] + lens["non_violations"]
+    assert all(isinstance(lens[section], list) for section in SECTIONS)
+    rows = [row for section in SECTIONS for row in lens[section]]
     assert sorted(row["base"]["source"]["path"] for row in rows) == sorted(callers)
     assert len({row["id"] for row in rows}) == len(callers)
     authority = object_digest(policy)
@@ -274,24 +333,25 @@ def check_evidence(packet, base, head, *, compliant_atomic=False):
         assert row["rule_digest"] == object_digest(rule)
         assert row["policy_digest"] == policy["projection_digest"]
         assert row["authority_digest"] == authority
-        check_side(row["base"], base, path, compliant_atomic)
-        check_side(row["head"], head, path, compliant_atomic)
+        check_side(row["base"], base, path, atomic)
+        check_side(row["head"], head, path, atomic)
 
 
-def check_classifications(packet, base, exchanged):
+def check_classifications(packet, base, exchanged, *, new=(), compliant=()):
     lens = packet["lenses"]["runtime_write_authority"]
-    assert lens["non_violations"] == []
     portfolio = packet["mode"] == "portfolio"
-    retained = base.files.keys() - {SPARE} - exchanged
-    expected = dict.fromkeys(retained, ("history", "inherited", "bounded", int(portfolio)))
+    callers = base.files.keys() - {SPARE}
+    expected = dict.fromkeys(callers, ("history", "inherited", "bounded", int(portfolio)))
     expected.update(dict.fromkeys(exchanged, ("uncertain", "unknown", "unknown", 0)))
+    expected.update(dict.fromkeys(new, ("findings", "new", "bounded", 0)))
+    expected.update(dict.fromkeys(compliant, ("non_violations", "non-violation", "bounded", 0)))
     candidates = packet["candidates"] if portfolio else packet.get("candidates", [])
     assert isinstance(candidates, list)
     references = Counter(c["evidence_id"] for c in candidates)
     # Compare by verified caller path. A correct queue length can still conceal
     # a candidate for the wrong sibling or two references to a single caller.
     actual = {}
-    for section in ("history", "uncertain"):
+    for section in SECTIONS:
         for row in lens[section]:
             path = row["base"]["source"]["path"]
             count = references.pop(row["id"], 0)
@@ -305,11 +365,18 @@ def check_classifications(packet, base, exchanged):
 
 
 @pytest.mark.parametrize("mode", ["portfolio", "pr"])
-@pytest.mark.parametrize("west_lf", [False, True], ids=["no-west-lf", "west-lf"])
-def test_exchange_with_equal_counts(tmp_path, mode, west_lf):
+@pytest.mark.parametrize(
+    ("base_lf", "head_lf"),
+    [
+        pytest.param(False, False, id="no-west-lf"),
+        pytest.param(False, True, id="append-west-lf"),
+        pytest.param(True, True, id="west-lf"),
+    ],
+)
+def test_exchange_with_equal_counts(tmp_path, mode, base_lf, head_lf):
     """Whole-file matching misses the exchange when only east ends in LF."""
-    before = pages('"new"', '"full"', west_lf)
-    after = pages('"full"', '"new"', west_lf)
+    before = pages('"new"', '"full"', base_lf)
+    after = pages('"full"', '"new"', head_lf)
     args, base, head = pinned_pair(tmp_path, before, after)
     packet = scan(tmp_path, args, base, head, mode)
     check_evidence(packet, base, head)
@@ -317,9 +384,9 @@ def test_exchange_with_equal_counts(tmp_path, mode, west_lf):
 
 
 @pytest.mark.parametrize("mode", ["portfolio", "pr"])
-@pytest.mark.parametrize("exchange", [True, False], ids=["exchange", "comma-only"])
+@pytest.mark.parametrize("exchange", [True, False], ids=["exchange", "spelling-only"])
 @pytest.mark.parametrize(
-    ("plain", "punctuated"),
+    ("original", "restyled"),
     [
         pytest.param(('"new"', '"full"'), ('"new",', '"full",'), id="argument-list"),
         pytest.param(
@@ -327,17 +394,23 @@ def test_exchange_with_equal_counts(tmp_path, mode, west_lf):
             ('{tag: "new",}', '{tag: "full",}'),
             id="object-literal",
         ),
+        pytest.param(('"new"', '"full"'), ("'new'", "'full'"), id="string-quotes"),
+        pytest.param(
+            ("{tag: 1}", '{"tag": 2}'),
+            ("{'tag': 1}", "{tag: 2}"),
+            id="identifier-key-quotes",
+        ),
     ],
 )
-def test_optional_trailing_commas(tmp_path, capfd, mode, exchange, plain, punctuated):
-    """Treating punctuation as data can hide a swap or invent one."""
+def test_equivalent_flat_spellings(tmp_path, capfd, mode, exchange, original, restyled):
+    """Treating a change in punctuation as a new value can hide a swap or invent one."""
     if exchange:
         # Neither transferred value has an exact call-byte match in the other tree.
-        before, after = pages(*plain), pages(*reversed(punctuated))
+        before, after = pages(*original), pages(*reversed(restyled))
     else:
-        # Swap just the comma. The same value stays in both callers.
-        before = pages(plain[0], punctuated[0])
-        after = pages(punctuated[0], plain[0])
+        # Swap just the spelling. The same value stays in both callers.
+        before = pages(original[0], restyled[0])
+        after = pages(restyled[0], original[0])
     args, base, head = pinned_pair(tmp_path, before, after)
     packet = scan(tmp_path, args, base, head, mode, capfd)
     check_evidence(packet, base, head)
@@ -347,15 +420,34 @@ def test_optional_trailing_commas(tmp_path, capfd, mode, exchange, plain, punctu
 @pytest.mark.parametrize("mode", ["portfolio", "pr"])
 def test_repeated_calls_exchange_one_copy(tmp_path, capfd, mode):
     """One copy moves each way while both callers keep the same set of values."""
-    east, west, still = "pages/east/phase.ts", "pages/west/phase.ts", "pages/still/phase.ts"
+    still = "pages/still/phase.ts"
     # The exchanged copies lose a trailing comma. The comma inside the string is data.
     a, b = '"new"', '"new,"'
-    before = {east: page(a, a + ",", b), west: page(a, b + ",", b, b, lf=False), still: page(a)}
-    after = {east: page(a, b, b), west: page(a, a, b, b, lf=False), still: page(a)}
+    before = {EAST: page(a, a + ",", b), WEST: page(a, b + ",", b, b, lf=False), still: page(a)}
+    after = {EAST: page(a, b, b), WEST: page(a, a, b, b, lf=False), still: page(a)}
     args, base, head = pinned_pair(tmp_path, before, after)
     packet = scan(tmp_path, args, base, head, mode, capfd)
     check_evidence(packet, base, head)
-    check_classifications(packet, base, {east, west})
+    check_classifications(packet, base, {EAST, WEST})
+
+
+@pytest.mark.parametrize("mode", ["portfolio", "pr"])
+@pytest.mark.parametrize(
+    ("east", "west", "exchange"),
+    [
+        pytest.param(('"1"', "1"), ("1", '"1"'), True, id="number-and-string-trade-places"),
+        pytest.param(('"1"', '"2"'), ("2", "1"), False, id="only-digits-trade-places"),
+    ],
+)
+def test_typed_values_and_independent_finding(tmp_path, capfd, mode, east, west, exchange):
+    """Erasing scalar types misidentifies moves. A fresh call elsewhere is still new."""
+    fresh, still = "pages/north/phase.ts", "pages/south/phase.ts"
+    before = {**pages(east[0], west[0]), fresh: page(), still: page('"still"')}
+    after = {**pages(east[1], west[1]), fresh: page('"rise"'), still: page('"still"')}
+    args, base, head = pinned_pair(tmp_path, before, after)
+    packet = scan(tmp_path, args, base, head, mode, capfd)
+    check_evidence(packet, base, head)
+    check_classifications(packet, base, {EAST, WEST} if exchange else set(), new={fresh})
 
 
 @pytest.mark.parametrize("mode", ["portfolio", "pr"])
@@ -366,28 +458,57 @@ def test_compliant_atomic_exchange(tmp_path, capfd, mode):
     args, base, head = pinned_pair(tmp_path, before, after, policy=ATOMIC_POLICY)
 
     original = scan(tmp_path, args, base, base, mode, capfd)
-    check_evidence(original, base, base, compliant_atomic=True)
-    lens = original["lenses"]["runtime_write_authority"]
-    assert lens["status"] == "bounded" and len(lens["non_violations"]) == 2
-    assert original.get("candidates", []) == []
+    check_evidence(original, base, base, expected_policy=ATOMIC_POLICY)
+    check_classifications(original, base, set(), compliant=set(before))
 
     packet = scan(tmp_path, args, base, head, mode, capfd)
-    check_evidence(packet, base, head, compliant_atomic=True)
+    check_evidence(packet, base, head, expected_policy=ATOMIC_POLICY)
     check_classifications(packet, base, set(before))
+
+
+@pytest.mark.parametrize("mode", ["portfolio", "pr"])
+def test_compliant_exchange_with_retained_violations(tmp_path, capfd, mode):
+    """Comparing only violations would offer both callers as inherited candidates."""
+    new, full = '{tag: "new", onlyMissing: true}', '{tag: "full", onlyMissing: true}'
+    # Each missing-property call stays put. Only the compliant calls move.
+    before = {EAST: page(new, '{tag: "east"}'), WEST: page('{tag: "west"}', full, lf=False)}
+    after = {EAST: page(full, '{tag: "east"}'), WEST: page('{tag: "west"}', new, lf=False)}
+    args, base, head = pinned_pair(tmp_path, before, after, policy=ATOMIC_POLICY)
+
+    original = scan(tmp_path, args, base, base, mode, capfd)
+    check_evidence(original, base, base, expected_policy=ATOMIC_POLICY)
+    check_classifications(original, base, set())
+    packet = scan(tmp_path, args, base, head, mode, capfd)
+    check_evidence(packet, base, head, expected_policy=ATOMIC_POLICY)
+    check_classifications(packet, base, {EAST, WEST})
 
 
 def test_flat_call_limit_counts_repetitions(tmp_path, capfd):
     """Grouping identical calls must not turn the per-side limit into a distinct-value limit."""
-    path = "pages/east/phase.ts"
     at_limit = ['"new",'] * 256
-    before = {path: page(*at_limit)}
-    after = {path: page(*at_limit, '"new",')}
+    before = {EAST: page(*at_limit)}
+    after = {EAST: page(*at_limit, '"new",')}
     args, base, head = pinned_pair(tmp_path, before, after)
 
     packet = scan(tmp_path, args, base, base, "pr", capfd)
     check_evidence(packet, base, base)
     check_classifications(packet, base, set())
     check_refusal(*invoke(tmp_path, args, head, "pr", capfd))
+
+
+@pytest.mark.parametrize("total", [256, 257])
+def test_compliant_calls_count_toward_base_limit(tmp_path, capfd, total):
+    """The limit spans callers and includes non-violations, even on the base side."""
+    east, west = "{tag: 1, onlyMissing: true}", "{tag: 2, onlyMissing: true}"
+    before = {EAST: page(*([east] * 128)), WEST: page(*([west] * (total - 128)), lf=False)}
+    # Keep the packet below the independent size limit even if all calls are reported.
+    args, base, head = pinned_pair(tmp_path, before, pages(east, west), policy=ATOMIC_POLICY)
+    if total > 256:
+        check_refusal(*invoke(tmp_path, args, head, "portfolio", capfd))
+        return
+    packet = scan(tmp_path, args, base, head, "portfolio", capfd)
+    check_evidence(packet, base, head, expected_policy=ATOMIC_POLICY)
+    check_classifications(packet, base, set(), compliant=set(before))
 
 
 @pytest.mark.parametrize("mode", ["portfolio", "pr"])
