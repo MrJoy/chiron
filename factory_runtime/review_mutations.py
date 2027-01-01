@@ -237,9 +237,13 @@ def _comparison_identity(scan: _Scan, occurrence: Row) -> str | None:
         for raw, _ in code_tokens(data, tsx=proof["path"].endswith(".tsx")):
             if raw in (b"`", b"jsx-element"):
                 return proof["span_sha256"]  # This lexer omits inert template and JSX text.
-            # A trailing comma adds no argument or object field in the flat grammar.
-            if not scan.nested and raw in (b")", b"}") and tokens[-1:] == [b","]:
-                tokens.pop()
+            if not scan.nested:
+                # Flat strings are unescaped. Keep a delimiter to distinguish "1" from 1.
+                if raw.startswith(b"'"):
+                    raw = b'"' + raw[1:-1] + b'"'
+                # A trailing comma adds no argument or object field in the flat grammar.
+                if raw in (b")", b"}") and tokens[-1:] == [b","]:
+                    tokens.pop()
             tokens.append(raw)
     except (ValueError, RecursionError):
         return proof["span_sha256"]
@@ -248,6 +252,7 @@ def _comparison_identity(scan: _Scan, occurrence: Row) -> str | None:
 
 def _identity_delta(
     delta: Counter[str], base: _Scan, old: list[Row], head: _Scan, new: list[Row],
+    *, compliant: set[str],
 ) -> tuple[bool, bool]:
     """Cancel byte-identical calls first; a remaining unverifiable identity is a gap."""
     old_ids = Counter(c["call"]["span_sha256"] for c in old)
@@ -265,6 +270,8 @@ def _identity_delta(
                 uncertain = True
             else:
                 delta[identity] += sign * n
+                if not call["violation"]:
+                    compliant.add(identity)
     return old_ids != new_ids, uncertain
 
 
@@ -275,6 +282,8 @@ def _shifts(
     changes: dict[str, dict[Caller, int]] = {}
     changed_callers: set[Caller] = set()
     uncertain_callers: set[Caller] = set()
+    compliant: set[str] = set()
+    atomic_increases: set[Caller] = set()
     for caller, (before, after) in pairs.items():
         paired = before["count"] is not None and after["count"] is not None
         if not paired and not http:
@@ -286,14 +295,11 @@ def _shifts(
             if head.nested:
                 delta["total"] = len(new) - len(old)
                 delta["non-violations"] = delta["total"] - delta["violations"]
-            elif rule_kind == "required-atomic-argument":
-                # A compliant argument stays compliant across paths, so its move
-                # cannot explain a separate violation. An in-owner call can become
-                # foreign when it moves and must participate in the comparison.
-                old = [call for call in old if call["violation"]]
-                new = [call for call in new if call["violation"]]
+            elif rule_kind == "required-atomic-argument" and delta["violations"] > 0:
+                atomic_increases.add(caller)
+        # Equal counts can hide exchanges, even between two compliant calls.
         # Unpaired HTTP callers still contribute their observed call identities.
-        changed, uncertain = _identity_delta(delta, base, old, head, new)
+        changed, uncertain = _identity_delta(delta, base, old, head, new, compliant=compliant)
         if changed:
             changed_callers.add(caller)
         if uncertain:
@@ -302,9 +308,11 @@ def _shifts(
             if change:
                 changes.setdefault(key, {})[caller] = change
     shifted = changed_callers if uncertain_callers else set()
-    for deltas in changes.values():
+    for key, deltas in changes.items():
         if min(deltas.values()) < 0 < max(deltas.values()):
-            shifted.update(deltas)
+            # A compliant atomic call stays compliant across paths. Its move cannot
+            # explain a separate increase, but still affects the other caller.
+            shifted.update(deltas.keys() - atomic_increases if key in compliant else deltas)
     return shifted
 
 
