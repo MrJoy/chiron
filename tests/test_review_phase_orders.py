@@ -1,8 +1,9 @@
-"""U-chiron-2778-1 regression, from docs/REVIEW-SCAN.md 17–40, 75–161 and 405–455.
+"""U-chiron-2778-1 regression, from docs/REVIEW-SCAN.md 17–40, 75–206 and 405–455.
 
 The edit history tells us which callers traded arguments. The fixture bytes,
 independently of that history, determine the inventory and occurrence witnesses.
-Optional commas and quote styles change those bytes without changing values.
+Spacing outside strings, optional commas and quote styles can change those
+bytes without changing values. Whitespace inside a string is part of its value.
 The ticket's review cases also cover compliant moves and independent findings.
 """
 
@@ -68,7 +69,7 @@ class Edition:
 
 
 def page(*arguments, gap=b"", lf=True):
-    """Keep one call per line with the exact punctuation supplied by the fixture."""
+    """Keep each call on its own lines with the fixture's exact punctuation."""
     calls = b"\n".join(f"mark({argument});".encode() for argument in arguments)
     return IMPORT + b";\n" + gap + calls + b"\n" * lf
 
@@ -156,9 +157,17 @@ def pinned_pair(root, before, after, *, policy=POLICY):
     return args, base, head
 
 
+def snapshot(root):
+    # An in-place write to a pin or Git object leaves the directory listing intact.
+    return {
+        path: (path.stat().st_mtime_ns, digest(path.read_bytes()) if path.is_file() else None)
+        for path in root.rglob("*")
+    }
+
+
 def invoke(root, args, head, mode, capfd=None):
     argv = [*args, "--head", head.commit, "--mode", mode]
-    before = set(root.rglob("*"))
+    before = snapshot(root)
     if capfd is None:
         result = subprocess.run(
             [sys.executable, "-BPs", "-m", "factory_runtime.cli", *argv],
@@ -175,7 +184,7 @@ def invoke(root, args, head, mode, capfd=None):
         with chdir(root):
             code = main(argv)
         out, err = capfd.readouterr()
-    assert set(root.rglob("*")) == before
+    assert snapshot(root) == before
     return code, out, err
 
 
@@ -202,9 +211,14 @@ def scan(root, args, base, head, mode, capfd=None):
     assert subject["head"] == head.commit
     assert subject["base_tree"] == subject["merge_base_tree"] == base.tree
     assert subject["head_tree"] == head.tree
-    policy = packet["lenses"]["runtime_write_authority"]["policy"]
+    lens = packet["lenses"]["runtime_write_authority"]
+    assert lens["schema"] == "factory-mutation-scan/1" and lens["runtime_behavior"] == "not-run"
+    policy = lens["policy"]
     assert policy["sha256"] == policy["anchor"]["sha256"] == digest(policy_bytes)
-    assert policy["anchor"]["path"] == CALLS and policy["anchor"]["blob"] == blob(policy_bytes)
+    assert policy["anchor"]["commit"] == base.commit and policy["anchor"]["tree"] == base.tree
+    check_witness(policy["anchor"], CALLS, policy_bytes, 0, policy_bytes)
+    assert policy["head"] == {"path": CALLS, **source(policy_bytes)}
+    assert policy["scope_digest"] == object_digest({"repo_id": "paper", "paths": ["pages"]})
     return packet
 
 
@@ -260,22 +274,21 @@ def check_witness(witness, path, data, start, token):
         "start_byte": start,
         "end_byte": start + len(token),
         "line": line,
-        "end_line": line,
+        "end_line": line + token[:-1].count(b"\n"),
     }
     assert witness["span_sha256"] == digest(token)
 
 
 def call_spans(data):
-    # A repeated call must cite its own line, even when every byte of it matches.
+    # Only fixture calls contain these delimiters. Keep each copy's offset,
+    # even when a call repeats verbatim or spans more than one line.
     offset = 0
-    for line in data.splitlines(keepends=True):
-        if line.startswith(b"mark("):
-            yield offset, line.removesuffix(b"\n").removesuffix(b";")
-        offset += len(line)
+    while (start := data.find(b"mark(", offset)) != -1:
+        offset = data.index(b");", start) + 1
+        yield start, data[start:offset]
 
 
 def check_atomic_argument(occurrence, path, data, start, call):
-    # Each atomic fixture either supplies the literal true flag or omits the key.
     argument = call[call.index(b"{") : call.index(b"}") + 1]
     check_witness(occurrence["argument"], path, data, start + call.index(b"{"), argument)
     if b"onlyMissing" not in argument:
@@ -283,26 +296,32 @@ def check_atomic_argument(occurrence, path, data, start, call):
         assert occurrence.get("property") is None and occurrence.get("literal") is None
         check_witness(occurrence["missing_at"], path, data, start + call.index(b"}"), b"}")
         return
-    assert occurrence["violation"] is False and occurrence["reason"] == "literal-true"
+    literal = b"true" if b"onlyMissing: true" in argument else b"false"
+    assert occurrence["violation"] is (literal == b"false")
+    assert occurrence["reason"] == f"literal-{literal.decode()}"
     assert occurrence.get("missing_at") is None
-    for key, token in (("property", b"onlyMissing"), ("literal", b"true")):
+    for key, token in (("property", b"onlyMissing"), ("literal", literal)):
         check_witness(occurrence[key], path, data, start + call.index(token), token)
 
 
-def check_side(side, edition, path, atomic):
+def check_side(side, edition, path, *, atomic, foreign):
     data = edition.files[path]
     assert side["commit"] == edition.commit and side["tree"] == edition.tree
     assert side["source"] == {"path": path, **source(data)}
     calls = list(call_spans(data))
-    compliant = sum(b"onlyMissing: true" in call for _, call in calls) if atomic else 0
-    assert type(side["count"]) is int and side["count"] == len(calls) - compliant
+    if atomic:
+        violations = sum(b"onlyMissing: true" not in call for _, call in calls)
+    else:
+        violations = len(calls) if foreign else 0
+    assert type(side["count"]) is int and side["count"] == violations
     assert isinstance(side["occurrences"], list)
     occurrences = sorted(side["occurrences"], key=lambda o: o["call"]["span"]["start_byte"])
     for occurrence, (start, call) in zip(occurrences, calls, strict=True):
         if atomic:
             check_atomic_argument(occurrence, path, data, start, call)
         else:
-            assert occurrence["violation"] is True and occurrence["reason"] == "foreign-owner"
+            assert occurrence["violation"] is foreign
+            assert occurrence["reason"] == ("foreign-owner" if foreign else "in-owner")
         check_witness(occurrence["declaration"], path, data, 0, IMPORT)
         check_witness(occurrence["binding"], path, data, IMPORT.index(b"mark"), b"mark")
         check_witness(occurrence["call"], path, data, start, call)
@@ -311,15 +330,19 @@ def check_side(side, edition, path, atomic):
 def check_evidence(packet, base, head, *, expected_policy=POLICY):
     check_inventory(packet, base, head)
     (rule,) = expected_policy["rules"]
+    (assignment,) = expected_policy["owners"]
+    caller_owner = assignment["owner"]
+    foreign = caller_owner != rule["owner"]
     atomic = rule["kind"] == "required-atomic-argument"
     lens = packet["lenses"]["runtime_write_authority"]
-    assert lens["schema"] == "factory-mutation-scan/1"
     policy = lens["policy"]
     assert policy["schema"] == "factory-mutation-policy/1"
-    assert policy["anchor"]["commit"] == base.commit and policy["anchor"]["tree"] == base.tree
+    assert "call_grammar" not in policy
     assert policy["projection_digest"] == object_digest(expected_policy)
-    assert policy["scope_digest"] == object_digest({"repo_id": "paper", "paths": ["pages"]})
-    assert lens["runtime_behavior"] == "not-run"
+    assert policy["owners_digest"] == object_digest(expected_policy["owners"])
+    (pinned_rule,) = policy["rules"]
+    assert pinned_rule["rule_id"] == rule["id"]
+    assert pinned_rule["rule_digest"] == object_digest(rule)
     callers = base.files.keys() - {SPARE}
     assert all(isinstance(lens[section], list) for section in SECTIONS)
     rows = [row for section in SECTIONS for row in lens[section]]
@@ -329,12 +352,12 @@ def check_evidence(packet, base, head, *, expected_policy=POLICY):
     for row in rows:
         path = row["base"]["source"]["path"]
         assert row["rule_id"] == "phase" and row["kind"] == rule["kind"]
-        assert row["source_owner"] == "dial" and row["owner"] == "press"
+        assert row["source_owner"] == caller_owner and row["owner"] == "press"
         assert row["rule_digest"] == object_digest(rule)
         assert row["policy_digest"] == policy["projection_digest"]
         assert row["authority_digest"] == authority
-        check_side(row["base"], base, path, atomic)
-        check_side(row["head"], head, path, atomic)
+        check_side(row["base"], base, path, atomic=atomic, foreign=foreign)
+        check_side(row["head"], head, path, atomic=atomic, foreign=foreign)
 
 
 def check_classifications(packet, base, exchanged, *, new=(), compliant=()):
@@ -359,9 +382,12 @@ def check_classifications(packet, base, exchanged, *, new=(), compliant=()):
     assert actual == expected
     assert not references, "candidate without a caller"
     assert lens["status"] == ("partial" if exchanged else "bounded")
+    inherited = {row["id"]: row for row in lens["history"] if row["status"] == "inherited"}
     for candidate in candidates:
+        row = inherited[candidate["evidence_id"]]
         assert candidate["rule_id"] == "phase" and candidate["owner"] == "press"
-        assert candidate["coverage"] == "bounded" and candidate["recurrence"] == 1
+        assert candidate["coverage"] == "bounded" and candidate["status"] == "candidate"
+        assert candidate["recurrence"] == row["head"]["count"]
 
 
 @pytest.mark.parametrize("mode", ["portfolio", "pr"])
@@ -388,6 +414,7 @@ def test_exchange_with_equal_counts(tmp_path, mode, base_lf, head_lf):
 @pytest.mark.parametrize(
     ("original", "restyled"),
     [
+        pytest.param(('"n éw"', '"néw"'), ('\n\t"n éw"\n', ' "néw"\t'), id="whitespace"),
         pytest.param(('"new"', '"full"'), ('"new",', '"full",'), id="argument-list"),
         pytest.param(
             ('{tag: "new"}', '{tag: "full"}'),
@@ -420,11 +447,24 @@ def test_equivalent_flat_spellings(tmp_path, capfd, mode, exchange, original, re
 @pytest.mark.parametrize("mode", ["portfolio", "pr"])
 def test_repeated_calls_exchange_one_copy(tmp_path, capfd, mode):
     """One copy moves each way while both callers keep the same set of values."""
-    still = "pages/still/phase.ts"
+    still, reordered = "pages/still/phase.ts", "pages/reordered/phase.ts"
     # The exchanged copies lose a trailing comma. The comma inside the string is data.
     a, b = '"new"', '"new,"'
     before = {EAST: page(a, a + ",", b), WEST: page(a, b + ",", b, b, lf=False), still: page(a)}
     after = {EAST: page(a, b, b), WEST: page(a, a, b, b, lf=False), still: page(a)}
+    # Both values occur at new offsets here, but neither left this caller.
+    before[reordered], after[reordered] = page(a, b), page(b, a)
+    args, base, head = pinned_pair(tmp_path, before, after)
+    packet = scan(tmp_path, args, base, head, mode, capfd)
+    check_evidence(packet, base, head)
+    check_classifications(packet, base, {EAST, WEST})
+
+
+@pytest.mark.parametrize("mode", ["portfolio", "pr"])
+def test_offsetting_violation_counts_still_prevent_classification(tmp_path, capfd, mode):
+    """Exact call matching alone would miss opposing counts (REVIEW-SCAN 158–159)."""
+    before = {EAST: page('"dawn"', '"old"'), WEST: page('"dusk"', lf=False)}
+    after = {EAST: page('"dawn"'), WEST: page('"dusk"', '"fresh"', lf=False)}
     args, base, head = pinned_pair(tmp_path, before, after)
     packet = scan(tmp_path, args, base, head, mode, capfd)
     check_evidence(packet, base, head)
@@ -437,6 +477,9 @@ def test_repeated_calls_exchange_one_copy(tmp_path, capfd, mode):
     [
         pytest.param(('"1"', "1"), ("1", '"1"'), True, id="number-and-string-trade-places"),
         pytest.param(('"1"', '"2"'), ("2", "1"), False, id="only-digits-trade-places"),
+        pytest.param(("true", "1"), ("1", "true"), True, id="boolean-and-number"),
+        pytest.param(("false", "true"), ("1", "0"), False, id="no-boolean-coercion"),
+        pytest.param(("null", '"null"'), ('"null"', "null"), True, id="null-and-string"),
     ],
 )
 def test_typed_values_and_independent_finding(tmp_path, capfd, mode, east, west, exchange):
@@ -448,6 +491,19 @@ def test_typed_values_and_independent_finding(tmp_path, capfd, mode, east, west,
     packet = scan(tmp_path, args, base, head, mode, capfd)
     check_evidence(packet, base, head)
     check_classifications(packet, base, {EAST, WEST} if exchange else set(), new={fresh})
+
+
+@pytest.mark.parametrize("mode", ["portfolio", "pr"])
+def test_in_owner_exchange(tmp_path, capfd, mode):
+    """A direct call by its owner has zero violations but still supplies move evidence."""
+    policy = {**POLICY, "owners": [{"prefix": "pages/", "owner": "press"}]}
+    still = "pages/still/phase.ts"
+    before = {**pages('"new"', '"full"'), still: page('"full"')}
+    after = {**pages('"full"', '"new"'), still: before[still]}
+    args, base, head = pinned_pair(tmp_path, before, after, policy=policy)
+    packet = scan(tmp_path, args, base, head, mode, capfd)
+    check_evidence(packet, base, head, expected_policy=policy)
+    check_classifications(packet, base, {EAST, WEST}, compliant={still})
 
 
 @pytest.mark.parametrize("mode", ["portfolio", "pr"])
@@ -481,6 +537,87 @@ def test_compliant_exchange_with_retained_violations(tmp_path, capfd, mode):
     packet = scan(tmp_path, args, base, head, mode, capfd)
     check_evidence(packet, base, head, expected_policy=ATOMIC_POLICY)
     check_classifications(packet, base, {EAST, WEST})
+
+
+@pytest.mark.parametrize("mode", ["portfolio", "pr"])
+def test_compliant_exchange_preserves_independent_findings(tmp_path, capfd, mode):
+    """A rule-wide abstention would swallow both findings and the inherited violation."""
+    fresh, changed, still = "pages/north/phase.ts", "pages/rise/phase.ts", "pages/south/phase.ts"
+    new, full = '{tag: "new", onlyMissing: true}', '{tag: "full", onlyMissing: true}'
+    before = {
+        EAST: page(new, new),
+        WEST: page(full, lf=False),
+        fresh: page(),
+        changed: page("{tag: 7, onlyMissing: true}"),
+        still: page("{tag: 8}"),
+    }
+    # East loses one occurrence overall, but loses no violation. Neither a
+    # new call nor a local flag change can offset it (REVIEW-SCAN 146–159).
+    restyled = "{tag: 'new', onlyMissing: true,}"
+    after = {
+        EAST: page("{tag: 'full', onlyMissing: true,}"),
+        WEST: page(restyled, restyled, lf=False),
+        fresh: page("{tag: 9}"),
+        changed: page("{tag: 7, onlyMissing: false}"),
+        still: before[still],
+    }
+    args, base, head = pinned_pair(tmp_path, before, after, policy=ATOMIC_POLICY)
+    packet = scan(tmp_path, args, base, head, mode, capfd)
+    check_evidence(packet, base, head, expected_policy=ATOMIC_POLICY)
+    check_classifications(packet, base, {EAST, WEST}, new={fresh, changed})
+
+
+def check_nested_side(side, edition, name):
+    data = edition.files[EAST]
+    assert side["commit"] == edition.commit and side["tree"] == edition.tree
+    assert side["source"] == {"path": EAST, **source(data)}
+    assert type(side["count"]) is int and side["count"] == 1
+    (occurrence,) = side["occurrences"]
+    assert occurrence["violation"] is True and occurrence["reason"] == "foreign-owner"
+    start = data.index(name + b"()")
+    check_witness(occurrence["function_name"], EAST, data, start, name)
+    call = data.index(b"mark(", start)
+    check_witness(occurrence["call"], EAST, data, call, data[call : data.index(b";", call)])
+
+
+@pytest.mark.parametrize("mode", ["portfolio", "pr"])
+def test_nested_exchange_preserves_the_third_function(tmp_path, capfd, mode):
+    """Grouping by file alone would merge the two unknowns with an inherited sibling."""
+    policy = {**POLICY, "schema": "factory-mutation-policy/2", "call_grammar": "nested-explicit/1"}
+
+    def module(rise, fall):
+        functions = (
+            f'function rise() {{ mark("{rise}"); }}\n'
+            f'function fall() {{ mark("{fall}"); }}\n'
+            'function hold() { mark("still"); }\n'
+        )
+        return IMPORT + b";\n" + functions.encode()
+
+    before, after = {EAST: module("new", "full")}, {EAST: module("full", "new")}
+    args, base, head = pinned_pair(tmp_path, before, after, policy=policy)
+    packet = scan(tmp_path, args, base, head, mode, capfd)
+    check_inventory(packet, base, head)
+    lens = packet["lenses"]["runtime_write_authority"]
+    assert lens["policy"]["projection_digest"] == object_digest(policy)
+    assert lens["policy"]["call_grammar"] == "nested-explicit/1"
+    assert lens["status"] == "partial" and lens["findings"] == lens["non_violations"] == []
+    (held,) = lens["history"]
+    assert held["function_digest"] == digest(b"hold") and held["status"] == "inherited"
+    assert held["coverage"] == "bounded"
+    assert sorted(row["function_digest"] for row in lens["uncertain"]) == sorted(
+        [digest(b"rise"), digest(b"fall")]
+    )
+    for row in lens["uncertain"]:
+        assert row["status"] == row["coverage"] == "unknown"
+    names = {digest(name): name for name in (b"rise", b"fall", b"hold")}
+    rows = [held, *lens["uncertain"]]
+    assert len({row["id"] for row in rows}) == 3
+    for row in rows:
+        name = names[row["function_digest"]]
+        check_nested_side(row["base"], base, name)
+        check_nested_side(row["head"], head, name)
+    references = [c["evidence_id"] for c in packet.get("candidates", [])]
+    assert references == ([held["id"]] if mode == "portfolio" else [])
 
 
 def test_flat_call_limit_counts_repetitions(tmp_path, capfd):
