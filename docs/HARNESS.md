@@ -1695,6 +1695,13 @@ up its slot and has no process left. Each minute the keeper asks GitHub again. T
 when the pull request is no draft and its required checks are green, and it fails when somebody
 closes the pull request.
 
+Only the Validator ends a run at its draft, with the `inbox_wake.py stop` command from its start
+message. If its turn is over and the run's own draft is open, the keeper reminds it of that
+command, once for each commit it publishes and again whenever the run goes quiet. Until the
+Validator stops the run, its state stays `working` or `quiet`. The keeper never stops it on
+GitHub's word alone, because a Validator that waits for a check or an author looks the same. The
+draft must be at the commit that the run recorded, or proven to be the run's own as described below.
+
 Where the target branch has no required checks, GitHub names none, and the build would wait in
 `review` for ever. There the run has to name its checks when it publishes, with one
 `--shutdown-check WORKFLOW/CHECK` for each. Say so in the specification of the work, with the

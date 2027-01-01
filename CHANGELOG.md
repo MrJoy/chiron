@@ -101,6 +101,10 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- `factory keeper` no longer leaves a run in `working` when its Validator opened the draft and went
+  idle without closing the run. It reminds that Validator of the stop command, so the run reaches
+  `review` with nobody typing anything. A Validator that still works is not interrupted, and a pull
+  request that is not proven to be the run's own is no reason to remind it.
 - `factory resume RUN --seat orchestrator` works from the `factory` command. Only
   `harness/run_record.py` took `--seat`.
 - When an Orchestrator ends or a run's session is gone, the restart command that the Validator is
