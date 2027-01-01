@@ -68,7 +68,10 @@ class _Scan:
     comparison_ids: dict[tuple[str, int, int], str | None] = field(default_factory=dict)
 
     def inspect(
-        self, path: str, owner: str | None, rules: dict[tuple[str, str], Row],
+        self,
+        path: str,
+        owner: str | None,
+        rules: dict[tuple[str, str], Row],
         authority: MutationPolicy,
     ) -> None:
         entry = self.snapshot.describe(path)
@@ -238,11 +241,14 @@ def _comparison_identity(scan: _Scan, occurrence: Row) -> str | None:
             if raw in (b"`", b"jsx-element"):
                 return proof["span_sha256"]  # This lexer omits inert template and JSX text.
             if not scan.nested:
-                # Flat strings are unescaped. Keep a delimiter to distinguish "1" from 1.
+                # Flat strings are unescaped. Only identifier keys can also be bare,
+                # so keep delimiters on values to distinguish "1" from 1.
                 if raw.startswith(b"'"):
                     raw = b'"' + raw[1:-1] + b'"'
+                elif raw == b":" and tokens[-1].startswith(b'"'):
+                    tokens[-1] = tokens[-1][1:-1]
                 # A trailing comma adds no argument or object field in the flat grammar.
-                if raw in (b")", b"}") and tokens[-1:] == [b","]:
+                elif raw in (b")", b"}") and tokens[-1:] == [b","]:
                     tokens.pop()
             tokens.append(raw)
     except (ValueError, RecursionError):
@@ -251,15 +257,21 @@ def _comparison_identity(scan: _Scan, occurrence: Row) -> str | None:
 
 
 def _identity_delta(
-    delta: Counter[str], base: _Scan, old: list[Row], head: _Scan, new: list[Row],
-    *, compliant: set[str],
+    delta: Counter[str],
+    base: _Scan,
+    old: list[Row],
+    head: _Scan,
+    new: list[Row],
+    *,
+    compliant: set[str],
 ) -> tuple[bool, bool]:
     """Cancel byte-identical calls first; a remaining unverifiable identity is a gap."""
     old_ids = Counter(c["call"]["span_sha256"] for c in old)
     new_ids = Counter(c["call"]["span_sha256"] for c in new)
     uncertain = False
     for scan, calls, changed, sign in (
-        (base, old, old_ids - new_ids, -1), (head, new, new_ids - old_ids, 1),
+        (base, old, old_ids - new_ids, -1),
+        (head, new, new_ids - old_ids, 1),
     ):
         for call in calls:
             key = call["call"]["span_sha256"]
@@ -276,7 +288,12 @@ def _identity_delta(
 
 
 def _shifts(
-    pairs: dict[Caller, tuple[Row, Row]], base: _Scan, head: _Scan, *, http: bool, rule_kind: str,
+    pairs: dict[Caller, tuple[Row, Row]],
+    base: _Scan,
+    head: _Scan,
+    *,
+    http: bool,
+    rule_kind: str,
 ) -> set[Caller]:
     """Withhold comparisons when opposing deltas could reflect a move between callers."""
     changes: dict[str, dict[Caller, int]] = {}
@@ -360,7 +377,8 @@ def mutations(scope: ReviewScope, authority: MutationPolicy) -> Row:
         # existing caller. Its null count must never shield the other end of a move.
         unpaired = http and any(
             side["reason"] in ("scope-ambiguous", "missing-comparison-source")
-            for pair in pairs.values() for side in pair
+            for pair in pairs.values()
+            for side in pair
         )
         for (path, function), (before, after) in pairs.items():
             reason = None
@@ -423,10 +441,20 @@ def mutations(scope: ReviewScope, authority: MutationPolicy) -> Row:
         coverage.update(
             evidence_kind="declared-owner-http",
             not_verified=[
-                "cross-module-resolution", "runtime-resolution", "client-object-identity",
-                "configured-host", "fetch", "transforms", "transmitted-body", "execution",
-                "runtime-authority", "transitive-semantics", "atomicity", "transactions",
-                "sql", "storage",
+                "cross-module-resolution",
+                "runtime-resolution",
+                "client-object-identity",
+                "configured-host",
+                "fetch",
+                "transforms",
+                "transmitted-body",
+                "execution",
+                "runtime-authority",
+                "transitive-semantics",
+                "atomicity",
+                "transactions",
+                "sql",
+                "storage",
             ],
         )
     return dict(
