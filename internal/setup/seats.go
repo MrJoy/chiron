@@ -55,9 +55,9 @@ func DefaultSeats() Seats {
 var (
 	validatorAgents    = []string{"codex", "ollama", "claude", "claude-ollama", "agy", "muse", "cursor-agent", "prime-agent"}
 	orchestratorAgents = []string{"agy", "codex", "claude", "muse", "cursor-agent", "prime-agent"}
-	laneAgents         = []string{"codex", "codex-interactive", "codex-ollama", "cursor-agent", "claude", "claude-ollama", "agy", "muse", "prime-agent"}
-	// Agents on a local Ollama model have no default to fall back on.
-	agentsNeedingModel = []string{"ollama", "claude-ollama", "codex-ollama"}
+	laneAgents         = []string{"codex", "codex-interactive", "codex-ollama", "cursor-agent", "claude", "claude-ollama", "agy", "muse", "pi", "prime-agent"}
+	// Agents on a local model have no default to fall back on.
+	agentsNeedingModel = []string{"ollama", "claude-ollama", "codex-ollama", "pi"}
 )
 
 // Validate rejects a seat the Factory harness cannot launch.
@@ -173,6 +173,7 @@ var seatToolName = map[string]string{
 	"agy":          "the Antigravity CLI (agy)",
 	"cursor-agent": "the Cursor CLI (cursor-agent)",
 	"prime-agent":  "prime-agent",
+	"pi":           "Pi",
 	"ollama":       "Ollama",
 }
 

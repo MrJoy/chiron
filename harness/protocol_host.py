@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Host a provider's own session server in a lane's terminal: Muse (MSP) and Antigravity (ACP).
+"""Host a provider's own session server in a lane's terminal: Muse (MSP), Antigravity (ACP)
+and Pi (its RPC mode).
 
 The lane wrapper runs this program where it would run the provider's terminal UI. It starts
-the provider's stdio server (``muse serve`` or ``agy acp --stdio``) on the operator's own
-sign-in and settings, speaks the provider's published protocol to it, and reports to the lane
-through the same event journal a terminal session's hooks write. So the wrapper's custody is
-unchanged: the launch hand-over recorded before spawn, one unaccounted message at a time,
-nothing ever given twice.
+the provider's stdio server (``muse serve``, ``agy acp --stdio`` or ``pi --mode rpc``) on the
+operator's own sign-in and settings, speaks the provider's published protocol to it, and
+reports to the lane through the same event journal a terminal session's hooks write. So the
+wrapper's custody is unchanged: the launch hand-over recorded before spawn, one unaccounted
+message at a time, nothing ever given twice.
 
 Invariants this program upholds:
 
@@ -16,19 +17,22 @@ Invariants this program upholds:
   never sent: Antigravity accepts an unknown id through it, and its own resume error
   suggests it. A new session is never made in place of a failed resume.
 - Reports are of this session only. A frame settles something only if it names this
-  session's id exactly; one that names another, or none, settles nothing.
+  session's id exactly; one that names another, or none, settles nothing. Pi's frames name
+  no session, because its server holds one: that session is checked before each message.
 - A message is reported received only on a report that is that submission's own: Muse's
   ``turn/started`` for the message's own command id; for Antigravity, whose updates name
   no prompt, the session's echo of the message carrying its mark, or else the answer to
-  that very ``session/prompt`` request. Its end is a separate report with the provider's
-  own terminal word, and a failed or cancelled turn is never called done.
+  that very ``session/prompt`` request; for Pi, that echo only. Its end is a separate
+  report with the provider's own terminal word, and a failed or cancelled turn is never
+  called done.
 - No decision is made for the operator. A permission or approval request is shown in the
   pane and held; a person answers it there, once, for that request only. No choice that
   lasts for a session or is saved to the operator's policy is ever sent, and nothing is
   approved because nobody answered.
 
-What this is not: the central policy guard. Neither provider asks about every action
-(existing grants and permissive modes are not asked about) and both skip a hook that fails,
+What this is not: the central policy guard. No provider here asks about every action
+(existing grants and permissive modes are not asked about; Pi asks about none) and Muse and
+Antigravity skip a hook that fails,
 so a launch that requires that guard or custody is refused before this program is started
 (``docs/HARNESS.md``).
 """
@@ -64,6 +68,7 @@ if __name__ == "__main__":
     sys.path[:] = [os.path.dirname(os.path.abspath(__file__)),
                    *(entry for entry in sys.path if os.path.isabs(entry))]
 
+import agents  # noqa: E402
 import agy_billing  # noqa: E402
 import native_session  # noqa: E402
 import trusted_start  # noqa: E402
@@ -71,7 +76,7 @@ import validator_boundary  # noqa: E402
 
 SCHEMA = "factory-hosted-session/1"
 #: The lane's dialect names, and the protocol each provider's server speaks.
-PROTOCOL = {"muse": "msp", "agy": "acp"}
+PROTOCOL = {"muse": "msp", "agy": "acp", "pi": "pi-rpc"}
 #: Variables that would bill a provider to an API key instead of the operator's sign-in.
 #: None of them reaches either provider's server, whichever provider it is.
 API_ENV = ("META_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_LLM_GATEWAY_API_KEY")
@@ -81,6 +86,9 @@ MUSE_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ult
 BANNED_AGY = ("-p", "--print", "--prompt", "--output-format", "--input-format",
               "--json-schema", "--print-timeout", "-i", "--prompt-interactive", "-c",
               "--continue", "--log-file", "--cli_log_file", "--login")
+#: Refused for a hosted Pi lane: print mode and any session but the one the lane keeps.
+BANNED_PI = ("-p", "--print", "--mode", "--continue", "-c", "--resume", "-r", "--fork",
+             "--session-id", "--no-session", "--api-key", "--provider", "--models")
 HANDSHAKE_S = float(os.environ.get("FACTORY_HOSTED_HANDSHAKE_S", "60"))
 FRAME_LOG_LIMIT = 16 * 1024 * 1024
 #: How much pane text may wait for the terminal before the oldest is dropped.
@@ -139,7 +147,7 @@ def refuse_guarded(environ: Mapping[str, str], *, dialect: str = "",
     if named:
         raise GuardRequired(
             "a guard or author custody is required (" + ", ".join(named) + "), and neither "
-            "is qualified for a hosted Muse or Antigravity session: no gate on every tool "
+            "is qualified for a hosted Muse, Antigravity or Pi session: no gate on every tool "
             "action is established for it, and the kernel boundary is not one. Nothing was "
             "started")
     asked = [name for name in BOUNDARY_FLAGS if environ.get(name, "") not in ("", "0")]
@@ -154,8 +162,8 @@ def refuse_guarded(environ: Mapping[str, str], *, dialect: str = "",
             "session is refused under one. For Muse: its own shell sandbox cannot be "
             "applied inside the boundary (macOS forbids a second sandbox), and running it "
             "with that sandbox off is not adopted, because the boundary leaves IP egress "
-            "open and would not keep Muse's own network policy for shell commands. Nothing "
-            "was started")
+            "open and would not keep Muse's own network policy for shell commands. For Pi: it "
+            "has not been run inside one. Nothing was started")
     if starting and not boundary:
         raise GuardRequired(
             "a kernel boundary is required (" + ", ".join(asked) + ") and no boundary "
@@ -431,6 +439,28 @@ def translate(dialect: str, arguments: Sequence[str]) -> dict[str, Any]:
             index += 2
         found["server"] = ["serve", *(["--model", found["model"]] if found["model"] else []),
                            *found["server"]]
+    elif dialect == "pi":
+        while index < len(args):
+            part = args[index]
+            if native_session._flag(part) in BANNED_PI:
+                raise ValueError(f"a hosted Pi session refuses `{part}`")
+            value = _value(args, index, part)
+            if part == "--model":
+                agents.pi_model(value)
+                found["model"] = value
+            elif part == "--thinking":
+                if value not in agents.PI_EFFORTS:
+                    raise ValueError(f"Pi has no thinking level `{value}`")
+                found["effort"] = value
+            elif part == "--session":
+                found["resume"] = value
+            elif part not in ("--extension", "--exclude-tools"):
+                raise ValueError(f"a hosted Pi session does not take `{part}`")
+            found["server"] += [part, value]
+            index += 2
+        if not found["model"]:
+            raise ValueError("a hosted Pi session needs its model named")
+        found["server"] = ["--mode", "rpc", *found["server"]]
     else:
         while index < len(args):
             part = args[index]
@@ -492,7 +522,7 @@ def plan(arguments: Sequence[str], *, dialect: str, executable: str,
             "a launch message id names the message that restarts a resumed session, and "
             "nothing else: give the kept session as the provider's own resume arguments "
             "after the executable (`resume <id>` for Muse, `--conversation <id>` for "
-            "Antigravity), as the registry builds them")
+            "Antigravity, `--session <id>` for Pi), as the registry builds them")
     if "\0" in prompt:
         raise ValueError("the message holds a NUL byte and cannot be a launch argument")
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -526,7 +556,7 @@ def plan(arguments: Sequence[str], *, dialect: str, executable: str,
         command += ["--resume", settings["resume"]]
     if settings["effort"]:
         command += ["--effort", settings["effort"]]
-    if settings["model"] and protocol == "acp":
+    if settings["model"] and protocol != "msp":
         command += ["--model", settings["model"]]  # Muse's server takes it as its own option
     if settings["permissive"]:
         command += ["--permissive"]
@@ -863,6 +893,9 @@ class Host:
 
     def request(self, method: str, params: dict) -> int:
         self.next_id += 1
+        if self.protocol == PROTOCOL["pi"]:
+            self.write({"id": str(self.next_id), "type": method, **params})
+            return self.next_id
         self.write({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
         return self.next_id
 
@@ -891,7 +924,8 @@ class Host:
                     self.keep("in-unparsed", line.decode("utf-8", "replace")[:2000])
                     continue
                 if isinstance(frame, dict):
-                    self.keep("in", frame)
+                    if frame.get("type") != "message_update":  # Pi's, one for every token
+                        self.keep("in", frame)
                     self.take(frame)
 
     def call(self, method: str, params: dict, wait: float = HANDSHAKE_S) -> dict:
@@ -913,6 +947,9 @@ class Host:
         return answer["result"]
 
     def take(self, frame: dict) -> None:
+        if self.protocol == PROTOCOL["pi"]:
+            self.take_pi(frame)
+            return
         if "method" not in frame:
             if isinstance(frame.get("id"), int):
                 if self.flight is not None and frame["id"] == self.flight["request"]:
@@ -1115,11 +1152,90 @@ class Host:
             text = self.backlog.popleft()
             self.say(f"\n[prompt] {text.splitlines()[0][:120]}")
             marks = native_session.TOKEN.findall(text)
+            asked = (("prompt", {"message": text}) if self.protocol == PROTOCOL["pi"] else
+                     ("session/prompt", {"sessionId": self.session,
+                                         "prompt": [{"type": "text", "text": text}]}))
             self.flight = {"text": text, "turn": str(uuid.uuid4()), "observed": False,
-                           "mark": marks[-1] if marks else "",
-                           "reply": [], "request": self.request("session/prompt", {
-                               "sessionId": self.session,
-                               "prompt": [{"type": "text", "text": text}]})}
+                           "mark": marks[-1] if marks else "", "status": "unknown",
+                           "reply": [], "request": self.request(*asked)}
+
+    # -- Pi (its RPC mode) ---------------------------------------------------------------
+
+    def take_pi(self, frame: dict) -> None:
+        kind, flight = frame.get("type"), self.flight
+        message = _dict(frame.get("message"))
+        if kind == "response":
+            identifier = str(frame.get("id") or "")
+            if not identifier.isdigit():
+                return
+            accepted, data = frame.get("success") is True, _dict(frame.get("data"))
+            if flight is None or int(identifier) != flight["request"]:
+                self.answers[int(identifier)] = (
+                    {"result": data} if accepted else
+                    {"error": {"message": str(frame.get("error"))}})
+            elif not accepted or data.get("disposition") != "started":
+                # Refused, or taken by a command or an extension: no turn began with it.
+                self.flight = None
+                raise Refused("the prompt did not start a turn: " + json.dumps(
+                    frame.get("error") or data)[:300])
+        elif kind == "message_update":
+            update = _dict(frame.get("assistantMessageEvent"))
+            if update.get("type") == "text_delta" and isinstance(update.get("delta"), str):
+                self.show(update["delta"])
+        elif kind == "message_end" and flight is not None:
+            content = message.get("content")
+            said = content if isinstance(content, str) else "".join(
+                str(part.get("text") or "") for part in content if isinstance(part, dict)
+                and part.get("type") == "text") if isinstance(content, list) else ""
+            if message.get("role") == "user" \
+                    and flight["mark"] in native_session.TOKEN.findall(said):
+                self.prompt_seen()
+            elif message.get("role") == "assistant" and flight["observed"]:
+                reason = str(message.get("stopReason") or "unknown")
+                flight["status"] = "completed" if reason == "stop" else reason
+                failed = str(message.get("errorMessage") or "")
+                if failed:
+                    self.say(f"\n[model error] {failed[:400]}")
+                if said.strip() or failed:
+                    flight["reply"] = [said if said.strip() else f"[model error] {failed}"]
+        elif kind == "tool_execution_start":
+            self.say(f"\n[{frame.get('toolName')}] {json.dumps(frame.get('args'))[:200]}")
+        elif kind == "tool_execution_end" and frame.get("isError"):
+            self.say(f"[{frame.get('toolName')} failed]")
+        elif kind == "agent_settled":
+            # Pi's word that nothing more follows on its own: no retry, no compaction.
+            self.asking = None
+            if flight is not None and flight["observed"]:
+                status = "aborted" if frame.get("aborted") is True else flight["status"]
+                self.flight = None
+                self.report("Stop", turn_id=flight["turn"], status=status,
+                            last_assistant_message="".join(flight["reply"]))
+                self.say(f"\n[turn {status}]")
+                self.next_acp()
+        elif kind == "extension_ui_request":
+            method = str(frame.get("method"))
+            if method in ("confirm", "select", "input", "editor"):
+                self.ask({"kind": "pi-" + method, "id": frame.get("id"),
+                          "what": f"{frame.get('title')} {str(frame.get('message') or '')[:400]}"
+                                  + (f" {frame.get('options')}" if method == "select" else "")})
+            elif method == "notify":
+                self.say(f"\n[notice] {str(frame.get('message'))[:400]}")
+
+    def check_pi(self, state: dict) -> None:
+        """The model and thinking level in force are the ones asked for, and the model is
+        served by this machine. Pi matches a model name loosely, so what it took is read back."""
+
+        model = _dict(state.get("model"))
+        if not agents.loopback(model.get("baseUrl")):
+            raise Refused(f"Pi's model is served from `{model.get('baseUrl')}`, which is not "
+                          "this machine; nothing was prompted")
+        named = f"{model.get('provider')}/{model.get('id')}"
+        if self.args.model and named != self.args.model:
+            raise Refused(f"asked for the model `{self.args.model}` and Pi has `{named}` in "
+                          "force; nothing was prompted")
+        if self.args.effort and state.get("thinkingLevel") != self.args.effort:
+            raise Refused(f"asked for the thinking level `{self.args.effort}` and Pi has "
+                          f"`{state.get('thinkingLevel')}` in force; nothing was prompted")
 
     # -- a question to the operator ------------------------------------------------------
 
@@ -1135,7 +1251,16 @@ class Host:
         if question is None or key not in ("a", "d"):
             return
         choices = [c for c in (question.get("choices") or []) if isinstance(c, dict)]
-        if question["kind"] == "permission":
+        if question["kind"].startswith("pi-"):
+            if question["kind"] != "pi-confirm" and key == "a":
+                self.say("  this question wants a choice or text, which is not given here; d "
+                         "cancels it")
+                return
+            self.asking = None
+            self.write({"type": "extension_ui_response", "id": question["id"],
+                        **({"confirmed": key == "a"} if question["kind"] == "pi-confirm"
+                           else {"cancelled": True})})
+        elif question["kind"] == "permission":
             wanted = "allow_once" if key == "a" else "reject_once"
             chosen = next((c for c in choices if c.get("kind") == wanted), None)
             if chosen is None and key == "a":
@@ -1181,6 +1306,11 @@ class Host:
                     **({"approvalMode": "allowAll"} if self.args.permissive else {})})
             session = _dict(result.get("session"))
             named = session.get("sessionId")
+        elif self.protocol == PROTOCOL["pi"]:
+            result = self.call("get_state", {})
+            if not resume and not create:
+                return
+            named = result.get("sessionId")
         else:
             opened = self.call("initialize", {
                 "protocolVersion": 1, "clientCapabilities": {},
@@ -1213,7 +1343,9 @@ class Host:
             raise Refused(f"asked to resume {resume} and the server answered for {named}; "
                           "nothing was prompted")
         self.session = named
-        if self.protocol == "acp":
+        if self.protocol == PROTOCOL["pi"]:
+            self.check_pi(result)
+        elif self.protocol == "acp":
             self.choose(result)
         elif resume and self.args.permissive:
             self.call("session/setApprovalMode", {
@@ -1308,6 +1440,11 @@ class Host:
             result = self.give_msp(text)
             return (f"accepted ({result.get('disposition')}) as turn {result.get('turnId')} "
                     f"for session {self.session}")
+        if self.protocol == PROTOCOL["pi"]:
+            held = self.call("get_state", {}, 30).get("sessionId")
+            if held != self.session:
+                raise Refused(f"Pi now holds the session {held}, not this lane's; nothing was "
+                              "given to it")
         self.backlog.append(text)
         self.next_acp()
         return f"taken for session {self.session}"

@@ -244,7 +244,7 @@ def request(
     # of sending an unauthenticated request or silently rebinding to the
     # identity that may have appeared in the meantime.
     if (thread in ("", None) and action == "deliver" and current.get("transport") == TERMINAL
-            and current.get("agent") in {"agy", "muse"}):
+            and current.get("agent") in {"agy", "muse", "pi"}):
         return {"state": "busy", "message_id": identifier,
                 "reason": "the session has not published its conversation identity"}
     if current.get("session_id") != thread:

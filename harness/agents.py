@@ -48,6 +48,7 @@ import os
 import re
 import shlex
 import sys
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,6 +66,15 @@ TURN_RECORD = "factory-lane-turn/1"
 # The address Ollama serves its Anthropic-compatible Messages API on; claude-ollama talks to
 # nothing else, so no Anthropic key can leave the machine through it.
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+#: The dialects whose lanes are hosted through the provider's own session server
+#: (``protocol_host.py``), with no terminal UI driven.
+HOSTED_DIALECTS = ("muse", "agy", "pi")
+PI_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+#: The tools of the lane's Kindex a Pi lane declares to its model. Pi can also load a tool
+#: on demand, which changes the start of the prompt and makes a local server read all of it
+#: again, so the rest are left out instead of deferred.
+PI_KINDEX_TOOLS = ("tag_start", "tag_update", "tag_resume", "search", "context", "show", "add",
+                   "link", "learn", "kinbase_explain", "scope_info")
 
 
 @dataclass(frozen=True)
@@ -154,13 +164,13 @@ class Harness:
                         extra: Sequence[str] = ()) -> Turn:
         """Keep one native process alive for successive messages.
 
-        For Claude Code, Cursor, Muse, Antigravity and interactive Codex it is the
+        For Claude Code, Cursor, Muse, Antigravity, Pi and interactive Codex it is the
         interactive session itself,
         unchanged (``prompt_via`` is ``terminal``). Any other harness needs its own
         qualified transport before it can opt in; none has a stream transport any more.
         """
 
-        if self.name not in ("claude", "claude-ollama", "cursor-agent", "muse", "agy",
+        if self.name not in ("claude", "claude-ollama", "cursor-agent", "muse", "agy", "pi",
                              "codex-interactive"):
             raise ValueError(f"{self.name} does not support persistent native input")
         model_settings.require_native_model(self.name, model)
@@ -506,6 +516,96 @@ class Muse(Harness):
         return LaneSetup(argv=("-c", f"mcpServers.{LANE_SERVER}={json.dumps(entry)}"))
 
 
+def pi_model(model: str) -> tuple[str, str]:
+    """``provider/model`` as its two parts. Pi matches a bare name loosely, so a lane's model
+    is always named with the provider that serves it."""
+
+    provider, slash, name = model.partition("/")
+    if not slash or not re.fullmatch(r"[A-Za-z0-9._-]+", provider) \
+            or not re.fullmatch(r"[A-Za-z0-9._:/-]+", name):
+        raise ValueError("pi needs --model <provider>/<model>, both as Pi's own models.json "
+                         "names them")
+    return provider, name
+
+
+def loopback(url: object) -> bool:
+    """Whether ``url`` is served by this machine and nowhere else."""
+
+    parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+    return parts is not None and parts.scheme in ("http", "https") \
+        and parts.hostname in ("127.0.0.1", "localhost", "::1")
+
+
+def pi_endpoint(operator_home: Path, model: str) -> str:
+    """The base URL Pi's own configuration gives this model's provider. A Pi lane runs on a
+    model server of this machine only, so that no lane is billed and no source leaves it."""
+
+    provider, name = pi_model(model)
+    path = operator_home / ".pi" / "agent" / "models.json"
+    try:
+        entry = json.loads(path.read_text(encoding="utf-8"))["providers"][provider]
+        url, offered = entry["baseUrl"], [item["id"] for item in entry["models"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ValueError(f"{path} names no provider `{provider}` with a baseUrl and "
+                         "models") from None
+    if name not in offered:
+        raise ValueError(f"{path} gives provider `{provider}` no model `{name}`")
+    if not loopback(url):
+        raise ValueError(f"provider `{provider}` is not served by this machine; a pi lane runs "
+                         "on a local model server only")
+    return str(url).rstrip("/")
+
+
+class Pi(Harness):
+    """Pi, hosted through its own RPC mode (``pi --mode rpc``), on a model server of this
+    machine: the operator's settings, extensions and MCP servers, all untouched and all still
+    loaded. Never ``--print``.
+
+    The arguments built here are terminal-shaped; ``protocol_host`` reads them as settings of
+    the hosted session and refuses any it cannot honour.
+
+    - The lane's Kindex is added by an extension of the lane's own, given for this run with
+      ``--extension`` and kept in the lane's home. Pi registers an extension's MCP server for
+      that session only, so no file of the operator's or the clone's is changed.
+    - The operator's Kindex server is withheld by name (``--exclude-tools``), and
+      ``FACTORY_LANE_KINDEX`` tells the operator's own extensions that this is a lane, so one
+      that primes a session from the operator's graph can leave a lane alone.
+    - Pi has no permission prompts of its own. What a lane may do is decided by the operator's
+      extensions, as it is in a session of theirs.
+    - ``--session <id>`` is the kept session. The host refuses any other Pi answers for."""
+
+    def turn(self, *, model: str, effort: str, cwd: Path, resume: str = "",
+             last_message_file: str = "", max_turns: int = 400,
+             extra: Sequence[str] = ()) -> Turn:
+        pi_model(model)
+        argv = ["pi", "--model", model]
+        argv += ["--thinking", effort] if effort else []
+        argv += ["--session", resume] if resume else []
+        argv += list(extra)
+        return Turn(tuple(argv), "terminal")
+
+    def lane_setup(self, home: Path, *, model: str, server: Mapping[str, object] | None,
+                   operator_home: Path, environ: Mapping[str, str]) -> LaneSetup:
+        pi_endpoint(operator_home, model)
+        env = {"PI_OFFLINE": "1", "FACTORY_LANE_KINDEX": LANE_SERVER}
+        argv: tuple[str, ...] = ("--exclude-tools", "mcp__kindex__*")
+        if server is not None:
+            command, args, variables = _server(server)
+            entry = {"type": "stdio", "command": command, "args": args, "env": variables,
+                     "description": "This lane's own Kindex: search it before exploring, and "
+                                    "record what you find",
+                     "exposure": "hidden",
+                     "toolExposure": dict.fromkeys(PI_KINDEX_TOOLS, "direct")}
+            extension = _write(home / "pi-lane.ts", (
+                "// Written by the Factory for this lane (harness/agents.py): its own Kindex.\n"
+                f"const server: any = {json.dumps(entry, indent=2)};\n"
+                "export default function (pi: any) {\n"
+                f"  pi.registerMcpServer({json.dumps(LANE_SERVER)}, server);\n"
+                "}\n"))
+            argv = ("--extension", str(extension), *argv)
+        return LaneSetup(env=env, argv=argv)
+
+
 class PrimeAgent(Harness):
     # JSON mode re-emits the whole growing message on every streamed token; kept, one long
     # session's log grows quadratically into gigabytes. outcome() reads only message_end.
@@ -738,6 +838,17 @@ _BLOCKERS = {
             "own network policy for shell commands. An approval the session does request is "
             "shown in the lane's window and held for a person; nothing is approved for them. "
             "After the host ends, `muse resume <id>` reopens the session in Muse's own UI.",
+    "pi": "Pi: hosted through its own RPC mode (`pi --mode rpc`), on a model server of this "
+          "machine and the operator's settings and extensions, with no terminal UI driven and "
+          "nothing written into the lane's clone. An ended session is re-entered only by its "
+          "kept id, and Pi must answer for that id. Not resumable by the Factory's watcher (a "
+          "message restarts an ended session; nothing stops a live one for a pause or "
+          "wrap-up). No Signet guard of the Factory's and no custody: a launch that requires "
+          "either is refused before anything is started, because Pi itself asks about no "
+          "action: a policy on its tools is an extension's. Refused under a kernel "
+          "boundary as well: Pi has not been run inside one. A question an extension asks is "
+          "shown in the lane's window and held for a person; nothing is answered for them. "
+          "After the host ends, `pi --session <id>` reopens the session in Pi's own UI.",
     "prime-agent": "Prime: not installed on the machine this was assessed on; its interactive "
                    "program and any report or MCP interface are unassessed.",
     # The registry entry `codex` is `codex exec`. The only lane agent still on it is
@@ -874,6 +985,21 @@ HARNESSES: Mapping[str, Harness] = {
             "an action, the window shows the request and waits: press a to allow that one "
             "action, d to deny it. Nothing is approved for you. After the lane ends, "
             "`muse resume <id>` reopens the session in Muse.")),
+    # Hosted like the two above. It has no sign-in and no bill: its model is served by this
+    # machine, which the preflight and the host each check.
+    "pi": Pi(
+        "pi", "pi", (), False, metered=False,
+        memory="beside-operator", dialect="pi", native_blocker=_BLOCKERS["pi"],
+        restart_by_message=True,
+        protocol_note=(
+            f"- Your Kindex is the MCP server named {LANE_SERVER}. It is this lane's own. Start "
+            "a tag in it\n  and search it before your first edit.\n"),
+        start_requires=(
+            "Pi is run as its own RPC server in the lane's window, on your settings and "
+            "extensions; its terminal UI is not shown. The local model server must already be "
+            "running. If an extension asks a yes-or-no question, the window shows it and "
+            "waits: press a for yes, d for no. Nothing is answered for you. After the lane "
+            "ends, `pi --session <id>` reopens the session in Pi.")),
     "prime-agent": PrimeAgent("prime-agent", "prime-agent", (), True,
                               api_env=("OPENROUTER_API_KEY",), plan=False,
                               native_blocker=_BLOCKERS["prime-agent"]),

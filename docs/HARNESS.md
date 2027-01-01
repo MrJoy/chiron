@@ -608,6 +608,43 @@ candidate guard were exercised on temporary repositories, not through a live lan
   That is why the files exist only while the session runs, why a freeze removes any that a
   killed session left before it copies anything, and why it stops if one of them changed.
 
+### Pi lanes run a model served by this machine
+
+`tmux_lane.sh <run> <coder|tester> launch ... --agent pi --model <provider>/<model>` runs Pi
+as its own RPC server (`pi --mode rpc`) under `harness/protocol_host.py`, the same host the
+Muse and Antigravity lanes use (next section). The provider and the model are named as the
+operator's `~/.pi/agent/models.json` names them.
+
+- **Local only.** The provider's `baseUrl` must be on a loopback address. The preflight reads
+  it from `models.json`, and the host reads back the model Pi has in force before the first
+  prompt, because Pi matches a model name loosely. A lane is never billed and has no sign-in;
+  `--metered` is refused.
+- **The model server is the operator's to start.** The preflight asks it for its models and
+  refuses the launch (exit 77) when it does not answer or does not serve the one named.
+- **Kindex.** The lane's own server, `lane-kindex`, is registered for the session by an
+  extension written in the lane's home and passed with `--extension`. The operator's server
+  named `kindex` is withheld with `--exclude-tools`. An operator's server of another name, and
+  their extensions, are still loaded. `FACTORY_LANE_KINDEX=lane-kindex` is set for the lane, so
+  an operator's extension that primes sessions from their own graph can skip a lane. Pi writes
+  the server's tools as `mcp__lane_kindex__<tool>`, which a tool policy has to allow for.
+- **Permissions.** Pi asks about no action itself. What a lane may do is decided by the
+  operator's extensions. A yes-or-no question from one is shown in the window and waits for a
+  person (`a` for yes, `d` for no); a question that wants a choice or text can only be
+  cancelled there.
+- **Messages.** One prompt is in flight at a time and a later message waits until Pi reports
+  `agent_settled`. Receipt is Pi's own echo of the message carrying its mark. Before each later
+  message the host checks that Pi still holds the lane's session.
+- **Restart.** A message restarts an ended session with `--session <id>`; Pi must answer for
+  that id. It is `restartable`, not `resumable`, like the other two.
+- **Refused** wherever a Signet guard, author custody or a kernel boundary is required.
+- **What was run.** On Pi 1.12.0 with a local Qwen4 model (2027-01-01), in a synthetic
+  repository: `tmux_lane.sh` launched a Coder that used its own Kindex, wrote a file with
+  Pi's `write` tool and committed it; `tmux_lane_message.sh` gave the running session a later
+  message, and restarted the same session id after its host was ended by a signal. Against a
+  stand-in server (`tests/test_hosted_pi_contract.py`): the refusals above, a rejected prompt,
+  a model error, an aborted turn and a session switched under the lane. Not run: a Tester lane,
+  a whole Factory run, compaction, or an extension's question answered by a person.
+
 ### Muse and Antigravity lanes are hosted through the provider's own session server
 
 A `muse` or `agy` author lane no longer drives the provider's terminal UI. The lane wrapper
@@ -1326,9 +1363,9 @@ exec`; the lane agent `codex` is the hosted interactive session (above). Prime l
 start in print mode with a private configuration. Each launch records and prints `native_blocker`, asked by the lane
 agent's own name: it is empty only for `claude` and `claude-ollama`,
 and `python harness/agents.py describe --agent <lane agent>` prints it. For `cursor-agent`,
-`muse`, `agy` and `codex-interactive` it says what was run and what is still open. The
-registry reports `cursor-agent`, `muse` and `agy` as not resumable by the Factory (a Cursor,
-Muse or Antigravity session that has ended is restarted by a lane message, which is a
+`muse`, `agy`, `pi` and `codex-interactive` it says what was run and what is still open. The
+registry reports `cursor-agent`, `muse`, `agy` and `pi` as not resumable by the Factory (a
+Cursor, Muse, Antigravity or Pi session that has ended is restarted by a lane message, which is a
 different thing), so wrap-up and progress-review pauses, which continue a session, are not
 offered for them. The rest:
 

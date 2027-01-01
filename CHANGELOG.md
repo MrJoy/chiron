@@ -7,6 +7,11 @@ public API is still pre-1.0.
 
 ### Added
 
+- Coder and Tester lanes can run Pi on a model served by this machine:
+  `tmux_lane.sh ... --agent pi --model <provider>/<model>`. Pi runs as its own RPC server in the
+  lane's window, with the operator's extensions loaded and the lane's own Kindex added beside
+  them. A provider that is not on a loopback address is refused, and so is a launch while the
+  local model server is down or does not serve the named model.
 - `[run_rules]` in the operator's configuration holds runs to rules they keep elsewhere: which
   models may start, for which project, person, run or machine, and who may use Fast mode.
   Factory asks a rules engine (`signet-eval judge`) before each new start, and records the
