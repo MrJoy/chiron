@@ -99,6 +99,31 @@ def test_a_validator_whose_turn_is_not_over_is_left_alone(world, phase):
     assert len(reminders(world)) == 1
 
 
+def test_a_validator_that_waits_for_its_own_check_is_reminded_when_it_is_done(world):
+    """Catches a turn that ended only until a background check wakes it, taken for the last one,
+    and the reminder being used up on it."""
+    keeper, _ = with_a_draft(world)
+    world.reports("alpha", "stop-reported", background=1)
+    world.pass_time(keeper, 600, step=defaults.EVERY)
+    assert reminders(world) == []
+
+    world.reports("alpha", "prompt-observed", background=1)
+    world.pass_time(keeper, 120, step=defaults.EVERY)
+    world.ends_turn("alpha")
+    world.pass_time(keeper, 120, step=defaults.EVERY)
+    assert len(reminders(world)) == 1
+
+
+def test_work_left_in_the_background_does_not_keep_a_finished_run_open_for_ever(world):
+    """Catches a forgotten server hiding the reminder from a Validator that is done."""
+    keeper, _ = with_a_draft(world)
+    world.reports("alpha", "stop-reported", background=1)
+    world.pass_time(keeper, 1700, step=100)
+    assert reminders(world) == []
+    world.pass_time(keeper, 200, step=100)
+    assert len(reminders(world)) == 1 and defaults.ASK not in world.inbox("alpha")
+
+
 def test_a_validator_that_carries_on_is_reminded_once_for_each_commit(world):
     """Catches a Validator that waits for its checks being woken on every pass."""
     keeper, _ = with_a_draft(world)

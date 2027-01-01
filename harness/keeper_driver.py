@@ -48,7 +48,9 @@ class Observation:
     completion_issue: str | None = None
     # Whether the Validator can have explained the job back. None if the driver can't tell.
     explained: bool | None = None
-    # Whether the Validator's own session says that its turn is over.
+    # Whether the Validator's own session says that its turn is over, and that none of its own
+    # background work is left to start the next one.
+    turn_over: bool = False
     idle: bool = False
 
 
@@ -357,9 +359,10 @@ class FactoryDriver:
         asked = coverage == "reported" and report and report[-1] in defaults.EXPLAINING
         explained = bool(asked) or _turns(root) > 0
         seat = run_record.seat_status(root, "validator")
-        idle = alive and seat.get("phase") in lane_watchdog.TURN_END_PHASES
+        turn_over = alive and seat.get("phase") in lane_watchdog.TURN_END_PHASES
         return Observation(
-            alive, False, _progress(root, doc), question, limited, explained=explained, idle=idle
+            alive, False, _progress(root, doc), question, limited, explained=explained,
+            turn_over=turn_over, idle=turn_over and not seat.get("background"),
         )
 
     def pull_request(self, name: str) -> keeper_pull.PullRequest | None:

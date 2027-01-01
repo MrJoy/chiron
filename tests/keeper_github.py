@@ -179,7 +179,7 @@ class RealRuns(World):
         with (root / keeper_driver.defaults.VALIDATOR_EVENTS).open("a") as events:
             events.write('{"event": "Stop"}\n')
 
-    def reports(self, name: str, phase: str) -> None:
+    def reports(self, name: str, phase: str, *, background: int = 0) -> None:
         """What the Validator's session last said of itself, such as that its turn is over.
 
         Its wrapper and its program are real processes, because a report counts only from those."""
@@ -202,7 +202,13 @@ class RealRuns(World):
             seat = json.loads((root / "validator-persistent.json").read_text())
         (root / "validator-persistent.json").write_text(json.dumps({
             **seat, "schema": persistent_lane.SCHEMA, "root": str(root.resolve()),
-            "slot": "validator", "phase": phase}))
+            "slot": "validator", "phase": phase, "background": background}))
+
+    def ends_turn(self, name: str) -> None:
+        """The Validator's turn ends with nothing of its own left running."""
+        with (self.root_of(name) / keeper_driver.defaults.VALIDATOR_EVENTS).open("a") as events:
+            events.write('{"event": "Stop"}\n')
+        self.reports(name, "stop-reported")
 
     def crash(self) -> None:
         """Every process of the run is gone at once, as after a power cut."""

@@ -681,7 +681,9 @@ class Keeper:
             self._restart(r, "no-progress")
         # A held run with no open question is waiting for nobody, so it is asked too.
         elif r["state"] in {"held", "working"} and age >= self.quiet and not slept:
-            draft = None if held else self._open_draft(r, obs)
+            # Background work that never ends, such as a server left running, must not keep a
+            # finished run open. So this asks even then, and the Validator can still carry on.
+            draft = self._open_draft(r) if obs.turn_over and not held else None
             self._ask(r, defaults.ASK_HELD if held else defaults.ASK, draft)
             self._state(r, "quiet")
         elif r["state"] == "quiet" and age >= self.answer:
@@ -692,7 +694,7 @@ class Keeper:
         elif r["state"] == "working" and not changed and self.seconds >= r.get("look_at", 0):
             # A finished Validator can forget to close its run. It hears this once for each commit.
             r["look_at"] = self.seconds + defaults.LOOK
-            draft = self._open_draft(r, obs)
+            draft = self._open_draft(r) if obs.idle else None
             if draft and r.get("reminded") != [draft.url, draft.head]:
                 self._ask(r, defaults.ASK, draft)
 
@@ -706,10 +708,8 @@ class Keeper:
         # The keeper's own inbox append cannot answer its question.
         r["progress"] = self._observe(r).progress
 
-    def _open_draft(self, r, obs):
-        """The draft this run is proven to have opened, if its Validator's turn is over."""
-        if not obs.idle:
-            return None
+    def _open_draft(self, r):
+        """The open draft that this run is proven to have opened."""
         try:
             with self._step(r, "draft"):
                 return self.driver.draft(r["workstream"])
