@@ -1022,6 +1022,7 @@ def seat_status(root: Path, role: str) -> dict[str, Any]:
     continue past a stop, so neither report is called acceptance or completion. A delivery is
     ``queued``, ``submitted``, ``observed`` or ``unknown`` (``persistent_lane.OUTSTANDING``);
     ``observed`` means the session reported receiving it, and nothing stronger is known.
+    ``background`` counts what the last stop report said will wake the session again by itself.
     """
     import importlib
 
@@ -1041,6 +1042,7 @@ def seat_status(root: Path, role: str) -> dict[str, Any]:
         "session_id": seen.get("session_id"),
         "session_started": seen.get("session_started"),
         "phase": seen.get("phase"),
+        "background": seen.get("background", 0),
         "last_native_event": seen.get("last_native_event"),
         "prompt_reports": seen.get("prompt_reports"),
         "stop_reports": seen.get("stop_reports", seen.get("turns")),
